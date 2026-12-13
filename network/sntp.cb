@@ -1,0 +1,662 @@
+// sntp.cb -- how wrong is this machine's clock? An NTP client, and a server.
+//
+// The client asks several time servers at once (RFC 5905's packet, 48
+// bytes over UDP). Each exchange gives four timestamps: when the
+// question left, when the server received it, when the server answered,
+// and when the answer arrived. From them come the clock's offset from
+// that server and the round-trip delay:
+//
+//     offset = ((T2 - T1) + (T3 - T4)) / 2      delay = (T4 - T1) - (T3 - T2)
+//
+// A server is asked several times and the exchange with the shortest
+// delay is kept, since the less time a packet spent on the road, the
+// less its timestamps can be off. Each server's answer is then really
+// an interval, offset plus or minus half the delay (and the server's
+// own stated error), and the servers are combined by Marzullo's
+// algorithm: the interval that the most servers agree on wins, and a
+// server whose interval lies outside it is called out as wrong.
+//
+// The clock is read to better than a millisecond even though the
+// library's wall clock counts whole milliseconds: at start the program
+// waits for the millisecond to tick over and notes the monotonic
+// clock's reading at that instant.
+//
+//     cobc -o sntp sntp.cb
+//     ./sntp                                  ask the usual public servers
+//     ./sntp time.cloudflare.com pool.ntp.org particular ones
+//     ./sntp -n 8 -m 100 SERVER               8 samples; exit status 1 if off by over 100 ms
+//     ./sntp -l 1123                          serve this machine's time on UDP port 1123
+//     cobc --unittest --run sntp.cb
+//
+// Nothing is ever set: this program only measures.
+
+import std;
+
+const i64 NTP_UNIX = 2208988800;        // seconds from 1900 to 1970
+const i64 NS = 1000000000;
+
+// ------------------------------------------------------------------ clock
+
+struct Clock
+{
+    i64 unix_ns;        // the wall clock at the instant ...
+    u64 mono_ns;        // ... the monotonic clock read this
+}
+
+// Waits for the wall clock's millisecond to change and pairs that
+// instant with the monotonic clock.
+fn Clock::start() : Clock
+{
+    i64 before = unix_ms();
+    while (true)
+    {
+        i64 now = unix_ms();
+        u64 mono = monotonic_ns();
+        if (now != before) { return Clock { .unix_ns = now * 1000000, .mono_ns = mono }; }
+        spin_hint();
+    }
+    Clock { .unix_ns = 0, .mono_ns = 0 }
+}
+
+// Nanoseconds since 1970 by this clock.
+fn Clock::now(ref<Clock, shared> c) : i64
+{
+    c.unix_ns + narrow<i64>(monotonic_ns() - c.mono_ns)
+}
+
+// ---------------------------------------------------------------- packets
+
+// An NTP timestamp: 32 bits of seconds since 1900 and 32 bits of
+// fraction. The seconds wrap in 2036; a value in the lower half of the
+// range is taken to be after the wrap.
+fn ntp_from_ns(i64 unix_ns) : u64
+{
+    i64 secs = unix_ns / NS + NTP_UNIX;
+    i64 frac_ns = unix_ns % NS;
+    if (frac_ns < 0)
+    {
+        secs -= 1;
+        frac_ns += NS;
+    }
+    u64 frac = (narrow<u64>(frac_ns) << 32) / narrow<u64>(NS);
+    (narrow_wrapping<u64>(secs) << 32) | frac
+}
+
+fn ns_from_ntp(u64 stamp) : i64
+{
+    i64 secs = narrow<i64>(stamp >> 32);
+    if (secs < 0x80000000) { secs += 0x100000000; }         // era 1: 2036 to 2172
+    i64 frac_ns = narrow<i64>(((stamp & 0xffffffff) * narrow<u64>(NS)) >> 32);
+    (secs - NTP_UNIX) * NS + frac_ns
+}
+
+struct Packet
+{
+    u8 leap;
+    u8 version;
+    u8 mode;
+    u8 stratum;
+    u8 poll;
+    i8 precision;
+    u32 root_delay;         // seconds, 16.16 fixed point
+    u32 root_dispersion;
+    array<u8, 4> ref_id;
+    u64 reference;
+    u64 origin;
+    u64 receive;
+    u64 transmit;
+}
+
+fn Packet::encode(ref<Packet, shared> p) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    Vec::push(&mut out, (p.leap << 6) | ((p.version & 7) << 3) | (p.mode & 7));
+    Vec::push(&mut out, p.stratum);
+    Vec::push(&mut out, p.poll);
+    Vec::push(&mut out, reinterpret<u8>(p.precision));
+    Vec::push_be(&mut out, p.root_delay);
+    Vec::push_be(&mut out, p.root_dispersion);
+    Vec::extend_from(&mut out, &p.ref_id);
+    Vec::push_be(&mut out, p.reference);
+    Vec::push_be(&mut out, p.origin);
+    Vec::push_be(&mut out, p.receive);
+    Vec::push_be(&mut out, p.transmit);
+    out
+}
+
+fn Packet::decode(slice<u8, shared> b) : Option<Packet>
+{
+    if (slice_len(b) < 48) { return None; }
+    Some(Packet {
+        .leap = b[0] >> 6,
+        .version = (b[0] >> 3) & 7,
+        .mode = b[0] & 7,
+        .stratum = b[1],
+        .poll = b[2],
+        .precision = reinterpret<i8>(b[3]),
+        .root_delay = read_be<u32>(b, 4),
+        .root_dispersion = read_be<u32>(b, 8),
+        .ref_id = [b[12], b[13], b[14], b[15]],
+        .reference = read_be<u64>(b, 16),
+        .origin = read_be<u64>(b, 24),
+        .receive = read_be<u64>(b, 32),
+        .transmit = read_be<u64>(b, 40),
+    })
+}
+
+// A 16.16 fixed-point count of seconds, as nanoseconds.
+fn short_ns(u32 fixed) : i64
+{
+    narrow<i64>((widen<u64>(fixed) * narrow<u64>(NS)) >> 16)
+}
+
+// ----------------------------------------------------------------- client
+
+struct Sample
+{
+    i64 offset_ns;          // the server's clock minus this one
+    i64 delay_ns;
+    Packet reply;
+}
+
+// The offset and delay of one exchange, from its four timestamps.
+fn measure(i64 t1, i64 t2, i64 t3, i64 t4) : Sample
+{
+    Sample {
+        .offset_ns = ((t2 - t1) + (t3 - t4)) / 2,
+        .delay_ns = max((t4 - t1) - (t3 - t2), 0),
+        .reply = Packet { .leap = 0, .version = 4, .mode = 4, .stratum = 0, .poll = 0, .precision = 0, .root_delay = 0,
+            .root_dispersion = 0, .ref_id = [0; 4], .reference = 0, .origin = 0, .receive = 0, .transmit = 0 },
+    }
+}
+
+fn query_once(ref<UdpSocket, exclusive> u, ref<Clock, shared> clock) : Result<Sample, String>
+{
+    i64 t1 = Clock::now(clock);
+    Packet ask = Packet { .leap = 0, .version = 4, .mode = 3, .stratum = 0, .poll = 0, .precision = 0, .root_delay = 0,
+        .root_dispersion = 0, .ref_id = [0; 4], .reference = 0, .origin = 0, .receive = 0, .transmit = ntp_from_ns(t1) };
+    if (Err(e) = UdpSocket::send(u, &Packet::encode(&ask))) { return Err(String::copy(NetError::text(&e))); }
+    while (true)
+    {
+        Vec<u8> bytes = match (UdpSocket::recv(u, 512))
+        {
+            Ok(b)         : b,
+            Err(TimedOut) : { return Err("no answer"); },
+            Err(e)        : { return Err(String::copy(NetError::text(&e))); },
+        };
+        i64 t4 = Clock::now(clock);
+        Packet reply = match (Packet::decode(&bytes))
+        {
+            Some(p) : p,
+            None    : { continue; },
+        };
+        // The answer must echo this question's timestamp: an old or forged reply does not.
+        if (reply.origin != ask.transmit) { continue; }
+        if (reply.mode != 4) { return Err("the reply is not a server's"); }
+        if (reply.stratum == 0)
+        {
+            // A "kiss of death": the reference id is a four-letter reason.
+            return Err(sprintf("the server declined (%s)", &ref_text(&reply)));
+        }
+        if (reply.leap == 3 || reply.stratum > 15 || reply.transmit == 0) { return Err("the server's clock is not synchronised"); }
+        Sample s = measure(t1, ns_from_ntp(reply.receive), ns_from_ntp(reply.transmit), t4);
+        s.reply = reply;
+        return Ok(s);
+    }
+    Err("no answer")
+}
+
+struct Outcome
+{
+    String name;
+    String address;
+    usize answers;
+    Option<Sample> best;        // the exchange with the least delay
+    String problem;
+}
+
+// Asks one server `samples` times and keeps the best exchange.
+fn ask_server(ref<String, shared> name, u16 port, usize samples, ref<Clock, shared> clock) : Outcome
+{
+    Outcome out = Outcome { .name = String::clone(name), .address = String::new(), .answers = 0, .best = None, .problem = String::new() };
+    Vec<SocketAddr> addrs = match (resolve(name, port))
+    {
+        Ok(v)  : v,
+        Err(e) :
+        {
+            out.problem = String::copy(NetError::text(&e));
+            return out;
+        },
+    };
+    if (Vec::len(&addrs) == 0)
+    {
+        out.problem = "no address";
+        return out;
+    }
+    SocketAddr to = addrs[0];
+    out.address = IpAddr::text(&to.ip);
+    IpAddr any = match (to.ip)
+    {
+        V4(_) : IpAddr::unspecified_v4(),
+        V6(_) : IpAddr::unspecified_v6(),
+    };
+    UdpSocket u = match (UdpSocket::bind(SocketAddr::new(any, 0)))
+    {
+        Ok(u)  : u,
+        Err(e) :
+        {
+            out.problem = String::copy(NetError::text(&e));
+            return out;
+        },
+    };
+    if (Err(e) = UdpSocket::connect(&mut u, to))
+    {
+        out.problem = String::copy(NetError::text(&e));
+        return out;
+    }
+    UdpSocket::set_read_timeout_ms(&mut u, 1500);
+    foreach (i in 0..samples)
+    {
+        if (i > 0) { sleep_ms(80); }
+        match (query_once(&mut u, clock))
+        {
+            Ok(s)    :
+            {
+                out.answers += 1;
+                bool better = match (&out.best)
+                {
+                    Some(b) : s.delay_ns < b.delay_ns,
+                    None    : true,
+                };
+                if (better) { out.best = Some(s); }
+            },
+            Err(why) :
+            {
+                out.problem = why;
+                if (out.answers == 0 && i >= 1) { break; }      // silent twice: stop asking
+            },
+        }
+    }
+    out
+}
+
+// What the server says its own time comes from: for a primary server
+// four letters (GPS, PPS, ...), otherwise the address of its source.
+fn ref_text(ref<Packet, shared> p) : String
+{
+    if (p.stratum <= 1)
+    {
+        String out = String::new();
+        foreach (b in p.ref_id)
+        {
+            if (b > 0x20 && b < 0x7f) { String::push_ascii(&mut out, b); }
+        }
+        return out;
+    }
+    sprintf("%d.%d.%d.%d", p.ref_id[0], p.ref_id[1], p.ref_id[2], p.ref_id[3])
+}
+
+// ----------------------------------------------------- Marzullo's algorithm
+
+struct Edge
+{
+    i64 at;
+    i32 kind;       // -1: an interval starts here; +1: one ends
+}
+
+fn edge_less(ref<Edge, shared> a, ref<Edge, shared> b) : bool
+{
+    if (a.at != b.at) { a.at < b.at } else { a.kind < b.kind }
+}
+
+struct Agreement
+{
+    usize count;        // how many intervals contain the whole of lo..hi
+    i64 lo;
+    i64 hi;
+}
+
+// Given intervals as (lo, hi) pairs, the stretch covered by the most of
+// them. Every start and end is put on one line in order; walking along
+// it, the number of intervals open rises at a start and falls at an
+// end, and the best stretch begins where that number is highest.
+fn marzullo(slice<i64, shared> los, slice<i64, shared> his) : Agreement
+{
+    Vec<Edge> edges = Vec::new();
+    foreach (i in 0..slice_len(los))
+    {
+        Vec::push(&mut edges, Edge { .at = los[i], .kind = -1 });
+        Vec::push(&mut edges, Edge { .at = his[i], .kind = 1 });
+    }
+    Vec::sort_by(&mut edges, edge_less);
+    Agreement best = Agreement { .count = 0, .lo = 0, .hi = 0 };
+    usize open = 0;
+    foreach (i in 0..Vec::len(&edges))
+    {
+        if (edges[i].kind < 0)
+        {
+            open += 1;
+            if (open > best.count && i + 1 < Vec::len(&edges))
+            {
+                best = Agreement { .count = open, .lo = edges[i].at, .hi = edges[i + 1].at };
+            }
+        }
+        else
+        {
+            open -= 1;
+        }
+    }
+    best
+}
+
+// ----------------------------------------------------------------- server
+
+fn serve(UdpSocket u, ref<Clock, shared> clock, u8 stratum, ref<AtomicBool, shared> stop, bool quiet) : u64
+{
+    UdpSocket::set_read_timeout_ms(&mut u, 250);
+    u64 answered = 0;
+    i64 started = Clock::now(clock);
+    while (!AtomicBool::load(stop))
+    {
+        if (interrupt_requested()) { break; }
+        Datagram d = match (UdpSocket::recv_from(&mut u, 512))
+        {
+            Ok(d)  : d,
+            Err(_) : { continue; },
+        };
+        i64 received = Clock::now(clock);
+        Packet ask = match (Packet::decode(&d.data))
+        {
+            Some(p) : p,
+            None    : { continue; },
+        };
+        // Only a client's question is answered; answering replies would let two servers be set talking to each other for ever.
+        if (ask.mode != 3 || ask.version < 1) { continue; }
+        Packet reply = Packet {
+            .leap = 0,
+            .version = min(ask.version, 4),
+            .mode = 4,
+            .stratum = stratum,
+            .poll = ask.poll,
+            .precision = -20,                   // about a microsecond
+            .root_delay = 0,
+            .root_dispersion = 655,             // 10 ms: this clock is only as good as the machine's
+            .ref_id = [127, 127, 1, 0],         // by convention, "my own undisciplined clock"
+            .reference = ntp_from_ns(started),
+            .origin = ask.transmit,
+            .receive = ntp_from_ns(received),
+            .transmit = ntp_from_ns(Clock::now(clock)),
+        };
+        if (Ok(_) = UdpSocket::send_to(&mut u, &Packet::encode(&reply), d.from))
+        {
+            answered += 1;
+            if (!quiet)
+            {
+                printf("%s  answered %s\n", &iso_from_unix_ms(received / 1000000), &SocketAddr::text(&d.from));
+                flush_stdout();
+            }
+        }
+    }
+    answered
+}
+
+// ------------------------------------------------------------------ report
+
+fn ms(i64 ns) : f64
+{
+    to_float<f64>(ns) / 1000000.0
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("sntp [options] [SERVER...]   |   sntp -l PORT"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String count_text = Option::unwrap_or(Args::option(&mut a, "samples", "n", "N", "exchanges with each server (default 4)"), "4");
+    String port_text = Option::unwrap_or(Args::option(&mut a, "port", "p", "PORT", "the servers' UDP port (default 123)"), "123");
+    Option<String> limit_text = Args::option(&mut a, "max-offset", "m", "MS", "exit with status 1 when the clock is off by more");
+    Option<String> listen = Args::option(&mut a, "listen", "l", "PORT", "be a server: answer with this machine's time");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> servers = Args::finish(&mut a)?;
+    if (help)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(0);
+    }
+    Clock clock = Clock::start();
+
+    if (Some(l) = &listen)
+    {
+        u16 at = match (StringView::parse<u16>(l))
+        {
+            Ok(p)  : p,
+            Err(_) : { return Err(sprintf("`%s` is not a port", l)); },
+        };
+        UdpSocket u = match (UdpSocket::bind(SocketAddr::new(IpAddr::unspecified_v4(), at)))
+        {
+            Ok(u)  : u,
+            Err(e) : { return Err(sprintf("cannot listen on UDP port %d: %s", at, NetError::text(&e))); },
+        };
+        printf("serving this machine's time on UDP port %d, as stratum 10  (Ctrl-C stops)\n", UdpSocket::local_addr(&u).port);
+        flush_stdout();
+        watch_interrupts();
+        AtomicBool stop = AtomicBool::new(false);
+        u64 answered = serve(u, &clock, 10, &stop, false);
+        printf("\nstopped: %d questions answered\n", answered);
+        return Ok(0);
+    }
+
+    usize samples = match (StringView::parse<usize>(&count_text))
+    {
+        Ok(n)  : min(max(n, 1), 32),
+        Err(_) : { return Err(sprintf("`%s` is not a number of samples", &count_text)); },
+    };
+    u16 port = match (StringView::parse<u16>(&port_text))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &port_text)); },
+    };
+    if (Vec::len(&servers) == 0)
+    {
+        foreach (s in ["time.cloudflare.com", "time.google.com", "time.apple.com", "ntp.ubuntu.com", "0.pool.ntp.org", "1.pool.ntp.org"])
+        {
+            Vec::push(&mut servers, String::copy(s));
+        }
+    }
+
+    // Every server at once: each thread sleeps on its own socket.
+    Vec<handle<Outcome>> asking = Vec::new();
+    foreach (s in &servers) { Vec::push(&mut asking, spawn(ask_server, s, port, samples, &clock)); }
+    Vec<Outcome> outcomes = Vec::new();
+    while (Some(h) = Vec::pop(&mut asking)) { Vec::push(&mut outcomes, join(h)); }
+    Vec::reverse(&mut outcomes);
+
+    printf("%-24s %-16s %-3s %-16s %12s %10s  %s\n", "server", "address", "st", "its source", "offset ms", "delay ms", "answers");
+    Vec<i64> los = Vec::new();
+    Vec<i64> his = Vec::new();
+    Vec<usize> who = Vec::new();
+    foreach (i, o in &outcomes)
+    {
+        match (&o.best)
+        {
+            Some(s) :
+            {
+                printf("%-24s %-16s %-3d %-16s %+12.3f %10.3f  %d/%d\n", &o.name, &o.address, s.reply.stratum, &ref_text(&s.reply),
+                    ms(s.offset_ns), ms(s.delay_ns), o.answers, samples);
+                // The truth lies within half the delay of the measured offset, give or take
+                // the error the server admits to (its distance from the reference clock).
+                i64 slack = s.delay_ns / 2 + short_ns(s.reply.root_dispersion) + short_ns(s.reply.root_delay) / 2;
+                Vec::push(&mut los, s.offset_ns - slack);
+                Vec::push(&mut his, s.offset_ns + slack);
+                Vec::push(&mut who, i);
+            },
+            None    : printf("%-24s %-16s %s\n", &o.name, &o.address, &o.problem),
+        }
+    }
+    if (Vec::len(&los) == 0)
+    {
+        printf("\nno server answered\n");
+        return Ok(2);
+    }
+    Agreement best = marzullo(&los, &his);
+    i64 offset = (best.lo + best.hi) / 2;
+    i64 error = (best.hi - best.lo) / 2;
+    printf("\n");
+    foreach (k in 0..Vec::len(&los))
+    {
+        if (his[k] < best.lo || los[k] > best.hi)
+        {
+            printf("%s disagrees with the others: its time is outside what they agree on\n", &outcomes[who[k]].name);
+        }
+    }
+    String direction = if (offset < 0) { "ahead of" } else { "behind" };
+    i64 size = if (offset < 0) { -offset } else { offset };
+    printf("%d of %d server%s agree%s: this clock is %.3f ms %s true time, give or take %.3f ms\n", best.count, Vec::len(&los),
+        if (Vec::len(&los) == 1) { "" } else { "s" }, if (best.count == 1) { "s" } else { "" }, ms(size), &direction, ms(error));
+    printf("true time is about %s\n", &iso_from_unix_ms((Clock::now(&clock) + offset) / 1000000));
+    if (Some(limit) = &limit_text)
+    {
+        f64 allowed = match (StringView::parse<f64>(limit))
+        {
+            Ok(x)  : x,
+            Err(_) : { return Err(sprintf("`%s` is not a number of milliseconds", limit)); },
+        };
+        if (ms(size) > allowed)
+        {
+            printf("that is more than the %v ms allowed\n", allowed);
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("sntp: %s\n", &e);
+            2
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "timestamps convert both ways"
+{
+    assert(ntp_from_ns(0) == 2208988800 << 32);
+    assert(ns_from_ntp(2208988800 << 32) == 0);
+    // Half a second is half of 2^32.
+    assert(ntp_from_ns(1500000000) == ((2208988801: u64) << 32) | 0x80000000);
+    // Round trips lose less than a nanosecond's worth of fraction.
+    Rng r = Rng::new(5);
+    foreach (i in 0..100000)
+    {
+        i64 t = narrow<i64>(Rng::below(&mut r, 4000000000)) * NS + narrow<i64>(Rng::below(&mut r, 1000000000));
+        i64 back = ns_from_ntp(ntp_from_ns(t));
+        assert(t - back >= 0 && t - back <= 1);
+    }
+    // After the wrap of 2036 the seconds start again from 0.
+    i64 y2040 = 2208988800 * NS;       // 2040-01-01 is 2208988800 seconds after 1970, as it happens
+    assert((ntp_from_ns(y2040) >> 32) < 0x80000000 && ns_from_ntp(ntp_from_ns(y2040)) == y2040);
+}
+
+unittest "packets survive the wire"
+{
+    Packet p = Packet { .leap = 1, .version = 4, .mode = 4, .stratum = 2, .poll = 6, .precision = -23, .root_delay = 0x00010000,
+        .root_dispersion = 0x00008000, .ref_id = [10, 20, 30, 40], .reference = 1, .origin = 2, .receive = 3,
+        .transmit = 0xfedcba9876543210 };
+    Vec<u8> wire = Packet::encode(&p);
+    assert(Vec::len(&wire) == 48 && wire[0] == 0x64 && wire[3] == 0xe9);
+    Packet q = Option::unwrap(Packet::decode(&wire));
+    assert(q.leap == 1 && q.version == 4 && q.mode == 4 && q.stratum == 2 && q.precision == -23 && q.transmit == p.transmit);
+    assert(short_ns(q.root_delay) == NS && short_ns(q.root_dispersion) == NS / 2);
+    assert(ref_text(&q) == "10.20.30.40");
+    assert(Option::is_none(&Packet::decode(&wire[0..47])));
+}
+
+unittest "offset and delay from four timestamps"
+{
+    // This clock is 250 ms slow; the road takes 30 ms out and 50 ms back; the server thinks for 5 ms.
+    i64 t1 = 1000 * 1000000;
+    i64 t2 = t1 + 30000000 + 250000000;
+    i64 t3 = t2 + 5000000;
+    i64 t4 = t1 + 30000000 + 5000000 + 50000000;
+    Sample s = measure(t1, t2, t3, t4);
+    assert(s.delay_ns == 80000000);
+    // The asymmetry of the road (10 ms either side of the middle) is the error, and within half the delay.
+    assert(s.offset_ns == 240000000);
+    assert(250000000 - s.offset_ns <= s.delay_ns / 2);
+}
+
+unittest "Marzullo's algorithm"
+{
+    // The textbook case: 8..12, 11..13 and 10..12 agree on 11..12.
+    Agreement a = marzullo(&[8: i64, 11, 10], &[12: i64, 13, 12]);
+    assert(a.count == 3 && a.lo == 11 && a.hi == 12);
+    // One clock far off does not move the answer.
+    a = marzullo(&[8: i64, 11, 10, 500], &[12: i64, 13, 12, 501]);
+    assert(a.count == 3 && a.lo == 11 && a.hi == 12);
+    // Two camps: the larger wins.
+    a = marzullo(&[0: i64, 1, 100, 101, 102], &[10: i64, 11, 110, 111, 112]);
+    assert(a.count == 3 && a.lo == 102 && a.hi == 110);
+    a = marzullo(&[5: i64], &[9: i64]);
+    assert(a.count == 1 && a.lo == 5 && a.hi == 9);
+    // Against brute force on random intervals: no point is covered by more than `count`,
+    // and every point of the answer is covered by exactly that many.
+    Rng r = Rng::new(21);
+    foreach (round in 0..500)
+    {
+        Vec<i64> los = Vec::new();
+        Vec<i64> his = Vec::new();
+        foreach (k in 0..1 + Rng::below(&mut r, 8))
+        {
+            i64 lo = narrow<i64>(Rng::below(&mut r, 60));
+            Vec::push(&mut los, lo);
+            Vec::push(&mut his, lo + 1 + narrow<i64>(Rng::below(&mut r, 30)));
+        }
+        Agreement got = marzullo(&los, &his);
+        usize most = 0;
+        foreach (x2 in 0: i64..200)
+        {
+            // Half-integer points, so that an interval's two ends count as inside it.
+            usize cover = 0;
+            foreach (k in 0..Vec::len(&los))
+            {
+                if (2 * los[k] <= x2 && x2 <= 2 * his[k]) { cover += 1; }
+            }
+            most = max(most, cover);
+            if (x2 >= 2 * got.lo && x2 <= 2 * got.hi) { assert(cover >= got.count); }
+        }
+        assert(most == got.count);
+    }
+}
+
+unittest "client and server agree with themselves over the loopback"
+{
+    Clock clock = Clock::start();
+    UdpSocket u = Result::unwrap(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    u16 port = UdpSocket::local_addr(&u).port;
+    AtomicBool stop = AtomicBool::new(false);
+    handle<u64> server = spawn(serve, u, &clock, 10, &stop, true);
+    String name = "127.0.0.1";
+    Outcome o = ask_server(&name, port, 5, &clock);
+    AtomicBool::store(&stop, true);
+    assert(join(server) == 5);
+    assert(o.answers == 5);
+    Sample s = Option::unwrap(o.best);
+    // The same clock at both ends: the offset is nothing but measurement noise.
+    assert(s.reply.stratum == 10 && ref_text(&s.reply) == "127.127.1.0");
+    assert(s.offset_ns > -2000000 && s.offset_ns < 2000000, "offset %d ns", s.offset_ns);
+    assert(s.delay_ns < 50000000);
+
+    // A server that answers nothing is reported, not waited on for ever.
+    UdpSocket mute = Result::unwrap(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    Outcome none = ask_server(&name, UdpSocket::local_addr(&mute).port, 3, &clock);
+    assert(none.answers == 0 && Option::is_none(&none.best) && none.problem == "no answer");
+}

@@ -1,0 +1,633 @@
+// maxflow.cb -- maximum flow by Dinic's algorithm, with its proof attached.
+//
+// How much can flow from a source to a sink through a network of pipes
+// of given capacities? Dinic's algorithm answers in rounds. Each round
+// a breadth-first search labels every node with its distance from the
+// source through pipes that still have room; then flow is pushed only
+// along pipes that go one level deeper, until no such path is left (a
+// "blocking flow"). Every round makes the sink at least one level
+// further away, so there are at most as many rounds as nodes.
+//
+// The answer comes with a certificate. When the algorithm stops, the
+// nodes still reachable from the source form one side of a cut, and
+// the capacity of the pipes crossing that cut equals the flow. No flow
+// can exceed any cut, so a flow that equals one is maximum: the check
+// needs no trust in the algorithm that found it.
+//
+// Three uses:
+//   1. assigning workers to jobs (bipartite matching), against a
+//      search of every assignment;
+//   2. cleaning a noisy black-and-white picture: the best picture is a
+//      minimum cut (Greig, Porteous and Seheult, 1989), against every
+//      possible picture on tiny cases;
+//   3. random networks, against Edmonds-Karp, which finds one shortest
+//      augmenting path at a time and is far slower for it.
+//
+//     cobc -o maxflow maxflow.cb
+//     ./maxflow
+//     cobc --unittest --run maxflow.cb
+
+import std;
+
+const u32 NONE = 0xFFFFFFFF;
+
+// A network. Edges come in pairs: edge e and edge e ^ 1 run opposite
+// ways between the same two nodes, and pushing flow along one adds the
+// same amount of room to the other, so a later path can undo it.
+struct Net
+{
+    usize nodes;
+    Vec<u32> first;     // per node: its first edge, or NONE
+    Vec<u32> next;      // per edge: the next edge out of the same node
+    Vec<u32> to;
+    Vec<i64> room;      // capacity not yet used
+    Vec<i64> capacity;  // as given
+}
+
+fn Net::new(usize nodes) : Net
+{
+    Net { .nodes = nodes, .first = Vec::filled(nodes, NONE), .next = Vec::new(), .to = Vec::new(), .room = Vec::new(),
+        .capacity = Vec::new() }
+}
+
+fn Net::half(ref<Net, exclusive> n, usize from, usize to, i64 capacity)
+{
+    Vec::push(&mut n.next, n.first[from]);
+    n.first[from] = narrow<u32>(Vec::len(&n.to));
+    Vec::push(&mut n.to, narrow<u32>(to));
+    Vec::push(&mut n.room, capacity);
+    Vec::push(&mut n.capacity, capacity);
+}
+
+// A pipe from `from` to `to`; `back` is its capacity the other way (0
+// for a one-way pipe).
+fn Net::pipe(ref<Net, exclusive> n, usize from, usize to, i64 capacity, i64 back)
+{
+    Net::half(n, from, to, capacity);
+    Net::half(n, to, from, back);
+}
+
+fn Net::empty(ref<Net, exclusive> n)
+{
+    foreach (e in 0..Vec::len(&n.room)) { n.room[e] = n.capacity[e]; }
+}
+
+// Levels by breadth-first search through edges with room; whether the
+// sink was reached.
+fn levels(ref<Net, shared> n, usize source, usize sink, ref<Vec<u32>, exclusive> level) : bool
+{
+    foreach (v in 0..n.nodes) { level[v] = NONE; }
+    Vec<u32> queue = Vec::new();
+    level[source] = 0;
+    Vec::push(&mut queue, narrow<u32>(source));
+    usize head = 0;
+    while (head < Vec::len(&queue))
+    {
+        usize v = widen<usize>(queue[head]);
+        head += 1;
+        u32 e = n.first[v];
+        while (e != NONE)
+        {
+            usize w = widen<usize>(n.to[widen<usize>(e)]);
+            if (n.room[widen<usize>(e)] > 0 && level[w] == NONE)
+            {
+                level[w] = level[v] + 1;
+                Vec::push(&mut queue, narrow<u32>(w));
+            }
+            e = n.next[widen<usize>(e)];
+        }
+    }
+    level[sink] != NONE
+}
+
+// Dinic's algorithm. The depth-first search for a blocking flow is
+// written with its own stack (the path so far), so a long thin network
+// cannot overflow the machine's. `arc[v]` is the next edge of v to try:
+// an edge found useless in this round is never looked at again in it.
+fn dinic(ref<Net, exclusive> n, usize source, usize sink) : i64
+{
+    i64 total = 0;
+    Vec<u32> level = Vec::filled(n.nodes, NONE);
+    Vec<u32> arc = Vec::filled(n.nodes, NONE);
+    Vec<u32> path = Vec::new();
+    while (levels(n, source, sink, &mut level))
+    {
+        foreach (v in 0..n.nodes) { arc[v] = n.first[v]; }
+        Vec::clear(&mut path);
+        usize v = source;
+        while (true)
+        {
+            if (v == sink)
+            {
+                // A path: push as much as its narrowest edge allows.
+                i64 push = max_value<i64>();
+                foreach (e in &path) { push = min(push, n.room[widen<usize>(*e)]); }
+                usize first_full = Vec::len(&path);
+                foreach (i, e in &path)
+                {
+                    usize k = widen<usize>(*e);
+                    n.room[k] -= push;
+                    n.room[k ^ 1] += push;
+                    if (n.room[k] == 0 && first_full == Vec::len(&path)) { first_full = i; }
+                }
+                total += push;
+                // Go back only as far as the first edge that is now full.
+                v = widen<usize>(n.to[widen<usize>(path[first_full]) ^ 1]);
+                Vec::truncate(&mut path, first_full);
+                continue;
+            }
+            // Advance along the next edge that has room and goes one level down.
+            bool advanced = false;
+            while (arc[v] != NONE)
+            {
+                usize e = widen<usize>(arc[v]);
+                usize w = widen<usize>(n.to[e]);
+                if (n.room[e] > 0 && level[w] == level[v] + 1)
+                {
+                    Vec::push(&mut path, narrow<u32>(e));
+                    v = w;
+                    advanced = true;
+                    break;
+                }
+                arc[v] = n.next[e];
+            }
+            if (advanced) { continue; }
+            // A dead end: nothing more leaves v this round.
+            if (v == source) { break; }
+            level[v] = NONE;
+            usize e = widen<usize>(Option::unwrap(Vec::pop(&mut path)));
+            v = widen<usize>(n.to[e ^ 1]);
+        }
+    }
+    total
+}
+
+// Edmonds-Karp: one shortest augmenting path per breadth-first search.
+// Simpler, slower, and written without looking at the function above.
+fn edmonds_karp(ref<Net, exclusive> n, usize source, usize sink) : i64
+{
+    i64 total = 0;
+    Vec<u32> came_by = Vec::filled(n.nodes, NONE);
+    Vec<bool> seen = Vec::filled(n.nodes, false);
+    Vec<u32> queue = Vec::new();
+    while (true)
+    {
+        foreach (v in 0..n.nodes) { seen[v] = false; }
+        Vec::clear(&mut queue);
+        Vec::push(&mut queue, narrow<u32>(source));
+        seen[source] = true;
+        usize head = 0;
+        while (head < Vec::len(&queue) && !seen[sink])
+        {
+            usize v = widen<usize>(queue[head]);
+            head += 1;
+            u32 e = n.first[v];
+            while (e != NONE)
+            {
+                usize w = widen<usize>(n.to[widen<usize>(e)]);
+                if (n.room[widen<usize>(e)] > 0 && !seen[w])
+                {
+                    seen[w] = true;
+                    came_by[w] = e;
+                    Vec::push(&mut queue, narrow<u32>(w));
+                }
+                e = n.next[widen<usize>(e)];
+            }
+        }
+        if (!seen[sink]) { break; }
+        i64 push = max_value<i64>();
+        usize v = sink;
+        while (v != source)
+        {
+            usize e = widen<usize>(came_by[v]);
+            push = min(push, n.room[e]);
+            v = widen<usize>(n.to[e ^ 1]);
+        }
+        v = sink;
+        while (v != source)
+        {
+            usize e = widen<usize>(came_by[v]);
+            n.room[e] -= push;
+            n.room[e ^ 1] += push;
+            v = widen<usize>(n.to[e ^ 1]);
+        }
+        total += push;
+    }
+    total
+}
+
+// The nodes on the source's side of the cut: those reachable through
+// edges that still have room.
+fn source_side(ref<Net, shared> n, usize source) : Vec<bool>
+{
+    Vec<bool> side = Vec::filled(n.nodes, false);
+    Vec<u32> stack = Vec::new();
+    side[source] = true;
+    Vec::push(&mut stack, narrow<u32>(source));
+    while (Some(v) = Vec::pop(&mut stack))
+    {
+        u32 e = n.first[widen<usize>(v)];
+        while (e != NONE)
+        {
+            usize w = widen<usize>(n.to[widen<usize>(e)]);
+            if (n.room[widen<usize>(e)] > 0 && !side[w])
+            {
+                side[w] = true;
+                Vec::push(&mut stack, narrow<u32>(w));
+            }
+            e = n.next[widen<usize>(e)];
+        }
+    }
+    side
+}
+
+// The certificate. The network's state is a legal flow of value `flow`
+// (no edge over capacity, nothing gained or lost at any node between
+// source and sink), and some cut has exactly that capacity.
+fn certified(ref<Net, shared> n, usize source, usize sink, i64 flow) : bool
+{
+    usize edges = Vec::len(&n.to);
+    usize e = 0;
+    while (e < edges)
+    {
+        // What one of a pair lost the other gained, and neither is negative.
+        if (n.room[e] < 0 || n.room[e + 1] < 0) { return false; }
+        if (n.room[e] + n.room[e + 1] != n.capacity[e] + n.capacity[e + 1]) { return false; }
+        e += 2;
+    }
+    foreach (v in 0..n.nodes)
+    {
+        i64 out = 0;
+        u32 k = n.first[v];
+        while (k != NONE)
+        {
+            out += n.capacity[widen<usize>(k)] - n.room[widen<usize>(k)];
+            k = n.next[widen<usize>(k)];
+        }
+        i64 want = if (v == source) { flow } else if (v == sink) { -flow } else { 0 };
+        if (out != want) { return false; }
+    }
+    Vec<bool> side = source_side(n, source);
+    if (side[sink]) { return false; }
+    i64 cut = 0;
+    foreach (v in 0..n.nodes)
+    {
+        if (!side[v]) { continue; }
+        u32 k = n.first[v];
+        while (k != NONE)
+        {
+            if (!side[widen<usize>(n.to[widen<usize>(k)])]) { cut += n.capacity[widen<usize>(k)]; }
+            k = n.next[widen<usize>(k)];
+        }
+    }
+    cut == flow
+}
+
+// ---------------------------------------------------- 1. workers and jobs
+
+// The most pairs that can be made when `can[w]` holds the jobs worker w
+// can do: a source feeds each worker one unit, each job passes one unit
+// to the sink, and a unit of flow is a pairing.
+fn matching(slice<Vec<usize>, shared> can, usize jobs, ref<Vec<usize>, exclusive> job_of) : i64
+{
+    usize workers = slice_len(can);
+    usize source = workers + jobs;
+    usize sink = source + 1;
+    Net n = Net::new(sink + 1);
+    foreach (w in 0..workers)
+    {
+        Net::pipe(&mut n, source, w, 1, 0);
+        foreach (j in &can[w]) { Net::pipe(&mut n, w, workers + *j, 1, 0); }
+    }
+    foreach (j in 0..jobs) { Net::pipe(&mut n, workers + j, sink, 1, 0); }
+    i64 pairs = dinic(&mut n, source, sink);
+    if (!certified(&n, source, sink, pairs)) { return -1; }
+    // A worker's used edge to a job says which job.
+    foreach (w in 0..workers)
+    {
+        Vec::push(job_of, jobs);
+        u32 e = n.first[w];
+        while (e != NONE)
+        {
+            usize k = widen<usize>(e);
+            if (n.capacity[k] == 1 && n.room[k] == 0) { job_of[w] = widen<usize>(n.to[k]) - workers; }
+            e = n.next[k];
+        }
+    }
+    pairs
+}
+
+// The same number by trying everything: the sets of jobs that can be
+// taken after the first w workers have chosen (or sat out).
+fn matching_by_search(slice<Vec<usize>, shared> can, usize jobs) : i64
+{
+    Vec<bool> reachable = Vec::filled((1: usize) << narrow<u32>(jobs), false);
+    reachable[0] = true;
+    foreach (w in 0..slice_len(can))
+    {
+        // Larger sets first, so a worker is not given two jobs in one pass.
+        usize mask = Vec::len(&reachable);
+        while (mask > 0)
+        {
+            mask -= 1;
+            if (!reachable[mask]) { continue; }
+            foreach (j in &can[w])
+            {
+                usize bit = (1: usize) << narrow<u32>(*j);
+                if ((mask & bit) == 0) { reachable[mask | bit] = true; }
+            }
+        }
+    }
+    u32 best = 0;
+    foreach (mask, r in &reachable)
+    {
+        if (*r) { best = max(best, count_ones(mask)); }
+    }
+    widen<i64>(best)
+}
+
+// ---------------------------------------------------- 2. cleaning a picture
+
+const i64 KEEP = 3;         // the cost of a pixel differing from what was seen
+const i64 SMOOTH = 2;       // the cost of two neighbours differing
+
+// The cost of picture `x` as an explanation of the noisy picture `seen`.
+fn picture_cost(slice<bool, shared> x, slice<bool, shared> seen, usize width) : i64
+{
+    i64 cost = 0;
+    usize n = slice_len(x);
+    foreach (i in 0..n)
+    {
+        if (x[i] != seen[i]) { cost += KEEP; }
+        if (i % width + 1 < width && x[i] != x[i + 1]) { cost += SMOOTH; }
+        if (i + width < n && x[i] != x[i + width]) { cost += SMOOTH; }
+    }
+    cost
+}
+
+// The cheapest picture of all 2^n, found as a minimum cut. A pixel on
+// the source's side is black. Cutting source->pixel makes it white and
+// costs KEEP if it was seen black; cutting pixel->sink makes it black
+// and costs KEEP if it was seen white; neighbours on opposite sides
+// cut the pipe between them, costing SMOOTH.
+fn clean(slice<bool, shared> seen, usize width, ref<i64, exclusive> cost) : Vec<bool>
+{
+    usize n = slice_len(seen);
+    usize source = n;
+    usize sink = n + 1;
+    Net net = Net::new(n + 2);
+    foreach (i in 0..n)
+    {
+        if (seen[i]) { Net::pipe(&mut net, source, i, KEEP, 0); } else { Net::pipe(&mut net, i, sink, KEEP, 0); }
+        if (i % width + 1 < width) { Net::pipe(&mut net, i, i + 1, SMOOTH, SMOOTH); }
+        if (i + width < n) { Net::pipe(&mut net, i, i + width, SMOOTH, SMOOTH); }
+    }
+    i64 flow = dinic(&mut net, source, sink);
+    *cost = if (certified(&net, source, sink, flow)) { flow } else { -1 };
+    Vec<bool> side = source_side(&net, source);
+    Vec::truncate(&mut side, n);
+    side
+}
+
+fn show(slice<bool, shared> picture, usize width)
+{
+    usize i = 0;
+    while (i < slice_len(picture))
+    {
+        String line = "   ";
+        foreach (x in 0..width) { String::push_ascii(&mut line, if (picture[i + x]) { b'#' } else { b'.' }); }
+        printf("%s\n", &line);
+        i += width;
+    }
+}
+
+// A picture with something round, something square and something thin in it.
+fn sample_picture(usize width, usize height) : Vec<bool>
+{
+    Vec<bool> p = Vec::new();
+    foreach (y in 0: i64..narrow<i64>(height))
+    {
+        foreach (x in 0: i64..narrow<i64>(width))
+        {
+            bool disc = (x - 13) * (x - 13) + 4 * (y - 9) * (y - 9) <= 144;
+            bool frame = x >= 30 && x <= 46 && y >= 3 && y <= 15 && !(x >= 34 && x <= 42 && y >= 6 && y <= 12);
+            bool bar = y >= 2 && y <= 16 && abs(x - 52 - (y - 2) / 2) <= 1;
+            Vec::push(&mut p, disc || frame || bar);
+        }
+    }
+    p
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+// Layers of nodes, each joined to a few nodes of the next layer.
+fn layered(ref<Rng, exclusive> r, usize layers, usize width, usize fan) : Net
+{
+    usize n = layers * width + 2;
+    usize source = n - 2;
+    usize sink = n - 1;
+    Net net = Net::new(n);
+    foreach (i in 0..width)
+    {
+        Net::pipe(&mut net, source, i, 1 + narrow<i64>(Rng::below(r, 100)), 0);
+        Net::pipe(&mut net, (layers - 1) * width + i, sink, 1 + narrow<i64>(Rng::below(r, 100)), 0);
+    }
+    foreach (layer in 0..layers - 1)
+    {
+        foreach (i in 0..width)
+        {
+            foreach (k in 0..fan)
+            {
+                usize target = (layer + 1) * width + narrow<usize>(Rng::below(r, widen<u64>(width)));
+                Net::pipe(&mut net, layer * width + i, target, 1 + narrow<i64>(Rng::below(r, 30)), 0);
+            }
+        }
+    }
+    net
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+    Rng r = Rng::new(1989);
+
+    printf("1. Workers and jobs\n");
+    array<str, 6> people = ["Ada", "Blaise", "Carl", "Dana", "Emmy", "Fred"];
+    array<str, 6> jobs = ["welding", "wiring", "painting", "plumbing", "roofing", "tiling"];
+    Vec<Vec<usize>> can = Vec::new();
+    Vec::push(&mut can, Vec::from_slice(&[0: usize, 1]));
+    Vec::push(&mut can, Vec::from_slice(&[0: usize]));
+    Vec::push(&mut can, Vec::from_slice(&[1: usize, 2, 3]));
+    Vec::push(&mut can, Vec::from_slice(&[2: usize]));
+    Vec::push(&mut can, Vec::from_slice(&[2: usize, 3]));
+    Vec::push(&mut can, Vec::from_slice(&[3: usize, 4, 5]));
+    Vec<usize> job_of = Vec::new();
+    i64 pairs = matching(&can, 6, &mut job_of);
+    foreach (w in 0..6)
+    {
+        printf("   %-7s %s\n", people[w], if (job_of[w] < 6) { jobs[job_of[w]] } else { "(nothing left that they can do)" });
+    }
+    printf("   %d of 6 placed; a search of every assignment also finds %d  %s\n", pairs, matching_by_search(&can, 6),
+        check(pairs == matching_by_search(&can, 6), &mut failures));
+    usize same = 0;
+    foreach (round in 0..500)
+    {
+        usize workers = 1 + narrow<usize>(Rng::below(&mut r, 12));
+        usize njobs = 1 + narrow<usize>(Rng::below(&mut r, 12));
+        Vec<Vec<usize>> random_can = Vec::new();
+        foreach (w in 0..workers)
+        {
+            Vec<usize> list = Vec::new();
+            foreach (j in 0..njobs)
+            {
+                if (Rng::below(&mut r, 100) < 25) { Vec::push(&mut list, j); }
+            }
+            Vec::push(&mut random_can, list);
+        }
+        Vec<usize> ignored = Vec::new();
+        if (matching(&random_can, njobs, &mut ignored) == matching_by_search(&random_can, njobs)) { same += 1; }
+    }
+    printf("   500 random cases of up to 12 workers and 12 jobs: %d agree with the search  %s\n", same, check(same == 500, &mut failures));
+
+    printf("\n2. Cleaning a picture\n");
+    usize width = 64;
+    usize height = 19;
+    Vec<bool> truth = sample_picture(width, height);
+    Vec<bool> seen = Vec::clone(&truth);
+    foreach (i in 0..Vec::len(&seen))
+    {
+        if (Rng::below(&mut r, 100) < 12) { seen[i] = !seen[i]; }
+    }
+    i64 cost = 0;
+    Vec<bool> cleaned = clean(&seen, width, &mut cost);
+    usize wrong_before = 0;
+    usize wrong_after = 0;
+    foreach (i in 0..Vec::len(&truth))
+    {
+        if (seen[i] != truth[i]) { wrong_before += 1; }
+        if (cleaned[i] != truth[i]) { wrong_after += 1; }
+    }
+    printf("   as received, with about one pixel in eight flipped:\n");
+    show(&seen, width);
+    printf("\n   the minimum cut:\n");
+    show(&cleaned, width);
+    printf("\n   %d of %d pixels wrong before, %d after\n", wrong_before, Vec::len(&truth), wrong_after);
+    printf("   cost of the cut %d, of that picture %d, of the picture received %d, of the true one %d  %s\n", cost,
+        picture_cost(&cleaned, &seen, width), picture_cost(&seen, &seen, width), picture_cost(&truth, &seen, width),
+        check(cost == picture_cost(&cleaned, &seen, width) && cost <= picture_cost(&truth, &seen, width) && wrong_after * 4 < wrong_before,
+            &mut failures));
+    // Tiny pictures: every one of the 2^n candidates is priced.
+    usize optimal = 0;
+    foreach (round in 0..300)
+    {
+        usize w = 2 + narrow<usize>(Rng::below(&mut r, 3));
+        usize h = 2 + narrow<usize>(Rng::below(&mut r, 3));
+        Vec<bool> tiny = Vec::new();
+        foreach (i in 0..w * h) { Vec::push(&mut tiny, Rng::below(&mut r, 2) == 1); }
+        i64 tiny_cost = 0;
+        Vec<bool> best = clean(&tiny, w, &mut tiny_cost);
+        i64 least = max_value<i64>();
+        Vec<bool> candidate = Vec::filled(w * h, false);
+        foreach (bits in 0: usize..(1: usize) << narrow<u32>(w * h))
+        {
+            foreach (i in 0..w * h) { candidate[i] = ((bits >> narrow<u32>(i)) & 1) == 1; }
+            least = min(least, picture_cost(&candidate, &tiny, w));
+        }
+        if (tiny_cost == least && picture_cost(&best, &tiny, w) == least) { optimal += 1; }
+    }
+    printf("   300 pictures of up to 16 pixels, each against all its candidates: %d optimal  %s\n", optimal,
+        check(optimal == 300, &mut failures));
+
+    printf("\n3. Random networks in layers\n");
+    Net small = layered(&mut r, 30, 150, 5);
+    usize s_source = small.nodes - 2;
+    usize s_sink = small.nodes - 1;
+    u64 t0 = monotonic_ns();
+    i64 small_dinic = dinic(&mut small, s_source, s_sink);
+    u64 t1 = monotonic_ns();
+    bool small_proven = certified(&small, s_source, s_sink, small_dinic);
+    Net::empty(&mut small);
+    u64 t2 = monotonic_ns();
+    i64 small_ek = edmonds_karp(&mut small, s_source, s_sink);
+    u64 t3 = monotonic_ns();
+    printf("   %d nodes, %d pipes\n", small.nodes, Vec::len(&small.to) / 2);
+    printf("      Dinic          flow %d in %d.%d ms; equal to the capacity of a cut  %s\n", small_dinic, (t1 - t0) / 1000000,
+        (t1 - t0) / 100000 % 10, check(small_proven, &mut failures));
+    printf("      Edmonds-Karp   flow %d in %d.%d ms  %s\n", small_ek, (t3 - t2) / 1000000, (t3 - t2) / 100000 % 10,
+        check(small_ek == small_dinic && certified(&small, s_source, s_sink, small_ek), &mut failures));
+    Net net = layered(&mut r, 100, 2000, 6);
+    usize source = net.nodes - 2;
+    usize sink = net.nodes - 1;
+    u64 t4 = monotonic_ns();
+    i64 by_dinic = dinic(&mut net, source, sink);
+    u64 t5 = monotonic_ns();
+    printf("   %d nodes, %d pipes\n", net.nodes, Vec::len(&net.to) / 2);
+    printf("      Dinic          flow %d in %d ms; equal to the capacity of a cut  %s\n", by_dinic, (t5 - t4) / 1000000,
+        check(certified(&net, source, sink, by_dinic), &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "the textbook network"
+{
+    // Cormen, Leiserson, Rivest and Stein's example: maximum flow 23.
+    Net n = Net::new(6);
+    Net::pipe(&mut n, 0, 1, 16, 0);
+    Net::pipe(&mut n, 0, 2, 13, 0);
+    Net::pipe(&mut n, 1, 3, 12, 0);
+    Net::pipe(&mut n, 2, 1, 4, 0);
+    Net::pipe(&mut n, 2, 4, 14, 0);
+    Net::pipe(&mut n, 3, 2, 9, 0);
+    Net::pipe(&mut n, 3, 5, 20, 0);
+    Net::pipe(&mut n, 4, 3, 7, 0);
+    Net::pipe(&mut n, 4, 5, 4, 0);
+    assert(dinic(&mut n, 0, 5) == 23 && certified(&n, 0, 5, 23));
+    assert(!certified(&n, 0, 5, 22));
+    Net::empty(&mut n);
+    assert(edmonds_karp(&mut n, 0, 5) == 23 && certified(&n, 0, 5, 23));
+    // A flow that is legal but not maximum has no cut to show for itself.
+    Net::empty(&mut n);
+    assert(!certified(&n, 0, 5, 0));
+}
+
+unittest "random networks: both algorithms agree and both are certified"
+{
+    Rng r = Rng::new(31);
+    foreach (round in 0..400)
+    {
+        usize nodes = 2 + narrow<usize>(Rng::below(&mut r, 14));
+        Net n = Net::new(nodes);
+        foreach (k in 0..Rng::below(&mut r, 60))
+        {
+            usize a = narrow<usize>(Rng::below(&mut r, widen<u64>(nodes)));
+            usize b = narrow<usize>(Rng::below(&mut r, widen<u64>(nodes)));
+            if (a == b) { continue; }
+            // Some pipes one-way, some two-way, some of no capacity at all.
+            Net::pipe(&mut n, a, b, narrow<i64>(Rng::below(&mut r, 20)), if (Rng::below(&mut r, 3) == 0) { narrow<i64>(Rng::below(&mut r, 20)) } else { 0 });
+        }
+        i64 d = dinic(&mut n, 0, nodes - 1);
+        assert(certified(&n, 0, nodes - 1, d));
+        Net::empty(&mut n);
+        assert(edmonds_karp(&mut n, 0, nodes - 1) == d && certified(&n, 0, nodes - 1, d));
+    }
+}
+
+unittest "a long chain does not need a deep stack"
+{
+    usize length = 200000;
+    Net n = Net::new(length + 1);
+    foreach (i in 0..length) { Net::pipe(&mut n, i, i + 1, 5 + narrow<i64>(i % 7), 0); }
+    assert(dinic(&mut n, 0, length) == 5 && certified(&n, 0, length, 5));
+}

@@ -1,0 +1,570 @@
+// ipcalc.cb -- a subnet calculator for IPv4 and IPv6.
+//
+// Every address, of either family, is one u128 and a width (32 or 128
+// bits), so each piece of arithmetic is written once: masks, splitting,
+// turning a range into the fewest CIDR blocks, and merging a list of
+// blocks into the smallest list that covers exactly the same addresses.
+//
+//     cobc -o ipcalc ipcalc.cb
+//     ./ipcalc 192.168.1.37/22            describe a block
+//     ./ipcalc 2001:db8:abcd::1/48        the same for IPv6
+//     ./ipcalc split 10.0.0.0/22 24       cut a block into /24s
+//     ./ipcalc range 10.0.0.5 10.0.1.200  the blocks that cover a range exactly
+//     ./ipcalc agg 10.0.0.0/24 10.0.1.0/24 10.0.2.0/23 ...
+//                                         merge blocks (also read from stdin with `agg -`)
+//     ./ipcalc contains 10.0.0.0/8 10.200.3.4
+//     cobc --unittest --run ipcalc.cb
+
+import std;
+
+struct Block
+{
+    u128 addr;      // the address as written, host bits included
+    u32 prefix;
+    u32 bits;       // 32 or 128
+}
+
+fn ones(u32 bits) : u128
+{
+    if (bits == 128) { max_value<u128>() } else { ((1: u128) << bits) - 1 }
+}
+
+// The mask of the host part: the low `bits - prefix` bits.
+fn host_mask(u32 bits, u32 prefix) : u128
+{
+    if (prefix >= bits) { 0 } else if (prefix == 0) { ones(bits) } else { ones(bits) >> prefix }
+}
+
+fn net_mask(u32 bits, u32 prefix) : u128
+{
+    ones(bits) ^ host_mask(bits, prefix)
+}
+
+fn Block::first(ref<Block, shared> b) : u128
+{
+    b.addr & net_mask(b.bits, b.prefix)
+}
+
+fn Block::last(ref<Block, shared> b) : u128
+{
+    b.addr | host_mask(b.bits, b.prefix)
+}
+
+fn to_ip(u128 a, u32 bits) : IpAddr
+{
+    if (bits == 32)
+    {
+        array<u8, 4> b = [0; 4];
+        foreach (i in 0..4)
+        {
+            b[i] = narrow_wrapping<u8>(a >> narrow<u32>(8 * (3 - i)));
+        }
+        V4(b)
+    }
+    else
+    {
+        array<u8, 16> b = [0; 16];
+        foreach (i in 0..16)
+        {
+            b[i] = narrow_wrapping<u8>(a >> narrow<u32>(8 * (15 - i)));
+        }
+        V6(b)
+    }
+}
+
+fn ip_text(u128 a, u32 bits) : String
+{
+    IpAddr ip = to_ip(a, bits);
+    IpAddr::text(&ip)
+}
+
+fn Block::text(ref<Block, shared> b) : String
+{
+    sprintf("%s/%d", &ip_text(Block::first(b), b.bits), b.prefix)
+}
+
+// An address alone: its value and its width.
+fn parse_addr(StringView text) : Result<Block, String>
+{
+    match (IpAddr::parse(text))
+    {
+        Ok(V4(b)) :
+        {
+            u128 a = 0;
+            foreach (x in b) { a = (a << 8) | widen<u128>(x); }
+            Ok(Block { .addr = a, .prefix = 32, .bits = 32 })
+        },
+        Ok(V6(b)) :
+        {
+            u128 a = 0;
+            foreach (x in b) { a = (a << 8) | widen<u128>(x); }
+            Ok(Block { .addr = a, .prefix = 128, .bits = 128 })
+        },
+        Err(_)    : Err(sprintf("`%s` is not an IP address", text)),
+    }
+}
+
+// `addr/prefix`, `addr` alone (a single address), or for IPv4
+// `addr/255.255.255.0`.
+fn parse_block(StringView text) : Result<Block, String>
+{
+    match (StringView::find(text, "/"))
+    {
+        None     : parse_addr(text),
+        Some(at) :
+        {
+            Block b = parse_addr(&text[0..at])?;
+            StringView tail = &text[at + 1..$];
+            if (Ok(p) = StringView::parse<u32>(tail))
+            {
+                if (p > b.bits)
+                {
+                    return Err(sprintf("a prefix of /%d is too long for `%s`", p, &text[0..at]));
+                }
+                b.prefix = p;
+                return Ok(b);
+            }
+            // A dotted netmask: its bits must be ones then zeros.
+            Block m = parse_addr(tail)?;
+            if (m.bits != 32 || b.bits != 32)
+            {
+                return Err(sprintf("`%s` is not a prefix length", tail));
+            }
+            u32 p = count_ones(m.addr);
+            if (m.addr != net_mask(32, p))
+            {
+                return Err(sprintf("`%s` is not a contiguous netmask", tail));
+            }
+            b.prefix = p;
+            Ok(b)
+        },
+    }
+}
+
+// The fewest blocks that together hold exactly the addresses lo..=hi.
+// Each step takes the biggest block that starts at `lo` (as many low
+// zero bits as `lo` has) and still ends at or before `hi`.
+fn range_blocks(u128 lo, u128 hi, u32 bits, ref<Vec<Block>, exclusive> out)
+{
+    while (lo <= hi)
+    {
+        u32 k = if (lo == 0) { bits } else { min(trailing_zeros(lo), bits) };
+        while (k > 0 && host_mask(bits, bits - k) > hi - lo) { k -= 1; }
+        Vec::push(out, Block { .addr = lo, .prefix = bits - k, .bits = bits });
+        u128 end = lo + host_mask(bits, bits - k);
+        if (end == hi) { break; }
+        lo = end + 1;
+    }
+}
+
+fn block_less(ref<Block, shared> a, ref<Block, shared> b) : bool
+{
+    if (a.bits != b.bits) { return a.bits < b.bits; }
+    u128 x = Block::first(a);
+    u128 y = Block::first(b);
+    if (x != y) { x < y } else { a.prefix < b.prefix }
+}
+
+// The smallest list of blocks covering exactly what `input` covers:
+// the blocks become ranges, touching and overlapping ranges are joined,
+// and each joined range is cut into blocks again. IPv4 comes first.
+fn aggregate(Vec<Block> input) : Vec<Block>
+{
+    Vec::sort_by(&mut input, block_less);
+    Vec<Block> out = Vec::new();
+    usize i = 0;
+    usize n = Vec::len(&input);
+    while (i < n)
+    {
+        u32 bits = input[i].bits;
+        u128 lo = Block::first(&input[i]);
+        u128 hi = Block::last(&input[i]);
+        i += 1;
+        while (i < n && input[i].bits == bits)
+        {
+            u128 next = Block::first(&input[i]);
+            // Joined when it starts inside the range or right after it.
+            if (next > hi && next - hi > 1) { break; }
+            hi = max(hi, Block::last(&input[i]));
+            i += 1;
+        }
+        range_blocks(lo, hi, bits, &mut out);
+    }
+    out
+}
+
+// 1234567 as "1,234,567".
+fn with_commas(u128 n) : String
+{
+    String digits = sprintf("%d", n);
+    String out = String::new();
+    usize len = StringView::len(&digits);
+    foreach (i, b in StringView::as_bytes(&digits))
+    {
+        if (i > 0 && (len - i) % 3 == 0) { String::push_ascii(&mut out, b','); }
+        String::push_ascii(&mut out, *b);
+    }
+    out
+}
+
+// How many addresses 2^h is, in words a person can take in.
+fn count_text(u32 host_bits) : String
+{
+    if (host_bits == 128) { return "2^128 (340,282,366,920,938,463,463,374,607,431,768,211,456)"; }
+    u128 n = (1: u128) << host_bits;
+    if (host_bits <= 40) { with_commas(n) } else { sprintf("2^%d (%s)", host_bits, &with_commas(n)) }
+}
+
+fn inside(u128 a, u32 bits, str block) : bool
+{
+    match (parse_block(block))
+    {
+        Ok(b)  : b.bits == bits && a >= Block::first(&b) && a <= Block::last(&b),
+        Err(_) : false,
+    }
+}
+
+// What kind of address this is, by the registries' special-purpose
+// tables (RFC 6890 and its updates).
+fn scope(u128 a, u32 bits) : str
+{
+    if (bits == 32)
+    {
+        if (inside(a, 32, "10.0.0.0/8") || inside(a, 32, "172.16.0.0/12") || inside(a, 32, "192.168.0.0/16"))
+        {
+            return "private (RFC 1918)";
+        }
+        if (inside(a, 32, "127.0.0.0/8")) { return "loopback"; }
+        if (inside(a, 32, "169.254.0.0/16")) { return "link-local"; }
+        if (inside(a, 32, "100.64.0.0/10")) { return "shared address space, carrier NAT (RFC 6598)"; }
+        if (inside(a, 32, "192.0.2.0/24") || inside(a, 32, "198.51.100.0/24") || inside(a, 32, "203.0.113.0/24"))
+        {
+            return "documentation (RFC 5737)";
+        }
+        if (inside(a, 32, "198.18.0.0/15")) { return "benchmarking (RFC 2544)"; }
+        if (inside(a, 32, "0.0.0.0/8")) { return "this network"; }
+        if (inside(a, 32, "255.255.255.255/32")) { return "limited broadcast"; }
+        if (inside(a, 32, "224.0.0.0/4")) { return "multicast"; }
+        if (inside(a, 32, "240.0.0.0/4")) { return "reserved"; }
+        return "public";
+    }
+    if (a == 0) { return "unspecified"; }
+    if (a == 1) { return "loopback"; }
+    if (inside(a, 128, "::ffff:0:0/96")) { return "IPv4-mapped"; }
+    if (inside(a, 128, "64:ff9b::/96")) { return "NAT64 (RFC 6052)"; }
+    if (inside(a, 128, "2001:db8::/32")) { return "documentation (RFC 3849)"; }
+    if (inside(a, 128, "2002::/16")) { return "6to4"; }
+    if (inside(a, 128, "fe80::/10")) { return "link-local"; }
+    if (inside(a, 128, "fc00::/7")) { return "unique local (RFC 4193)"; }
+    if (inside(a, 128, "ff00::/8")) { return "multicast"; }
+    if (inside(a, 128, "2000::/3")) { return "global unicast"; }
+    "reserved"
+}
+
+// The 32 bits of an IPv4 address in four groups, with `|` where the
+// network part ends.
+fn binary_text(u128 a, u32 prefix) : String
+{
+    String out = String::new();
+    foreach (i in 0: u32..32)
+    {
+        if (i == prefix) { String::append(&mut out, " | "); }
+        else if (i > 0 && i % 8 == 0) { String::push_ascii(&mut out, b'.'); }
+        String::push_ascii(&mut out, if (((a >> (31 - i)) & 1) == 1) { b'1' } else { b'0' });
+    }
+    out
+}
+
+// Every hex digit of an IPv6 address, nothing shortened.
+fn expanded_v6(u128 a) : String
+{
+    String out = String::new();
+    foreach (g in 0: u32..8)
+    {
+        if (g > 0) { String::push_ascii(&mut out, b':'); }
+        String::appendf(&mut out, "%04x", narrow_wrapping<u16>(a >> (16 * (7 - g))));
+    }
+    out
+}
+
+// The name a PTR query asks for.
+fn reverse_name(u128 a, u32 bits) : String
+{
+    String out = String::new();
+    if (bits == 32)
+    {
+        foreach (i in 0: u32..4) { String::appendf(&mut out, "%d.", (a >> (8 * i)) & 0xff); }
+        String::append(&mut out, "in-addr.arpa");
+    }
+    else
+    {
+        foreach (i in 0: u32..32) { String::appendf(&mut out, "%x.", (a >> (4 * i)) & 0xf); }
+        String::append(&mut out, "ip6.arpa");
+    }
+    out
+}
+
+fn describe(ref<Block, shared> b)
+{
+    u32 bits = b.bits;
+    u32 host_bits = bits - b.prefix;
+    u128 first = Block::first(b);
+    u128 last = Block::last(b);
+    printf("address      %s\n", &ip_text(b.addr, bits));
+    printf("block        %s\n", &Block::text(b));
+    if (bits == 32)
+    {
+        printf("netmask      %s\n", &ip_text(net_mask(32, b.prefix), 32));
+        printf("wildcard     %s\n", &ip_text(host_mask(32, b.prefix), 32));
+        printf("network      %s\n", &ip_text(first, 32));
+        printf("broadcast    %s\n", &ip_text(last, 32));
+        if (host_bits >= 2)
+        {
+            printf("hosts        %s - %s  (%s usable)\n", &ip_text(first + 1, 32), &ip_text(last - 1, 32),
+                &with_commas(((1: u128) << host_bits) - 2));
+        }
+        else
+        {
+            // A /31 is a point-to-point link (RFC 3021); a /32 one host.
+            printf("hosts        %s - %s  (%s usable)\n", &ip_text(first, 32), &ip_text(last, 32),
+                &with_commas((1: u128) << host_bits));
+        }
+        printf("binary       %s\n", &binary_text(b.addr, b.prefix));
+    }
+    else
+    {
+        printf("expanded     %s\n", &expanded_v6(b.addr));
+        printf("first        %s\n", &ip_text(first, 128));
+        printf("last         %s\n", &ip_text(last, 128));
+        printf("addresses    %s\n", &count_text(host_bits));
+        if (b.prefix <= 64) { printf("/64 subnets  %s\n", &count_text(64 - b.prefix)); }
+    }
+    printf("scope        %s\n", scope(b.addr, bits));
+    printf("reverse DNS  %s\n", &reverse_name(b.addr, bits));
+}
+
+fn split(ref<Block, shared> b, u32 new_prefix) : Result<void, String>
+{
+    if (new_prefix < b.prefix || new_prefix > b.bits)
+    {
+        return Err(sprintf("%s splits into prefixes from /%d to /%d", &Block::text(b), b.prefix, b.bits));
+    }
+    u32 extra = new_prefix - b.prefix;
+    if (extra > 16)
+    {
+        return Err(sprintf("that is %s subnets; at most 65,536 are listed", &count_text(extra)));
+    }
+    u128 step = host_mask(b.bits, new_prefix);
+    u128 at = Block::first(b);
+    foreach (i in 0: u32..(1: u32) << extra)
+    {
+        Block sub = Block { .addr = at, .prefix = new_prefix, .bits = b.bits };
+        printf("%-22s %s - %s\n", &Block::text(&sub), &ip_text(at, b.bits), &ip_text(at + step, b.bits));
+        if (at + step == Block::last(b)) { break; }
+        at = at + step + 1;
+    }
+    Ok(())
+}
+
+fn usage() : u8
+{
+    eprintf("usage: ipcalc ADDR[/PREFIX]\n");
+    eprintf("       ipcalc split BLOCK NEW-PREFIX\n");
+    eprintf("       ipcalc range FIRST LAST\n");
+    eprintf("       ipcalc agg BLOCK... | agg -   (blocks from standard input)\n");
+    eprintf("       ipcalc contains BLOCK ADDR\n");
+    2
+}
+
+fn run(ref<Vec<String>, shared> args) : Result<u8, String>
+{
+    usize n = Vec::len(args);
+    if (n == 0) { return Ok(usage()); }
+    if (args[0] == "split" && n == 3)
+    {
+        Block b = parse_block(&args[1])?;
+        StringView p = StringView::trim(&args[2]);
+        if (Some(rest) = StringView::strip_prefix(p, "/")) { p = rest; }
+        match (StringView::parse<u32>(p))
+        {
+            Ok(np) : split(&b, np)?,
+            Err(_) : { return Err(sprintf("`%s` is not a prefix length", &args[2])); },
+        }
+        return Ok(0);
+    }
+    if (args[0] == "range" && n == 3)
+    {
+        Block lo = parse_addr(&args[1])?;
+        Block hi = parse_addr(&args[2])?;
+        if (lo.bits != hi.bits || lo.addr > hi.addr)
+        {
+            return Err("a range runs from an address to a later one of the same family");
+        }
+        Vec<Block> out = Vec::new();
+        range_blocks(lo.addr, hi.addr, lo.bits, &mut out);
+        foreach (b in &out) { printf("%s\n", &Block::text(b)); }
+        return Ok(0);
+    }
+    if (args[0] == "agg" && n >= 2)
+    {
+        Vec<Block> blocks = Vec::new();
+        if (n == 2 && args[1] == "-")
+        {
+            String text = match (read_all())
+            {
+                Ok(t)  : t,
+                Err(_) : { return Err("cannot read standard input"); },
+            };
+            foreach (w in StringView::split_whitespace(&text)) { Vec::push(&mut blocks, parse_block(w)?); }
+        }
+        else
+        {
+            foreach (i in 1..n) { Vec::push(&mut blocks, parse_block(&args[i])?); }
+        }
+        usize before = Vec::len(&blocks);
+        Vec<Block> out = aggregate(blocks);
+        foreach (b in &out) { printf("%s\n", &Block::text(b)); }
+        eprintf("%d blocks became %d\n", before, Vec::len(&out));
+        return Ok(0);
+    }
+    if (args[0] == "contains" && n == 3)
+    {
+        Block b = parse_block(&args[1])?;
+        Block a = parse_addr(&args[2])?;
+        bool yes = a.bits == b.bits && a.addr >= Block::first(&b) && a.addr <= Block::last(&b);
+        printf("%s %s %s\n", &Block::text(&b), if (yes) { "contains" } else { "does not contain" },
+            &ip_text(a.addr, a.bits));
+        return Ok(if (yes) { 0 } else { 1 });
+    }
+    if (n == 1)
+    {
+        Block b = parse_block(&args[0])?;
+        describe(&b);
+        return Ok(0);
+    }
+    Ok(usage())
+}
+
+fn main() : u8
+{
+    Vec<String> args = Vec::new();
+    foreach (i in 0..arg_count())
+    {
+        match (arg(i))
+        {
+            Ok(a)  : Vec::push(&mut args, a),
+            Err(_) : { eprintf("ipcalc: argument %d is not UTF-8\n", i + 1); return 2; },
+        }
+    }
+    match (run(&args))
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("ipcalc: %s\n", &e);
+            2
+        },
+    }
+}
+
+fn texts(ref<Vec<Block>, shared> v) : String
+{
+    String out = String::new();
+    foreach (i, b in v)
+    {
+        if (i > 0) { String::push_ascii(&mut out, b' '); }
+        String::append(&mut out, &Block::text(b));
+    }
+    out
+}
+
+fn blocks_of(str list) : Vec<Block>
+{
+    Vec<Block> v = Vec::new();
+    foreach (w in StringView::split_whitespace(list)) { Vec::push(&mut v, Result::unwrap(parse_block(w))); }
+    v
+}
+
+unittest "masks and ends"
+{
+    Block b = Result::unwrap(parse_block("192.168.1.37/22"));
+    assert(ip_text(Block::first(&b), 32) == "192.168.0.0");
+    assert(ip_text(Block::last(&b), 32) == "192.168.3.255");
+    assert(ip_text(net_mask(32, 22), 32) == "255.255.252.0");
+    Block m = Result::unwrap(parse_block("10.1.2.3/255.255.0.0"));
+    assert(m.prefix == 16);
+    assert(Result::is_err(&parse_block("10.1.2.3/255.0.255.0")));
+    assert(Result::is_err(&parse_block("10.1.2.3/33")));
+    Block z = Result::unwrap(parse_block("::/0"));
+    assert(Block::last(&z) == max_value<u128>());
+    Block six = Result::unwrap(parse_block("2001:db8:abcd:12::9/56"));
+    assert(Block::text(&six) == "2001:db8:abcd::/56");
+}
+
+unittest "a range becomes the fewest blocks"
+{
+    Vec<Block> out = Vec::new();
+    range_blocks(0x0a000005, 0x0a000014, 32, &mut out);
+    assert(texts(&out) == "10.0.0.5/32 10.0.0.6/31 10.0.0.8/29 10.0.0.16/30 10.0.0.20/32");
+    Vec::clear(&mut out);
+    range_blocks(0, ones(32), 32, &mut out);
+    assert(texts(&out) == "0.0.0.0/0");
+    Vec::clear(&mut out);
+    range_blocks(0, max_value<u128>(), 128, &mut out);
+    assert(texts(&out) == "::/0");
+    Vec::clear(&mut out);
+    range_blocks(max_value<u128>() - 1, max_value<u128>(), 128, &mut out);
+    assert(texts(&out) == "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127");
+}
+
+unittest "aggregation joins neighbours and swallows what is covered"
+{
+    Vec<Block> a = aggregate(blocks_of("10.0.1.0/24 10.0.0.0/24 10.0.2.0/23 10.0.0.128/25 192.168.0.0/24"));
+    assert(texts(&a) == "10.0.0.0/22 192.168.0.0/24");
+    Vec<Block> b = aggregate(blocks_of("10.0.1.0/24 10.0.2.0/24"));
+    assert(texts(&b) == "10.0.1.0/24 10.0.2.0/24");      // neighbours, but not one block
+    Vec<Block> c = aggregate(blocks_of("2001:db8:1::/48 0.0.0.0/1 2001:db8::/48 128.0.0.0/1"));
+    assert(texts(&c) == "0.0.0.0/0 2001:db8::/47");
+}
+
+// The property that matters: after aggregation every address is covered
+// exactly when it was covered before. Checked address by address on
+// random blocks inside one /24, with a Vec<bool> as the reference.
+unittest "aggregation keeps exactly the same addresses"
+{
+    Rng r = Rng::new(7);
+    foreach (round in 0..300)
+    {
+        Vec<bool> want = Vec::filled(256, false);
+        Vec<Block> input = Vec::new();
+        foreach (k in 0..1 + Rng::below(&mut r, 12))
+        {
+            u32 prefix = 24 + narrow<u32>(Rng::below(&mut r, 9));
+            u128 addr = 0xc0a80000 + widen<u128>(Rng::below(&mut r, 256));
+            Block b = Block { .addr = addr, .prefix = prefix, .bits = 32 };
+            foreach (x in Block::first(&b)..=Block::last(&b)) { want[narrow<usize>(x & 0xff)] = true; }
+            Vec::push(&mut input, b);
+        }
+        Vec<Block> out = aggregate(input);
+        Vec<bool> got = Vec::filled(256, false);
+        foreach (b in &out)
+        {
+            foreach (x in Block::first(b)..=Block::last(b))
+            {
+                assert(!got[narrow<usize>(x & 0xff)], "blocks of the result overlap");
+                got[narrow<usize>(x & 0xff)] = true;
+            }
+        }
+        assert(Vec::eq(&want, &got));
+        // And none of them can be joined with its neighbour.
+        foreach (i in 1..Vec::len(&out))
+        {
+            if (out[i].prefix == out[i - 1].prefix && out[i].prefix > 0)
+            {
+                u128 pair = host_mask(32, out[i].prefix - 1);
+                assert((Block::first(&out[i - 1]) | pair) != (Block::first(&out[i]) | pair)
+                    || (Block::first(&out[i - 1]) & pair) != 0);
+            }
+        }
+    }
+}

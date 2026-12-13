@@ -1,0 +1,658 @@
+// hbench.cb -- an HTTP load generator: how fast is that server, really?
+//
+// A number of connections, each on its own thread, send the same GET
+// over and over and time every answer. The requests and the reading of
+// responses are the program's own HTTP/1.1 (Content-Length bodies,
+// chunked bodies, bodies that end with the connection), so nothing sits
+// between the clock and the socket.
+//
+// Mean latency hides what matters, so every timing goes into a
+// histogram whose buckets grow with the value (32 per power of two:
+// any percentile is within about 3% of the truth, in a few KiB however
+// many requests are made). Each thread fills its own; they are added
+// together at the end, so the threads never wait for one another.
+//
+//     cobc -o hbench hbench.cb
+//     ./hbench http://127.0.0.1:8080/                 1000 requests, 10 connections
+//     ./hbench -n 50000 -c 64 http://host/path        a count
+//     ./hbench -d 10 -c 32 http://host/path           a duration, in seconds
+//     ./hbench --no-keepalive -H 'Accept: text/html' http://host/
+//     cobc --unittest --run hbench.cb
+//
+// Plain http only. Aim it at servers that are yours.
+
+import std;
+
+// ------------------------------------------------------------- histogram
+
+const usize SUB = 32;               // buckets per power of two
+const usize BUCKETS = 1920;         // covers every u64
+
+struct Histogram
+{
+    Vec<u64> counts;
+    u64 total;
+    u64 sum;
+    u64 least;
+    u64 most;
+}
+
+fn Histogram::new() : Histogram
+{
+    Histogram { .counts = Vec::filled(BUCKETS, 0: u64), .total = 0, .sum = 0, .least = max_value<u64>(), .most = 0 }
+}
+
+// Values below 32 have a bucket each; above, the top five bits after
+// the leading one choose among the 32 buckets of that power of two.
+fn bucket_of(u64 v) : usize
+{
+    if (v < 32) { return narrow<usize>(v); }
+    u32 e = 63 - leading_zeros(v);
+    narrow<usize>(widen<u64>(e - 4) * 32 + ((v >> (e - 5)) & 31))
+}
+
+// The least value that falls in bucket `i`.
+fn bucket_floor(usize i) : u64
+{
+    if (i < 32) { return widen<u64>(i); }
+    u32 e = narrow<u32>(i / 32) + 4;
+    (32 + widen<u64>(i % 32)) << (e - 5)
+}
+
+fn Histogram::add(ref<Histogram, exclusive> h, u64 v)
+{
+    h.counts[bucket_of(v)] += 1;
+    h.total += 1;
+    h.sum += v;
+    h.least = min(h.least, v);
+    h.most = max(h.most, v);
+}
+
+fn Histogram::merge(ref<Histogram, exclusive> h, ref<Histogram, shared> other)
+{
+    foreach (i in 0..BUCKETS) { h.counts[i] += other.counts[i]; }
+    h.total += other.total;
+    h.sum += other.sum;
+    h.least = min(h.least, other.least);
+    h.most = max(h.most, other.most);
+}
+
+// The value below which the fraction `p` (0 to 1) of the values lie.
+fn Histogram::percentile(ref<Histogram, shared> h, f64 p) : u64
+{
+    if (h.total == 0) { return 0; }
+    u64 rank = max(1, to_int<u64>(ceil(p * to_float<f64>(h.total))));
+    u64 seen = 0;
+    foreach (i in 0..BUCKETS)
+    {
+        seen += h.counts[i];
+        if (seen >= rank) { return min(max(bucket_floor(i), h.least), h.most); }
+    }
+    h.most
+}
+
+// ------------------------------------------------------- reading responses
+
+struct Conn
+{
+    TcpStream stream;
+    Vec<u8> buf;        // what has arrived and is not yet consumed is buf[pos..]
+    usize pos;
+}
+
+enum ReadError
+{
+    Net(NetError),
+    Ended,              // the server closed where a response should be
+    Malformed,
+}
+
+fn Conn::fill(ref<Conn, exclusive> c) : Result<usize, ReadError>
+{
+    if (c.pos == Vec::len(&c.buf))
+    {
+        Vec::clear(&mut c.buf);
+        c.pos = 0;
+    }
+    match (TcpStream::read(&mut c.stream, &mut c.buf, 65536))
+    {
+        Ok(n)  : Ok(n),
+        Err(e) : Err(Net(e)),
+    }
+}
+
+// The next line, without its line end, as a copy; the buffer may move
+// when more is read, so a view of it cannot be handed out.
+fn Conn::line(ref<Conn, exclusive> c) : Result<String, ReadError>
+{
+    usize scan = c.pos;
+    while (true)
+    {
+        while (scan < Vec::len(&c.buf) && c.buf[scan] != b'\n') { scan += 1; }
+        if (scan < Vec::len(&c.buf)) { break; }
+        if (scan - c.pos > 65536) { return Err(Malformed); }
+        usize consumed = c.pos;
+        if (Conn::fill(c)? == 0) { return Err(Ended); }
+        scan = scan - (consumed - c.pos);       // fill may have emptied the buffer
+    }
+    usize end = if (scan > c.pos && c.buf[scan - 1] == b'\r') { scan - 1 } else { scan };
+    Result<String, Utf8Error> text = String::from_utf8(Vec::from_slice(&c.buf[c.pos..end]));
+    c.pos = scan + 1;
+    match (text)
+    {
+        Ok(t)  : Ok(t),
+        Err(_) : Err(Malformed),
+    }
+}
+
+// Consumes `n` bytes of body without keeping them.
+fn Conn::skip(ref<Conn, exclusive> c, u64 n) : Result<void, ReadError>
+{
+    while (n > 0)
+    {
+        usize have = Vec::len(&c.buf) - c.pos;
+        if (have == 0)
+        {
+            if (Conn::fill(c)? == 0) { return Err(Ended); }
+            continue;
+        }
+        usize take = narrow<usize>(min(widen<u64>(have), n));
+        c.pos += take;
+        n -= widen<u64>(take);
+    }
+    Ok(())
+}
+
+struct Answer
+{
+    u16 status;
+    u64 bytes;          // head and body
+    bool reusable;      // the connection can carry another request
+}
+
+// Reads one whole response.
+fn Conn::response(ref<Conn, exclusive> c) : Result<Answer, ReadError>
+{
+    String status_line = Conn::line(c)?;
+    u64 bytes = widen<u64>(StringView::len(&status_line)) + 2;
+    Vec<StringView> parts = StringView::split_whitespace(&status_line);
+    if (Vec::len(&parts) < 2 || !StringView::starts_with(parts[0], "HTTP/1.")) { return Err(Malformed); }
+    u16 status = match (StringView::parse<u16>(parts[1]))
+    {
+        Ok(s)  : s,
+        Err(_) : { return Err(Malformed); },
+    };
+    bool reusable = parts[0] == "HTTP/1.1";
+    Option<u64> length = None;
+    bool chunked = false;
+    while (true)
+    {
+        String h = Conn::line(c)?;
+        bytes += widen<u64>(StringView::len(&h)) + 2;
+        if (StringView::len(&h) == 0) { break; }
+        usize colon = match (StringView::find(&h, ":"))
+        {
+            Some(i) : i,
+            None    : { return Err(Malformed); },
+        };
+        String name = StringView::to_ascii_lower(&h[0..colon]);
+        String value = StringView::to_ascii_lower(StringView::trim(&h[colon + 1..$]));
+        if (name == "content-length")
+        {
+            match (StringView::parse<u64>(&value))
+            {
+                Ok(n)  : length = Some(n),
+                Err(_) : { return Err(Malformed); },
+            }
+        }
+        else if (name == "transfer-encoding") { chunked = StringView::contains(&value, "chunked"); }
+        else if (name == "connection")
+        {
+            if (StringView::contains(&value, "close")) { reusable = false; }
+            if (StringView::contains(&value, "keep-alive")) { reusable = true; }
+        }
+    }
+    if (status / 100 == 1 || status == 204 || status == 304)
+    {
+        return Ok(Answer { .status = status, .bytes = bytes, .reusable = reusable });
+    }
+    if (chunked)
+    {
+        // Each chunk: its size in hex on a line, the bytes, a line end; a
+        // chunk of size 0 ends the body, then trailer lines to a blank one.
+        while (true)
+        {
+            String size_line = Conn::line(c)?;
+            bytes += widen<u64>(StringView::len(&size_line)) + 2;
+            StringView digits = &size_line;
+            if (Some(semi) = StringView::find(digits, ";")) { digits = &digits[0..semi]; }
+            u64 size = match (StringView::parse_radix<u64>(StringView::trim(digits), 16))
+            {
+                Ok(n)  : n,
+                Err(_) : { return Err(Malformed); },
+            };
+            if (size == 0) { break; }
+            Conn::skip(c, size)?;
+            if (StringView::len(&Conn::line(c)?) != 0) { return Err(Malformed); }
+            bytes += size + 2;
+        }
+        while (true)
+        {
+            String trailer = Conn::line(c)?;
+            bytes += widen<u64>(StringView::len(&trailer)) + 2;
+            if (StringView::len(&trailer) == 0) { break; }
+        }
+        return Ok(Answer { .status = status, .bytes = bytes, .reusable = reusable });
+    }
+    if (Some(n) = length)
+    {
+        Conn::skip(c, n)?;
+        return Ok(Answer { .status = status, .bytes = bytes + n, .reusable = reusable });
+    }
+    // Neither: the body is everything until the server closes.
+    bytes += widen<u64>(Vec::len(&c.buf) - c.pos);
+    c.pos = Vec::len(&c.buf);
+    while (true)
+    {
+        usize n = Conn::fill(c)?;
+        if (n == 0) { break; }
+        bytes += widen<u64>(n);
+        c.pos = Vec::len(&c.buf);
+    }
+    Ok(Answer { .status = status, .bytes = bytes, .reusable = false })
+}
+
+// ---------------------------------------------------------------- the load
+
+struct Plan
+{
+    SocketAddr addr;
+    String request;
+    bool keep_alive;
+    u64 total;                  // requests to make; 0 when a duration rules
+    u64 deadline_ns;            // 0 when a count rules
+    Atomic<u64> claimed;
+}
+
+struct Tally
+{
+    Histogram latency;          // nanoseconds
+    Vec<u64> statuses;          // by status code, 0 to 599
+    u64 bytes;
+    u64 errors;
+    u64 connections;
+    String first_error;
+}
+
+fn Tally::fail(ref<Tally, exclusive> t, StringView what)
+{
+    t.errors += 1;
+    if (StringView::len(&t.first_error) == 0) { t.first_error = String::copy(what); }
+}
+
+fn error_text(ref<ReadError, shared> e) : str
+{
+    match (e)
+    {
+        Net(n)    : NetError::text(n),
+        Ended     : "the server closed the connection instead of answering",
+        Malformed : "the response is not HTTP/1.x",
+    }
+}
+
+fn open(ref<Plan, shared> plan) : Result<Conn, NetError>
+{
+    TcpStream s = TcpStream::connect_timeout(plan.addr, 5000)?;
+    TcpStream::set_nodelay(&mut s, true);
+    TcpStream::set_read_timeout_ms(&mut s, 10000);
+    TcpStream::set_write_timeout_ms(&mut s, 10000);
+    Ok(Conn { .stream = s, .buf = Vec::new(), .pos = 0 })
+}
+
+// One connection's work: request after request until the count is used
+// up or the time is.
+fn client(ref<Plan, shared> plan) : Tally
+{
+    Tally t = Tally {
+        .latency = Histogram::new(),
+        .statuses = Vec::filled(600, 0: u64),
+        .bytes = 0,
+        .errors = 0,
+        .connections = 0,
+        .first_error = String::new(),
+    };
+    Option<Conn> conn = None;
+    while (true)
+    {
+        if (plan.total > 0)
+        {
+            if (Atomic::fetch_add(&plan.claimed, 1) >= plan.total) { break; }
+        }
+        else if (monotonic_ns() >= plan.deadline_ns) { break; }
+        if (t.errors > 1000 && t.latency.total == 0) { break; }       // nothing works: stop trying
+
+        u64 start = monotonic_ns();
+        if (Option::is_none(&conn))
+        {
+            match (open(plan))
+            {
+                Ok(c)  :
+                {
+                    overwrite(&mut conn, Some(c));
+                    t.connections += 1;
+                },
+                Err(e) :
+                {
+                    Tally::fail(&mut t, &sprintf("connecting: %s", NetError::text(&e)));
+                    sleep_ms(1);
+                    continue;
+                },
+            }
+        }
+        bool reuse = false;
+        if (Some(c) = &mut conn)
+        {
+            match (TcpStream::write_text(&mut c.stream, &plan.request))
+            {
+                Ok(_)  :
+                {
+                    match (Conn::response(c))
+                    {
+                        Ok(answer) :
+                        {
+                            Histogram::add(&mut t.latency, monotonic_ns() - start);
+                            t.statuses[widen<usize>(min(answer.status, 599))] += 1;
+                            t.bytes += answer.bytes;
+                            reuse = answer.reusable && plan.keep_alive;
+                        },
+                        Err(e)     : Tally::fail(&mut t, error_text(&e)),
+                    }
+                },
+                Err(e) : Tally::fail(&mut t, &sprintf("sending: %s", NetError::text(&e))),
+            }
+        }
+        if (!reuse) { overwrite(&mut conn, None); }
+    }
+    t
+}
+
+// ------------------------------------------------------------------ report
+
+fn ms_text(u64 ns) : String
+{
+    f64 ms = to_float<f64>(ns) / 1000000.0;
+    if (ms < 10.0) { sprintf("%.2f", ms) } else if (ms < 100.0) { sprintf("%.1f", ms) } else { sprintf("%.0f", ms) }
+}
+
+fn rate_text(f64 bytes_per_s) : String
+{
+    if (bytes_per_s < 1024.0) { return sprintf("%.0f B/s", bytes_per_s); }
+    if (bytes_per_s < 1048576.0) { return sprintf("%.1f KiB/s", bytes_per_s / 1024.0); }
+    sprintf("%.1f MiB/s", bytes_per_s / 1048576.0)
+}
+
+// The shape of the latencies: rows that double, a bar for each.
+fn print_shape(ref<Histogram, shared> h)
+{
+    if (h.total == 0) { return; }
+    u64 edge = 1;
+    while (edge * 2 <= h.least) { edge *= 2; }
+    Vec<u64> edges = Vec::new();
+    Vec<u64> rows = Vec::new();
+    u64 tallest = 1;
+    while (edge <= h.most)
+    {
+        u64 count = 0;
+        foreach (i in bucket_of(edge)..min(bucket_of(edge * 2), BUCKETS)) { count += h.counts[i]; }
+        Vec::push(&mut edges, edge);
+        Vec::push(&mut rows, count);
+        tallest = max(tallest, count);
+        edge *= 2;
+    }
+    printf("\n  latency distribution\n");
+    foreach (i, count in &rows)
+    {
+        usize bar = narrow<usize>((*count * 50 + tallest - 1) / tallest);
+        String line = String::new();
+        foreach (k in 0..bar) { String::push_ascii(&mut line, b'#'); }
+        printf("  %8s ms  %-50s %d\n", &ms_text(edges[i]), &line, count);
+    }
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("hbench [options] http://HOST[:PORT]/PATH"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String conns_text = Option::unwrap_or(Args::option(&mut a, "connections", "c", "N", "connections open at once (default 10)"), "10");
+    Option<String> count_text = Args::option(&mut a, "requests", "n", "N", "requests to make in all (default 1000)");
+    Option<String> time_text = Args::option(&mut a, "duration", "d", "SECONDS", "run for this long instead of for a count");
+    Vec<String> headers = Args::options(&mut a, "header", "H", "LINE", "a header to send, `Name: value` (may be repeated)");
+    bool no_keep = Args::flag(&mut a, "no-keepalive", "", "a new connection for every request");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) != 1)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    Url url = match (Url::parse(&rest[0]))
+    {
+        Ok(u)  : u,
+        Err(_) : { return Err(sprintf("`%s` is not a URL", &rest[0])); },
+    };
+    if (url.scheme != "http") { return Err("only http:// URLs are measured"); }
+    usize conns = match (StringView::parse<usize>(&conns_text))
+    {
+        Ok(n)  : min(max(n, 1), 1024),
+        Err(_) : { return Err(sprintf("`%s` is not a number of connections", &conns_text)); },
+    };
+    u64 total = 1000;
+    u64 seconds = 0;
+    if (Some(t) = &time_text)
+    {
+        seconds = match (StringView::parse<u64>(t))
+        {
+            Ok(n)  : max(n, 1),
+            Err(_) : { return Err(sprintf("`%s` is not a number of seconds", t)); },
+        };
+        total = 0;
+    }
+    else if (Some(c) = &count_text)
+    {
+        total = match (StringView::parse<u64>(c))
+        {
+            Ok(n)  : max(n, 1),
+            Err(_) : { return Err(sprintf("`%s` is not a number of requests", c)); },
+        };
+    }
+    if (total > 0) { conns = narrow<usize>(min(widen<u64>(conns), total)); }
+    StringView host_only = &url.host;
+    if (Some(inner) = StringView::strip_prefix(host_only, "["))
+    {
+        host_only = Option::unwrap_or(StringView::strip_suffix(inner, "]"), inner);
+    }
+    Vec<SocketAddr> addrs = match (resolve(host_only, url.port))
+    {
+        Ok(v)  : v,
+        Err(e) : { return Err(sprintf("%s: %s", &url.host, NetError::text(&e))); },
+    };
+    if (Vec::len(&addrs) == 0) { return Err(sprintf("%s has no address", &url.host)); }
+
+    String request = sprintf("GET %s HTTP/1.1\r\nHost: %s", &Url::target(&url), &url.host);
+    if (url.port != 80) { String::appendf(&mut request, ":%d", url.port); }
+    String::append(&mut request, "\r\nUser-Agent: hbench\r\nAccept: */*\r\n");
+    if (no_keep) { String::append(&mut request, "Connection: close\r\n"); }
+    foreach (h in &headers)
+    {
+        if (!StringView::contains(h, ":") || StringView::contains(h, "\n")) { return Err(sprintf("`%s` is not a header line", h)); }
+        String::appendf(&mut request, "%s\r\n", h);
+    }
+    String::append(&mut request, "\r\n");
+
+    printf("hbench: %s\n", &Url::text(&url));
+    if (total > 0) { printf("  %d requests", total); } else { printf("  %d seconds", seconds); }
+    printf(" over %d connection%s%s, to %s\n", conns, if (conns == 1) { "" } else { "s" },
+        if (no_keep) { ", each request on a new one" } else { ", kept alive" }, &SocketAddr::text(&addrs[0]));
+    flush_stdout();
+
+    u64 start = monotonic_ns();
+    Plan plan = Plan {
+        .addr = addrs[0],
+        .request = request,
+        .keep_alive = !no_keep,
+        .total = total,
+        .deadline_ns = if (total > 0) { 0 } else { start + seconds * 1000000000 },
+        .claimed = Atomic::new(0),
+    };
+    Vec<handle<Tally>> clients = Vec::new();
+    foreach (i in 0..conns) { Vec::push(&mut clients, spawn(client, &plan)); }
+    Histogram latency = Histogram::new();
+    Vec<u64> statuses = Vec::filled(600, 0: u64);
+    u64 bytes = 0;
+    u64 errors = 0;
+    u64 connections = 0;
+    String first_error = String::new();
+    while (Some(h) = Vec::pop(&mut clients))
+    {
+        Tally t = join(h);
+        Histogram::merge(&mut latency, &t.latency);
+        foreach (i in 0..600) { statuses[i] += t.statuses[i]; }
+        bytes += t.bytes;
+        errors += t.errors;
+        connections += t.connections;
+        if (StringView::len(&first_error) == 0) { first_error = String::clone(&t.first_error); }
+    }
+    f64 elapsed = to_float<f64>(monotonic_ns() - start) / 1000000000.0;
+
+    printf("\n  %d responses in %.2f s: %.0f requests/s, %s\n", latency.total, elapsed, to_float<f64>(latency.total) / elapsed,
+        &rate_text(to_float<f64>(bytes) / elapsed));
+    printf("  %d connection%s made", connections, if (connections == 1) { "" } else { "s" });
+    if (errors > 0) { printf("; %d failed requests (first: %s)", errors, &first_error); }
+    printf("\n  status ");
+    bool all_good = errors == 0;
+    foreach (code, count in &statuses)
+    {
+        if (*count == 0) { continue; }
+        printf("  %d: %d", code, count);
+        if (code >= 400) { all_good = false; }
+    }
+    printf("\n");
+    if (latency.total > 0)
+    {
+        printf("\n  latency (ms)   min %s   mean %s   max %s\n", &ms_text(latency.least), &ms_text(latency.sum / latency.total),
+            &ms_text(latency.most));
+        printf("  percentiles    50%% %s   90%% %s   99%% %s   99.9%% %s\n", &ms_text(Histogram::percentile(&latency, 0.5)),
+            &ms_text(Histogram::percentile(&latency, 0.9)), &ms_text(Histogram::percentile(&latency, 0.99)),
+            &ms_text(Histogram::percentile(&latency, 0.999)));
+        print_shape(&latency);
+    }
+    Ok(if (all_good && latency.total > 0) { 0 } else { 1 })
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("hbench: %s\n", &e);
+            2
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "every value lands in the bucket whose range holds it"
+{
+    Rng r = Rng::new(3);
+    foreach (round in 0..200000)
+    {
+        u64 v = Rng::next_u64(&mut r) >> narrow<u32>(Rng::below(&mut r, 64));
+        usize b = bucket_of(v);
+        assert(b < BUCKETS && bucket_floor(b) <= v);
+        if (b + 1 < BUCKETS) { assert(v < bucket_floor(b + 1)); }
+    }
+    assert(bucket_of(max_value<u64>()) == BUCKETS - 1);
+}
+
+unittest "percentiles are within 3.2% of the exact ones"
+{
+    Rng r = Rng::new(11);
+    Histogram h = Histogram::new();
+    Vec<u64> exact = Vec::new();
+    foreach (i in 0..100000)
+    {
+        // Latencies with a long tail: mostly small, sometimes huge.
+        u64 v = 50000 + Rng::below(&mut r, 400000);
+        if (Rng::below(&mut r, 100) == 0) { v *= 40; }
+        Histogram::add(&mut h, v);
+        Vec::push(&mut exact, v);
+    }
+    Vec::sort(&mut exact);
+    foreach (p in [0.5, 0.9, 0.99, 0.999, 1.0])
+    {
+        u64 want = exact[narrow<usize>(max(1, to_int<u64>(ceil(p * 100000.0)))) - 1];
+        u64 got = Histogram::percentile(&h, p);
+        assert(got <= want && to_float<f64>(want - got) <= 0.032 * to_float<f64>(want), "p=%v want %d got %d", p, want, got);
+    }
+    // Merging two halves gives what adding everything to one gives.
+    Histogram a = Histogram::new();
+    Histogram b = Histogram::new();
+    foreach (i, v in &exact)
+    {
+        if (i % 2 == 0) { Histogram::add(&mut a, *v); } else { Histogram::add(&mut b, *v); }
+    }
+    Histogram::merge(&mut a, &b);
+    assert(Vec::eq(&a.counts, &h.counts) && a.total == h.total && a.sum == h.sum && a.least == h.least && a.most == h.most);
+}
+
+// A server that answers three requests on one connection in the three
+// ways a body can be delimited, sending the bytes in awkward pieces.
+fn odd_server(TcpListener l)
+{
+    if (Ok(s) = TcpListener::accept(&mut l))
+    {
+        TcpStream::set_nodelay(&mut s, true);
+        foreach (reply in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n10;x=y\r\n0123456789abcdef\r\n0\r\nTrailer: t\r\n\r\n",
+            "HTTP/1.0 200 OK\r\n\r\nuntil the end"])
+        {
+            // Wait for a whole request head, then answer a few bytes at a time.
+            while (Ok(Some(line)) = TcpStream::read_line(&mut s))
+            {
+                if (StringView::len(&line) == 0) { break; }
+            }
+            slice<u8, shared> bytes = StringView::as_bytes(reply);
+            usize at = 0;
+            while (at < slice_len(bytes))
+            {
+                usize end = min(at + 7, slice_len(bytes));
+                _ = TcpStream::write(&mut s, &bytes[at..end]);
+                at = end;
+            }
+        }
+    }
+}
+
+unittest "responses are read whole, however their bodies end"
+{
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr at = TcpListener::local_addr(&l);
+    handle<void> server = spawn(odd_server, l);
+    Conn c = Conn { .stream = Result::unwrap(TcpStream::connect(at)), .buf = Vec::new(), .pos = 0 };
+    Result::unwrap(TcpStream::write_text(&mut c.stream, "GET /1 HTTP/1.1\r\n\r\n"));
+    Answer a = Result::unwrap(Conn::response(&mut c));
+    assert(a.status == 200 && a.reusable && a.bytes == 17 + 19 + 2 + 5);
+    Result::unwrap(TcpStream::write_text(&mut c.stream, "GET /2 HTTP/1.1\r\n\r\n"));
+    a = Result::unwrap(Conn::response(&mut c));
+    assert(a.status == 404 && a.reusable);
+    Result::unwrap(TcpStream::write_text(&mut c.stream, "GET /3 HTTP/1.1\r\n\r\n"));
+    a = Result::unwrap(Conn::response(&mut c));
+    assert(a.status == 200 && !a.reusable && a.bytes == 17 + 2 + 13);
+    join(server);
+}

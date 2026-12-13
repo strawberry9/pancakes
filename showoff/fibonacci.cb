@@ -1,0 +1,443 @@
+// fibonacci.cb -- the millionth Fibonacci number, all 208,988 digits of
+// it, in about a second, with the arithmetic built from scratch.
+//
+// Adding your way there would take a million additions of numbers a
+// hundred thousand digits long. Instead:
+//
+//   - fast doubling gets from F(k) to F(2k) with three multiplications,
+//     so twenty steps reach a million;
+//   - the multiplications use the number-theoretic transform, a Fourier
+//     transform in whole numbers modulo a prime, where nothing is ever
+//     rounded. Multiplying two n-digit numbers costs about n log n
+//     steps instead of n squared.
+//
+// And it is checked five ways: against schoolbook multiplication, against
+// the standard library's big integers, against plain addition for small
+// n, against F(n) modulo several primes worked out separately in 64-bit
+// arithmetic, and by Cassini's identity F(n-1) F(n+1) - F(n)^2 = (-1)^n.
+//
+//     cobc -o fibonacci fibonacci.cb
+//     ./fibonacci            F(1,000,000) and the checks
+//     ./fibonacci 5000000    another n
+//     ./fibonacci 90 all     print every digit
+
+import std;
+
+const u64 PRIME = 998244353;        // 119 * 2^23 + 1: it has roots of unity of order 2^23
+const u64 ROOT = 3;
+
+fn power_mod(u64 base, u64 exponent, u64 modulus) : u64
+{
+    u64 result = 1;
+    u64 b = base % modulus;
+    u64 e = exponent;
+    while (e > 0)
+    {
+        if ((e & 1) == 1) { result = result * b % modulus; }
+        b = b * b % modulus;
+        e >>= 1;
+    }
+    result
+}
+
+// The transform, in place; the length of `a` is a power of two.
+fn transform(ref<Vec<u32>, exclusive> a, bool inverse)
+{
+    usize n = Vec::len(a);
+    // Put the elements in bit-reversed order.
+    usize j = 0;
+    foreach (i in 1..n)
+    {
+        usize bit = n >> 1;
+        while ((j & bit) != 0)
+        {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) { Vec::swap(a, i, j); }
+    }
+    usize len = 2;
+    while (len <= n)
+    {
+        u64 step = power_mod(ROOT, (PRIME - 1) / narrow<u64>(len), PRIME);
+        if (inverse) { step = power_mod(step, PRIME - 2, PRIME); }
+        usize half = len / 2;
+        // The powers of the root for this level, worked out once.
+        Vec<u32> roots = Vec::filled(half, 1: u32);
+        foreach (k in 1..half) { roots[k] = narrow<u32>(widen<u64>(roots[k - 1]) * step % PRIME); }
+        usize start = 0;
+        while (start < n)
+        {
+            foreach (k in 0..half)
+            {
+                u64 u = widen<u64>(a[start + k]);
+                u64 v = widen<u64>(a[start + k + half]) * widen<u64>(roots[k]) % PRIME;
+                u64 sum = u + v;
+                a[start + k] = narrow<u32>(if (sum >= PRIME) { sum - PRIME } else { sum });
+                a[start + k + half] = narrow<u32>(if (u >= v) { u - v } else { u + PRIME - v });
+            }
+            start += len;
+        }
+        len *= 2;
+    }
+    if (inverse)
+    {
+        u64 scale = power_mod(narrow<u64>(n), PRIME - 2, PRIME);
+        foreach (i in 0..n) { a[i] = narrow<u32>(widen<u64>(a[i]) * scale % PRIME); }
+    }
+}
+
+// A whole number: its decimal digits, the last digit first, with no
+// leading zeros (zero is no digits at all).
+struct Big
+{
+    Vec<u8> d;
+}
+
+fn Big::from(u64 n) : Big
+{
+    Big b = Big { .d = Vec::new() };
+    u64 x = n;
+    while (x > 0)
+    {
+        Vec::push(&mut b.d, narrow<u8>(x % 10));
+        x /= 10;
+    }
+    b
+}
+
+fn Big::trim(ref<Big, exclusive> a)
+{
+    while (Vec::len(&a.d) > 0 && a.d[Vec::len(&a.d) - 1] == 0) { _ = Vec::pop(&mut a.d); }
+}
+
+fn Big::add(ref<Big, shared> a, ref<Big, shared> b) : Big
+{
+    usize n = max(Vec::len(&a.d), Vec::len(&b.d));
+    Big sum = Big { .d = Vec::new() };
+    Vec::reserve(&mut sum.d, n + 1);
+    u8 carry = 0;
+    foreach (i in 0..n)
+    {
+        u8 s = carry + (if (i < Vec::len(&a.d)) { a.d[i] } else { 0 }) + (if (i < Vec::len(&b.d)) { b.d[i] } else { 0 });
+        carry = if (s >= 10) { 1 } else { 0 };
+        Vec::push(&mut sum.d, s - carry * 10);
+    }
+    if (carry > 0) { Vec::push(&mut sum.d, carry); }
+    sum
+}
+
+// a - b, where a >= b.
+fn Big::sub(ref<Big, shared> a, ref<Big, shared> b) : Big
+{
+    Big diff = Big { .d = Vec::new() };
+    Vec::reserve(&mut diff.d, Vec::len(&a.d));
+    u8 borrow = 0;
+    foreach (i in 0..Vec::len(&a.d))
+    {
+        u8 take = borrow + (if (i < Vec::len(&b.d)) { b.d[i] } else { 0 });
+        if (a.d[i] >= take)
+        {
+            Vec::push(&mut diff.d, a.d[i] - take);
+            borrow = 0;
+        }
+        else
+        {
+            Vec::push(&mut diff.d, a.d[i] + 10 - take);
+            borrow = 1;
+        }
+    }
+    assert(borrow == 0, "Big::sub needs a >= b");
+    Big::trim(&mut diff);
+    diff
+}
+
+// Digit by digit, as at school: the reference the fast way is checked against.
+fn Big::mul_schoolbook(ref<Big, shared> a, ref<Big, shared> b) : Big
+{
+    usize na = Vec::len(&a.d);
+    usize nb = Vec::len(&b.d);
+    Vec<u32> acc = Vec::filled(na + nb + 1, 0: u32);
+    foreach (i in 0..na)
+    {
+        u32 x = widen<u32>(a.d[i]);
+        if (x == 0) { continue; }
+        foreach (k in 0..nb) { acc[i + k] += x * widen<u32>(b.d[k]); }
+    }
+    Big::from_columns(&acc)
+}
+
+// Each column of a product holds a sum of digit products; carrying turns
+// the columns into digits.
+fn Big::from_columns(ref<Vec<u32>, shared> columns) : Big
+{
+    Big p = Big { .d = Vec::new() };
+    Vec::reserve(&mut p.d, Vec::len(columns) + 10);
+    u64 carry = 0;
+    foreach (c in columns)
+    {
+        u64 cur = widen<u64>(*c) + carry;
+        Vec::push(&mut p.d, narrow<u8>(cur % 10));
+        carry = cur / 10;
+    }
+    while (carry > 0)
+    {
+        Vec::push(&mut p.d, narrow<u8>(carry % 10));
+        carry /= 10;
+    }
+    Big::trim(&mut p);
+    p
+}
+
+// The fast way: transform both, multiply point by point, transform back.
+fn Big::mul(ref<Big, shared> a, ref<Big, shared> b) : Big
+{
+    usize na = Vec::len(&a.d);
+    usize nb = Vec::len(&b.d);
+    if (na == 0 || nb == 0) { return Big { .d = Vec::new() }; }
+    if (min(na, nb) <= 32) { return Big::mul_schoolbook(a, b); }
+    // A column is at most 81 times the shorter length, and must stay below the prime.
+    assert(narrow<u64>(min(na, nb)) * 81 < PRIME, "the numbers are too long for this prime");
+    usize n = 1;
+    while (n < na + nb) { n *= 2; }
+    Vec<u32> fa = Vec::filled(n, 0: u32);
+    foreach (i in 0..na) { fa[i] = widen<u32>(a.d[i]); }
+    transform(&mut fa, false);
+    Vec<u32> fb = Vec::filled(n, 0: u32);
+    foreach (i in 0..nb) { fb[i] = widen<u32>(b.d[i]); }
+    transform(&mut fb, false);
+    foreach (i in 0..n) { fa[i] = narrow<u32>(widen<u64>(fa[i]) * widen<u64>(fb[i]) % PRIME); }
+    transform(&mut fa, true);
+    Big::from_columns(&fa)
+}
+
+fn Big::square(ref<Big, shared> a) : Big
+{
+    usize na = Vec::len(&a.d);
+    if (na <= 32) { return Big::mul_schoolbook(a, a); }
+    usize n = 1;
+    while (n < na * 2) { n *= 2; }
+    Vec<u32> fa = Vec::filled(n, 0: u32);
+    foreach (i in 0..na) { fa[i] = widen<u32>(a.d[i]); }
+    transform(&mut fa, false);
+    foreach (i in 0..n) { fa[i] = narrow<u32>(widen<u64>(fa[i]) * widen<u64>(fa[i]) % PRIME); }
+    transform(&mut fa, true);
+    Big::from_columns(&fa)
+}
+
+fn Big::eq(ref<Big, shared> a, ref<Big, shared> b) : bool
+{
+    slice_eq(&a.d, &b.d)
+}
+
+fn Big::text(ref<Big, shared> a) : String
+{
+    String s = String::new();
+    if (Vec::len(&a.d) == 0) { String::append(&mut s, "0"); }
+    usize i = Vec::len(&a.d);
+    String::reserve(&mut s, i);
+    while (i > 0)
+    {
+        i -= 1;
+        String::push_ascii(&mut s, b'0' + a.d[i]);
+    }
+    s
+}
+
+fn Big::remainder(ref<Big, shared> a, u64 modulus) : u64
+{
+    u64 r = 0;
+    usize i = Vec::len(&a.d);
+    while (i > 0)
+    {
+        i -= 1;
+        r = (r * 10 + widen<u64>(a.d[i])) % modulus;
+    }
+    r
+}
+
+fn Big::random(ref<Rng, exclusive> rng, usize digits) : Big
+{
+    Big b = Big { .d = Vec::new() };
+    foreach (i in 0..digits) { Vec::push(&mut b.d, narrow<u8>(Rng::below(rng, 10))); }
+    if (digits > 0) { b.d[digits - 1] = 1 + narrow<u8>(Rng::below(rng, 9)); }
+    b
+}
+
+struct Pair
+{
+    Big this;       // F(n)
+    Big next;       // F(n + 1)
+}
+
+// Fast doubling: from F(k) and F(k+1),
+//     F(2k)   = F(k) * (2 F(k+1) - F(k))
+//     F(2k+1) = F(k)^2 + F(k+1)^2
+// read n's bits from the top, doubling at each and stepping on at a 1.
+fn fibonacci(u64 n) : Pair
+{
+    Big a = Big::from(0);
+    Big b = Big::from(1);
+    u32 bits = 64 - leading_zeros(n);
+    u32 i = bits;
+    while (i > 0)
+    {
+        i -= 1;
+        Big twice = Big::add(&b, &b);
+        Big c = Big::mul(&a, &Big::sub(&twice, &a));
+        Big d = Big::add(&Big::square(&a), &Big::square(&b));
+        if (((n >> i) & 1) == 1)
+        {
+            b = Big::add(&c, &d);
+            a = d;
+        }
+        else
+        {
+            a = c;
+            b = d;
+        }
+    }
+    Pair { .this = a, .next = b }
+}
+
+// F(n) modulo m, in 64-bit arithmetic: the same doubling, nothing shared
+// with the big-number code.
+fn fibonacci_mod(u64 n, u64 m) : u64
+{
+    u64 a = 0;
+    u64 b = 1;
+    u32 i = 64 - leading_zeros(n);
+    while (i > 0)
+    {
+        i -= 1;
+        u64 c = a * ((2 * b + m - a) % m) % m;
+        u64 d = (a * a % m + b * b % m) % m;
+        if (((n >> i) & 1) == 1)
+        {
+            a = d;
+            b = (c + d) % m;
+        }
+        else
+        {
+            a = c;
+            b = d;
+        }
+    }
+    a
+}
+
+fn check(str what, bool ok) : bool
+{
+    printf("    %s %s\n", if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" }, what);
+    ok
+}
+
+fn main() : u8
+{
+    u64 n = 1000000;
+    bool everything = false;
+    if (arg_count() > 0)
+    {
+        String text = Result::unwrap_or(arg(0), String::new());
+        if (Ok(v) = StringView::parse<u64>(&text)) { n = clamp(v, 1, 20000000); }
+        else
+        {
+            eprintf("usage: fibonacci [N [all]]\n");
+            return 2;
+        }
+        everything = arg_count() > 1;
+    }
+
+    u64 t0 = monotonic_ns();
+    Pair f = fibonacci(n);
+    u64 ms = (monotonic_ns() - t0) / 1000000;
+    String digits = Big::text(&f.this);
+    StringView view = &digits;
+    usize count = StringView::len(view);
+    printf("F(%d) has %d digits, computed in %d ms:\n\n", n, count, ms);
+    if (everything || count <= 120) { printf("  %s\n", view); }
+    else { printf("  %s ... %s\n", &view[0..40], &view[count - 40..count]); }
+
+    printf("\n  Checks:\n");
+    bool ok = true;
+    Rng rng = Rng::new(7);
+
+    bool same = true;
+    foreach (round in 0..60: u32)
+    {
+        Big x = Big::random(&mut rng, 33 + narrow<usize>(Rng::below(&mut rng, 3000)));
+        Big y = Big::random(&mut rng, 33 + narrow<usize>(Rng::below(&mut rng, 3000)));
+        same = same && Big::eq(&Big::mul(&x, &y), &Big::mul_schoolbook(&x, &y)) && Big::eq(&Big::square(&x), &Big::mul_schoolbook(&x, &x));
+    }
+    ok = check("60 random products of numbers up to 3,000 digits equal schoolbook multiplication", same) && ok;
+
+    Big x = Big::random(&mut rng, 20000);
+    Big y = Big::random(&mut rng, 17000);
+    BigUint sx = Result::unwrap(BigUint::parse(&Big::text(&x)));
+    BigUint sy = Result::unwrap(BigUint::parse(&Big::text(&y)));
+    String theirs = BigUint::text(&BigUint::mul(&sx, &sy));
+    String ours = Big::text(&Big::mul(&x, &y));
+    ok = check("a 20,000-digit by 17,000-digit product equals the standard library's BigUint", ours == theirs) && ok;
+
+    bool small = true;
+    Big p = Big::from(0);
+    Big q = Big::from(1);
+    foreach (k in 0..400: u64)
+    {
+        small = small && Big::eq(&fibonacci(k).this, &p);
+        Big r = Big::add(&p, &q);
+        p = q;
+        q = r;
+    }
+    ok = check("F(0) to F(399) by doubling equal the same by plain addition", small) && ok;
+
+    bool residues = true;
+    foreach (m in [1000000007: u64, 998244353, 2147483647, 1000003, 4294967291])
+    {
+        residues = residues && Big::remainder(&f.this, m) == fibonacci_mod(n, m);
+    }
+    ok = check("F(n) modulo five primes equals the same computed in 64-bit arithmetic", residues) && ok;
+
+    // Cassini: F(n-1) F(n+1) - F(n)^2 is 1 for even n and -1 for odd n.
+    Big before = Big::sub(&f.next, &f.this);
+    Big cross = Big::mul(&before, &f.next);
+    Big squared = Big::square(&f.this);
+    bool cassini = if (n % 2 == 0) { Big::eq(&cross, &Big::add(&squared, &Big::from(1))) }
+                   else { Big::eq(&Big::add(&cross, &Big::from(1)), &squared) };
+    ok = check("Cassini's identity holds: F(n-1) F(n+1) - F(n)^2 = (-1)^n, all digits of it", cassini) && ok;
+
+    printf("\n  Multiplying two random numbers, schoolbook against the transform:\n");
+    foreach (size in [1000: usize, 5000, 25000, 250000, 1000000])
+    {
+        Big u = Big::random(&mut rng, size);
+        Big v = Big::random(&mut rng, size);
+        u64 t1 = monotonic_ns();
+        Big fast = Big::mul(&u, &v);
+        u64 fast_us = (monotonic_ns() - t1) / 1000;
+        if (size <= 25000)
+        {
+            t1 = monotonic_ns();
+            Big slow = Big::mul_schoolbook(&u, &v);
+            u64 slow_us = (monotonic_ns() - t1) / 1000;
+            ok = ok && Big::eq(&fast, &slow);
+            printf("    %9d digits each   schoolbook %8d.%03d ms   transform %6d.%03d ms\n", size, slow_us / 1000, slow_us % 1000,
+                   fast_us / 1000, fast_us % 1000);
+        }
+        else
+        {
+            printf("    %9d digits each   schoolbook  (too slow to wait)   transform %6d.%03d ms\n", size, fast_us / 1000, fast_us % 1000);
+        }
+    }
+
+    if (ok)
+    {
+        printf("\n  Every check passed.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A CHECK FAILED.\n");
+        1
+    }
+}

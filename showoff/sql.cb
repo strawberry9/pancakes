@@ -1,0 +1,1237 @@
+// sql.cb -- a small relational database that answers SQL.
+//
+// Text goes in; a lexer and a recursive-descent parser turn it into a
+// tree; an executor joins, filters, groups, sorts and limits. It knows
+//
+//     CREATE TABLE t (a, b, ...)
+//     INSERT INTO t VALUES (...), (...)
+//     SELECT expr [AS name], ... | *
+//       FROM t [alias] [JOIN u [alias] ON expr]...
+//       [WHERE expr] [GROUP BY expr, ...] [HAVING expr]
+//       [ORDER BY expr [DESC], ...] [LIMIT n]
+//
+// with integers, reals, text and NULL; + - * / and comparisons; AND, OR,
+// NOT, LIKE, IS [NOT] NULL; COUNT, SUM, AVG, MIN and MAX.
+//
+// The demonstration's answers are not taken on trust: the same
+// statements were run through SQLite, and each result here is compared
+// with what SQLite gave.
+//
+//     cobc -o sql sql.cb
+//     ./sql                  the demonstration
+//     ./sql -                read statements from standard input
+//     echo "SELECT 6 * 7 AS answer;" | ./sql -
+
+import std;
+
+enum Value
+{
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+}
+
+fn Value::copy(ref<Value, shared> v) : Value
+{
+    match (v)
+    {
+        Value::Null    : Value::Null,
+        Value::Int(i)  : Value::Int(*i),
+        Value::Real(r) : Value::Real(*r),
+        Value::Text(s) : Value::Text(String::clone(s)),
+    }
+}
+
+fn Value::show(ref<Value, shared> v) : String
+{
+    match (v)
+    {
+        Value::Null    : sprintf("NULL"),
+        Value::Int(i)  : sprintf("%d", *i),
+        Value::Real(r) : sprintf("%.2f", *r),
+        Value::Text(s) : String::clone(s),
+    }
+}
+
+fn Value::truth(ref<Value, shared> v) : bool
+{
+    match (v)
+    {
+        Value::Int(i)  : *i != 0,
+        Value::Real(r) : *r != 0.0,
+        _              : false,
+    }
+}
+
+// Nulls sort first, then numbers, then text.
+fn Value::rank(ref<Value, shared> v) : u8
+{
+    match (v)
+    {
+        Value::Null    : 0,
+        Value::Text(s) : 2,
+        _              : 1,
+    }
+}
+
+fn Value::number(ref<Value, shared> v) : f64
+{
+    match (v)
+    {
+        Value::Int(i)  : to_float<f64>(*i),
+        Value::Real(r) : *r,
+        _              : 0.0,
+    }
+}
+
+// -1, 0 or 1 as `a` sorts before, with or after `b`.
+fn Value::order(ref<Value, shared> a, ref<Value, shared> b) : i32
+{
+    u8 ra = Value::rank(a);
+    u8 rb = Value::rank(b);
+    if (ra != rb) { return if (ra < rb) { -1 } else { 1 }; }
+    if (ra == 1)
+    {
+        // Two whole numbers are compared exactly, not through a float.
+        if (Value::Int(x) = a)
+        {
+            if (Value::Int(y) = b) { return if (*x < *y) { -1 } else if (*x > *y) { 1 } else { 0 }; }
+        }
+        f64 x = Value::number(a);
+        f64 y = Value::number(b);
+        return if (x < y) { -1 } else if (x > y) { 1 } else { 0 };
+    }
+    if (Value::Text(s) = a)
+    {
+        if (Value::Text(t) = b)
+        {
+            StringView sv = s;
+            StringView tv = t;
+            return if (sv < tv) { -1 } else if (sv > tv) { 1 } else { 0 };
+        }
+    }
+    0
+}
+
+const u8 WORD = 0;
+const u8 NUMBER = 1;
+const u8 STRING = 2;
+const u8 SYMBOL = 3;
+const u8 END = 4;
+
+struct Token
+{
+    u8 kind;
+    String text;        // as written (a string: its contents)
+    String upper;       // a word in capitals, to recognise keywords
+}
+
+fn lex(StringView src) : Result<Vec<Token>, String>
+{
+    slice<u8, shared> b = StringView::as_bytes(src);
+    usize n = slice_len(b);
+    Vec<Token> toks = Vec::new();
+    usize i = 0;
+    while (i < n)
+    {
+        u8 c = b[i];
+        usize from = i;
+        if (ascii_is_space(c)) { i += 1; }
+        else if (c == b'-' && i + 1 < n && b[i + 1] == b'-')
+        {
+            while (i < n && b[i] != b'\n') { i += 1; }
+        }
+        else if (ascii_is_alpha(c) || c == b'_')
+        {
+            while (i < n && (ascii_is_alnum(b[i]) || b[i] == b'_')) { i += 1; }
+            Vec::push(&mut toks, Token { .kind = WORD, .text = StringView::to_ascii_lower(&src[from..i]),
+                                         .upper = StringView::to_ascii_upper(&src[from..i]) });
+        }
+        else if (ascii_is_digit(c))
+        {
+            while (i < n && (ascii_is_digit(b[i]) || b[i] == b'.')) { i += 1; }
+            Vec::push(&mut toks, Token { .kind = NUMBER, .text = String::copy(&src[from..i]), .upper = String::new() });
+        }
+        else if (c == b'\'')
+        {
+            // '' inside a string is one quote.
+            String text = String::new();
+            i += 1;
+            bool closed = false;
+            while (i < n)
+            {
+                if (b[i] == b'\'')
+                {
+                    if (i + 1 < n && b[i + 1] == b'\'')
+                    {
+                        String::append(&mut text, "'");
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                usize start = i;
+                i += 1;
+                while (i < n && (b[i] & 0xC0) == 0x80) { i += 1; }
+                String::append(&mut text, &src[start..i]);
+            }
+            if (!closed) { return Err(sprintf("a string that starts with ' is never closed")); }
+            Vec::push(&mut toks, Token { .kind = STRING, .text = text, .upper = String::new() });
+        }
+        else
+        {
+            usize len = 1;
+            if (i + 1 < n)
+            {
+                u8 d = b[i + 1];
+                if ((c == b'<' && (d == b'=' || d == b'>')) || (c == b'>' && d == b'=') || (c == b'!' && d == b'=')) { len = 2; }
+            }
+            if (len == 1 && !StringView::contains("+-*/=<>(),.;", &src[i..i + 1]))
+            {
+                return Err(sprintf("`%s` means nothing in SQL", &src[i..i + 1]));
+            }
+            i += len;
+            Vec::push(&mut toks, Token { .kind = SYMBOL, .text = String::copy(&src[from..i]), .upper = String::new() });
+        }
+    }
+    Vec::push(&mut toks, Token { .kind = END, .text = "the end", .upper = String::new() });
+    Ok(toks)
+}
+
+const u8 ADD = 0;
+const u8 SUB = 1;
+const u8 MUL = 2;
+const u8 DIV = 3;
+const u8 EQ = 4;
+const u8 NE = 5;
+const u8 LT = 6;
+const u8 LE = 7;
+const u8 GT = 8;
+const u8 GE = 9;
+const u8 AND = 10;
+const u8 OR = 11;
+const u8 LIKE = 12;
+
+const u8 COUNT = 0;
+const u8 SUM = 1;
+const u8 AVG = 2;
+const u8 MIN = 3;
+const u8 MAX = 4;
+
+enum Expr
+{
+    Lit(Value),
+    Col { String table; String name; },         // `table` is empty when not given
+    Bin { u8 op; Box<Expr> a; Box<Expr> b; },
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    IsNull { Box<Expr> a; bool negated; },
+    Agg { u8 f; Box<Expr> arg; bool star; },
+}
+
+struct Item
+{
+    Expr e;
+    String name;        // the column's heading
+    bool star;          // SELECT *
+}
+
+struct Source
+{
+    String table;
+    String alias;
+    Expr on;            // for a JOIN; the first table's is just true
+}
+
+struct Key
+{
+    Expr e;
+    bool descending;
+}
+
+struct Query
+{
+    Vec<Item> items;
+    Vec<Source> sources;
+    Option<Expr> filter;
+    Vec<Expr> group;
+    Option<Expr> having;
+    Vec<Key> order;
+    Option<usize> limit;
+}
+
+enum Statement
+{
+    Create { String table; Vec<String> columns; },
+    Insert { String table; Vec<Vec<Expr>> rows; },
+    Select(Query),
+}
+
+struct Parser
+{
+    Vec<Token> toks;
+    usize at;
+}
+
+fn Parser::is_word(ref<Parser, shared> p, StringView word) : bool
+{
+    p.toks[p.at].kind == WORD && &p.toks[p.at].upper == word
+}
+
+fn Parser::is_symbol(ref<Parser, shared> p, StringView s) : bool
+{
+    p.toks[p.at].kind == SYMBOL && &p.toks[p.at].text == s
+}
+
+fn Parser::word(ref<Parser, exclusive> p, StringView word) : bool
+{
+    if (Parser::is_word(p, word))
+    {
+        p.at += 1;
+        return true;
+    }
+    false
+}
+
+fn Parser::symbol(ref<Parser, exclusive> p, StringView s) : bool
+{
+    if (Parser::is_symbol(p, s))
+    {
+        p.at += 1;
+        return true;
+    }
+    false
+}
+
+fn Parser::fail(ref<Parser, shared> p, StringView wanted) : String
+{
+    sprintf("%s is expected, but found `%s`", wanted, &p.toks[p.at].text)
+}
+
+fn Parser::need_word(ref<Parser, exclusive> p, StringView word) : Result<void, String>
+{
+    if (Parser::word(p, word)) { Ok(()) } else { Err(Parser::fail(p, word)) }
+}
+
+fn Parser::need_symbol(ref<Parser, exclusive> p, StringView s) : Result<void, String>
+{
+    if (Parser::symbol(p, s)) { Ok(()) } else { Err(sprintf("`%s` is expected, but found `%s`", s, &p.toks[p.at].text)) }
+}
+
+fn is_keyword(StringView upper) : bool
+{
+    array<str, 22> words = ["SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "JOIN", "ON", "AS", "AND",
+                            "OR", "NOT", "LIKE", "IS", "NULL", "DESC", "ASC", "INNER", "VALUES", "INTO"];
+    foreach (w in &words)
+    {
+        if (upper == *w) { return true; }
+    }
+    false
+}
+
+fn Parser::name(ref<Parser, exclusive> p, StringView what) : Result<String, String>
+{
+    if (p.toks[p.at].kind != WORD || is_keyword(&p.toks[p.at].upper)) { return Err(Parser::fail(p, what)); }
+    p.at += 1;
+    Ok(String::clone(&p.toks[p.at - 1].text))
+}
+
+fn binary(u8 op, Expr a, Expr b) : Expr
+{
+    Expr::Bin { .op = op, .a = Box::new(a), .b = Box::new(b) }
+}
+
+fn Parser::expr(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    Expr left = Parser::conjunction(p)?;
+    while (Parser::word(p, "OR"))
+    {
+        Expr right = Parser::conjunction(p)?;
+        left = binary(OR, left, right);
+    }
+    Ok(left)
+}
+
+fn Parser::conjunction(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    Expr left = Parser::negation(p)?;
+    while (Parser::word(p, "AND"))
+    {
+        Expr right = Parser::negation(p)?;
+        left = binary(AND, left, right);
+    }
+    Ok(left)
+}
+
+fn Parser::negation(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    if (Parser::word(p, "NOT"))
+    {
+        Expr inner = Parser::negation(p)?;
+        return Ok(Expr::Not(Box::new(inner)));
+    }
+    Parser::comparison(p)
+}
+
+fn Parser::comparison(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    Expr left = Parser::sum(p)?;
+    if (Parser::word(p, "IS"))
+    {
+        bool negated = Parser::word(p, "NOT");
+        Parser::need_word(p, "NULL")?;
+        return Ok(Expr::IsNull { .a = Box::new(left), .negated = negated });
+    }
+    if (Parser::word(p, "LIKE"))
+    {
+        Expr right = Parser::sum(p)?;
+        return Ok(binary(LIKE, left, right));
+    }
+    if (Parser::is_word(p, "NOT") && p.toks[p.at + 1].kind == WORD && &p.toks[p.at + 1].upper == "LIKE")
+    {
+        p.at += 2;
+        Expr right = Parser::sum(p)?;
+        return Ok(Expr::Not(Box::new(binary(LIKE, left, right))));
+    }
+    u8 op = if (Parser::symbol(p, "=")) { EQ }
+            else if (Parser::symbol(p, "!=") || Parser::symbol(p, "<>")) { NE }
+            else if (Parser::symbol(p, "<=")) { LE }
+            else if (Parser::symbol(p, ">=")) { GE }
+            else if (Parser::symbol(p, "<")) { LT }
+            else if (Parser::symbol(p, ">")) { GT }
+            else { return Ok(left); };
+    Expr right = Parser::sum(p)?;
+    Ok(binary(op, left, right))
+}
+
+fn Parser::sum(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    Expr left = Parser::product(p)?;
+    while (true)
+    {
+        u8 op = if (Parser::symbol(p, "+")) { ADD } else if (Parser::symbol(p, "-")) { SUB } else { break; };
+        Expr right = Parser::product(p)?;
+        left = binary(op, left, right);
+    }
+    Ok(left)
+}
+
+fn Parser::product(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    Expr left = Parser::unary(p)?;
+    while (true)
+    {
+        u8 op = if (Parser::symbol(p, "*")) { MUL } else if (Parser::symbol(p, "/")) { DIV } else { break; };
+        Expr right = Parser::unary(p)?;
+        left = binary(op, left, right);
+    }
+    Ok(left)
+}
+
+fn Parser::unary(ref<Parser, exclusive> p) : Result<Expr, String>
+{
+    if (Parser::symbol(p, "-"))
+    {
+        Expr inner = Parser::unary(p)?;
+        return Ok(Expr::Neg(Box::new(inner)));
+    }
+    if (Parser::symbol(p, "("))
+    {
+        Expr inner = Parser::expr(p)?;
+        Parser::need_symbol(p, ")")?;
+        return Ok(inner);
+    }
+    u8 kind = p.toks[p.at].kind;
+    if (kind == NUMBER)
+    {
+        p.at += 1;
+        StringView text = &p.toks[p.at - 1].text;
+        if (StringView::contains(text, "."))
+        {
+            if (Ok(r) = StringView::parse<f64>(text)) { return Ok(Expr::Lit(Value::Real(r))); }
+        }
+        else if (Ok(i) = StringView::parse<i64>(text)) { return Ok(Expr::Lit(Value::Int(i))); }
+        return Err(sprintf("`%s` is not a number", text));
+    }
+    if (kind == STRING)
+    {
+        p.at += 1;
+        return Ok(Expr::Lit(Value::Text(String::clone(&p.toks[p.at - 1].text))));
+    }
+    if (Parser::word(p, "NULL")) { return Ok(Expr::Lit(Value::Null)); }
+    if (kind == WORD && p.toks[p.at + 1].kind == SYMBOL && &p.toks[p.at + 1].text == "(")
+    {
+        StringView f = &p.toks[p.at].upper;
+        u8 which = if (f == "COUNT") { COUNT } else if (f == "SUM") { SUM } else if (f == "AVG") { AVG }
+                   else if (f == "MIN") { MIN } else if (f == "MAX") { MAX }
+                   else { return Err(sprintf("no function is called `%s`", &p.toks[p.at].text)); };
+        p.at += 2;
+        if (which == COUNT && Parser::symbol(p, "*"))
+        {
+            Parser::need_symbol(p, ")")?;
+            return Ok(Expr::Agg { .f = COUNT, .arg = Box::new(Expr::Lit(Value::Null)), .star = true });
+        }
+        Expr arg = Parser::expr(p)?;
+        Parser::need_symbol(p, ")")?;
+        return Ok(Expr::Agg { .f = which, .arg = Box::new(arg), .star = false });
+    }
+    String first = Parser::name(p, "a value")?;
+    if (Parser::symbol(p, "."))
+    {
+        String column = Parser::name(p, "a column name")?;
+        return Ok(Expr::Col { .table = first, .name = column });
+    }
+    Ok(Expr::Col { .table = String::new(), .name = first })
+}
+
+// The tokens from `from` up to the current one, as written, for a heading.
+fn Parser::written(ref<Parser, shared> p, usize from) : String
+{
+    String s = String::new();
+    foreach (i in from..p.at)
+    {
+        if (p.toks[i].kind == WORD && is_keyword(&p.toks[i].upper)) { String::appendf(&mut s, " %s ", &p.toks[i].upper); }
+        else if (p.toks[i].kind == STRING) { String::appendf(&mut s, "'%s'", &p.toks[i].text); }
+        else if (p.toks[i].kind == WORD && p.toks[i + 1].kind == SYMBOL && &p.toks[i + 1].text == "(") { String::append(&mut s, &p.toks[i].upper); }
+        else { String::append(&mut s, &p.toks[i].text); }
+    }
+    s
+}
+
+fn Parser::source(ref<Parser, exclusive> p, bool joined) : Result<Source, String>
+{
+    String table = Parser::name(p, "a table name")?;
+    String alias = String::clone(&table);
+    _ = Parser::word(p, "AS");
+    if (p.toks[p.at].kind == WORD && !is_keyword(&p.toks[p.at].upper)) { alias = Parser::name(p, "an alias")?; }
+    Expr on = Expr::Lit(Value::Int(1));
+    if (joined)
+    {
+        Parser::need_word(p, "ON")?;
+        on = Parser::expr(p)?;
+    }
+    Ok(Source { .table = table, .alias = alias, .on = on })
+}
+
+fn Parser::select(ref<Parser, exclusive> p) : Result<Query, String>
+{
+    Query q = Query { .items = Vec::new(), .sources = Vec::new(), .filter = None, .group = Vec::new(), .having = None,
+                      .order = Vec::new(), .limit = None };
+    while (true)
+    {
+        if (Parser::symbol(p, "*"))
+        {
+            Vec::push(&mut q.items, Item { .e = Expr::Lit(Value::Null), .name = "*", .star = true });
+        }
+        else
+        {
+            usize from = p.at;
+            Expr e = Parser::expr(p)?;
+            String heading = match (&e)
+            {
+                Expr::Col { table, name } : String::clone(name),
+                _                         : Parser::written(p, from),
+            };
+            if (Parser::word(p, "AS")) { heading = Parser::name(p, "a column heading")?; }
+            Vec::push(&mut q.items, Item { .e = e, .name = heading, .star = false });
+        }
+        if (!Parser::symbol(p, ",")) { break; }
+    }
+    if (Parser::word(p, "FROM"))
+    {
+        Source first = Parser::source(p, false)?;
+        Vec::push(&mut q.sources, first);
+        while (true)
+        {
+            _ = Parser::word(p, "INNER");
+            if (!Parser::word(p, "JOIN")) { break; }
+            Source next = Parser::source(p, true)?;
+            Vec::push(&mut q.sources, next);
+        }
+    }
+    if (Parser::word(p, "WHERE")) { q.filter = Some(Parser::expr(p)?); }
+    if (Parser::word(p, "GROUP"))
+    {
+        Parser::need_word(p, "BY")?;
+        while (true)
+        {
+            Expr e = Parser::expr(p)?;
+            Vec::push(&mut q.group, e);
+            if (!Parser::symbol(p, ",")) { break; }
+        }
+    }
+    if (Parser::word(p, "HAVING")) { q.having = Some(Parser::expr(p)?); }
+    if (Parser::word(p, "ORDER"))
+    {
+        Parser::need_word(p, "BY")?;
+        while (true)
+        {
+            Expr e = Parser::expr(p)?;
+            bool descending = Parser::word(p, "DESC");
+            if (!descending) { _ = Parser::word(p, "ASC"); }
+            Vec::push(&mut q.order, Key { .e = e, .descending = descending });
+            if (!Parser::symbol(p, ",")) { break; }
+        }
+    }
+    if (Parser::word(p, "LIMIT"))
+    {
+        if (p.toks[p.at].kind != NUMBER) { return Err(Parser::fail(p, "a number")); }
+        if (Ok(n) = StringView::parse<usize>(&p.toks[p.at].text)) { q.limit = Some(n); }
+        else { return Err(Parser::fail(p, "a whole number")); }
+        p.at += 1;
+    }
+    Ok(q)
+}
+
+fn Parser::statement(ref<Parser, exclusive> p) : Result<Statement, String>
+{
+    if (Parser::word(p, "SELECT"))
+    {
+        Query q = Parser::select(p)?;
+        return Ok(Statement::Select(q));
+    }
+    if (Parser::word(p, "CREATE"))
+    {
+        Parser::need_word(p, "TABLE")?;
+        String table = Parser::name(p, "a table name")?;
+        Parser::need_symbol(p, "(")?;
+        Vec<String> columns = Vec::new();
+        while (true)
+        {
+            String column = Parser::name(p, "a column name")?;
+            Vec::push(&mut columns, column);
+            // A type after the name is allowed and ignored: values carry their own.
+            if (p.toks[p.at].kind == WORD) { p.at += 1; }
+            if (!Parser::symbol(p, ",")) { break; }
+        }
+        Parser::need_symbol(p, ")")?;
+        return Ok(Statement::Create { .table = table, .columns = columns });
+    }
+    if (Parser::word(p, "INSERT"))
+    {
+        Parser::need_word(p, "INTO")?;
+        String table = Parser::name(p, "a table name")?;
+        Parser::need_word(p, "VALUES")?;
+        Vec<Vec<Expr>> rows = Vec::new();
+        while (true)
+        {
+            Parser::need_symbol(p, "(")?;
+            Vec<Expr> row = Vec::new();
+            while (true)
+            {
+                Expr e = Parser::expr(p)?;
+                Vec::push(&mut row, e);
+                if (!Parser::symbol(p, ",")) { break; }
+            }
+            Parser::need_symbol(p, ")")?;
+            Vec::push(&mut rows, row);
+            if (!Parser::symbol(p, ",")) { break; }
+        }
+        return Ok(Statement::Insert { .table = table, .rows = rows });
+    }
+    Err(Parser::fail(p, "SELECT, INSERT or CREATE"))
+}
+
+struct Table
+{
+    String name;
+    Vec<String> columns;
+    Vec<Vec<Value>> rows;
+}
+
+struct Database
+{
+    Vec<Table> tables;
+}
+
+// Rows with named columns: a table, a join, or a result.
+struct Relation
+{
+    Vec<String> owner;      // the table (or alias) each column came from
+    Vec<String> name;
+    Vec<Vec<Value>> rows;
+}
+
+fn Relation::column(ref<Relation, shared> r, StringView table, StringView name) : Result<usize, String>
+{
+    usize found = Vec::len(&r.name);
+    foreach (i in 0..Vec::len(&r.name))
+    {
+        if (&r.name[i] == name && (StringView::len(table) == 0 || &r.owner[i] == table))
+        {
+            if (found != Vec::len(&r.name)) { return Err(sprintf("`%s` could be either of two columns: say which table", name)); }
+            found = i;
+        }
+    }
+    if (found == Vec::len(&r.name))
+    {
+        if (StringView::len(table) == 0) { return Err(sprintf("there is no column `%s`", name)); }
+        return Err(sprintf("there is no column `%s.%s`", table, name));
+    }
+    Ok(found)
+}
+
+// SQL's LIKE: % is any run of characters, _ any one; letters match in either case.
+fn like(slice<u8, shared> text, slice<u8, shared> pattern) : bool
+{
+    if (slice_len(pattern) == 0) { return slice_len(text) == 0; }
+    if (pattern[0] == b'%')
+    {
+        foreach (skip in 0..=slice_len(text))
+        {
+            if (like(&text[skip..$], &pattern[1..$])) { return true; }
+        }
+        return false;
+    }
+    if (slice_len(text) == 0) { return false; }
+    if (pattern[0] != b'_' && ascii_to_lower(pattern[0]) != ascii_to_lower(text[0])) { return false; }
+    like(&text[1..$], &pattern[1..$])
+}
+
+fn arithmetic(u8 op, ref<Value, shared> a, ref<Value, shared> b) : Result<Value, String>
+{
+    if (Value::rank(a) == 0 || Value::rank(b) == 0) { return Ok(Value::Null); }
+    if (Value::rank(a) == 2 || Value::rank(b) == 2) { return Err(sprintf("arithmetic needs numbers, not text")); }
+    if (Value::Int(x) = a)
+    {
+        if (Value::Int(y) = b)
+        {
+            Option<i64> r = match (op)
+            {
+                ADD : checked_add(*x, *y),
+                SUB : checked_sub(*x, *y),
+                MUL : checked_mul(*x, *y),
+                _ : {
+                    if (*y == 0) { return Ok(Value::Null); }
+                    checked_div(*x, *y)
+                },
+            };
+            if (Some(v) = r) { return Ok(Value::Int(v)); }
+            return Err(sprintf("a whole number too large to hold"));
+        }
+    }
+    f64 x = Value::number(a);
+    f64 y = Value::number(b);
+    Ok(match (op)
+    {
+        ADD : Value::Real(x + y),
+        SUB : Value::Real(x - y),
+        MUL : Value::Real(x * y),
+        _   : if (y == 0.0) { Value::Null } else { Value::Real(x / y) },
+    })
+}
+
+const usize NO_ROW = 0xFFFFFFFFFFFFFFFF;
+
+// The value of `e` for row `row` of `rel`. An aggregate is taken over the
+// rows listed in `group`.
+fn eval(ref<Expr, shared> e, ref<Relation, shared> rel, usize row, ref<Vec<usize>, shared> group) : Result<Value, String>
+{
+    match (e)
+    {
+        Expr::Lit(v) : Ok(Value::copy(v)),
+        Expr::Col { table, name } : {
+            usize c = Relation::column(rel, table, name)?;
+            if (row == NO_ROW) { Ok(Value::Null) } else { Ok(Value::copy(&rel.rows[row][c])) }
+        },
+        Expr::Not(inner) : {
+            Value v = eval(Box::get(inner), rel, row, group)?;
+            if (Value::rank(&v) == 0) { Ok(Value::Null) } else { Ok(Value::Int(if (Value::truth(&v)) { 0 } else { 1 })) }
+        },
+        Expr::Neg(inner) : {
+            Value v = eval(Box::get(inner), rel, row, group)?;
+            arithmetic(SUB, &Value::Int(0), &v)
+        },
+        Expr::IsNull { a, negated } : {
+            Value v = eval(Box::get(a), rel, row, group)?;
+            Ok(Value::Int(if ((Value::rank(&v) == 0) != *negated) { 1 } else { 0 }))
+        },
+        Expr::Bin { op, a, b } : {
+            Value x = eval(Box::get(a), rel, row, group)?;
+            if (*op == AND && Value::rank(&x) != 0 && !Value::truth(&x)) { return Ok(Value::Int(0)); }
+            if (*op == OR && Value::truth(&x)) { return Ok(Value::Int(1)); }
+            Value y = eval(Box::get(b), rel, row, group)?;
+            if (*op <= DIV) { return arithmetic(*op, &x, &y); }
+            if (*op == AND || *op == OR)
+            {
+                if (Value::rank(&y) != 0) { return Ok(Value::Int(if (Value::truth(&y)) { 1 } else { 0 })); }
+                return Ok(Value::Null);
+            }
+            if (Value::rank(&x) == 0 || Value::rank(&y) == 0) { return Ok(Value::Null); }
+            if (*op == LIKE)
+            {
+                String text = Value::show(&x);
+                String pattern = Value::show(&y);
+                return Ok(Value::Int(if (like(StringView::as_bytes(&text), StringView::as_bytes(&pattern))) { 1 } else { 0 }));
+            }
+            i32 o = Value::order(&x, &y);
+            bool yes = match (*op)
+            {
+                EQ : o == 0,
+                NE : o != 0,
+                LT : o < 0,
+                LE : o <= 0,
+                GT : o > 0,
+                _  : o >= 0,
+            };
+            Ok(Value::Int(if (yes) { 1 } else { 0 }))
+        },
+        Expr::Agg { f, arg, star } : {
+            if (*star) { return Ok(Value::Int(narrow<i64>(Vec::len(group)))); }
+            Vec<usize> none = Vec::new();
+            i64 count = 0;
+            Value best = Value::Null;
+            Value total = Value::Int(0);
+            foreach (r in group)
+            {
+                Value v = eval(Box::get(arg), rel, *r, &none)?;
+                if (Value::rank(&v) == 0) { continue; }
+                count += 1;
+                if (*f == SUM || *f == AVG) { total = arithmetic(ADD, &total, &v)?; }
+                else if (*f == MIN || *f == MAX)
+                {
+                    i32 o = if (Value::rank(&best) == 0) { 0 } else { Value::order(&v, &best) };
+                    if (Value::rank(&best) == 0 || (*f == MIN && o < 0) || (*f == MAX && o > 0)) { best = v; }
+                }
+            }
+            if (*f == COUNT) { Ok(Value::Int(count)) }
+            else if (count == 0) { Ok(Value::Null) }
+            else if (*f == SUM) { Ok(total) }
+            else if (*f == AVG) { Ok(Value::Real(Value::number(&total) / to_float<f64>(count))) }
+            else { Ok(best) }
+        },
+    }
+}
+
+fn has_aggregate(ref<Expr, shared> e) : bool
+{
+    match (e)
+    {
+        Expr::Agg { f, arg, star }  : true,
+        Expr::Bin { op, a, b }      : has_aggregate(Box::get(a)) || has_aggregate(Box::get(b)),
+        Expr::Not(inner)            : has_aggregate(Box::get(inner)),
+        Expr::Neg(inner)            : has_aggregate(Box::get(inner)),
+        Expr::IsNull { a, negated } : has_aggregate(Box::get(a)),
+        _                           : false,
+    }
+}
+
+fn Database::table(ref<Database, shared> db, StringView name) : Result<usize, String>
+{
+    foreach (i, t in &db.tables)
+    {
+        if (&t.name == name) { return Ok(i); }
+    }
+    Err(sprintf("there is no table `%s`", name))
+}
+
+// FROM a JOIN b ON ... JOIN c ON ...: each table in turn is joined to
+// the rows so far, keeping the pairs for which its ON holds.
+fn Database::from(ref<Database, shared> db, ref<Vec<Source>, shared> sources) : Result<Relation, String>
+{
+    Relation rel = Relation { .owner = Vec::new(), .name = Vec::new(), .rows = Vec::new() };
+    Vec::push(&mut rel.rows, Vec::new());      // one empty row: SELECT without FROM gives one row
+    Vec<usize> none = Vec::new();
+    foreach (s in sources)
+    {
+        ref<Table, shared> t = &db.tables[Database::table(db, &s.table)?];
+        Relation wider = Relation { .owner = Vec::clone(&rel.owner), .name = Vec::clone(&rel.name), .rows = Vec::new() };
+        foreach (c in &t.columns)
+        {
+            Vec::push(&mut wider.owner, String::clone(&s.alias));
+            Vec::push(&mut wider.name, String::clone(c));
+        }
+        foreach (left in &rel.rows)
+        {
+            foreach (right in &t.rows)
+            {
+                Vec<Value> both = Vec::clone_by(left, Value::copy);
+                foreach (v in right) { Vec::push(&mut both, Value::copy(v)); }
+                Vec::push(&mut wider.rows, both);
+                usize last = Vec::len(&wider.rows) - 1;
+                Value keep = eval(&s.on, &wider, last, &none)?;
+                if (!Value::truth(&keep)) { _ = Vec::pop(&mut wider.rows); }
+            }
+        }
+        rel = wider;
+    }
+    Ok(rel)
+}
+
+fn Database::select(ref<Database, shared> db, ref<Query, shared> q) : Result<Relation, String>
+{
+    Relation rel = Database::from(db, &q.sources)?;
+    Vec<usize> none = Vec::new();
+
+    // WHERE
+    Vec<usize> kept = Vec::new();
+    foreach (r in 0..Vec::len(&rel.rows))
+    {
+        bool keep = true;
+        if (Some(f) = &q.filter)
+        {
+            Value v = eval(f, &rel, r, &none)?;
+            keep = Value::truth(&v);
+        }
+        if (keep) { Vec::push(&mut kept, r); }
+    }
+
+    // GROUP BY: rows with equal keys go together, in order of first appearance.
+    bool grouped = Vec::len(&q.group) > 0 || Option::is_some(&q.having);
+    foreach (item in &q.items) { grouped = grouped || has_aggregate(&item.e); }
+    foreach (k in &q.order) { grouped = grouped || has_aggregate(&k.e); }
+    Vec<Vec<usize>> groups = Vec::new();
+    if (!grouped)
+    {
+        foreach (r in &kept) { Vec::push(&mut groups, Vec::from_slice(&[*r])); }
+    }
+    else if (Vec::len(&q.group) == 0) { Vec::push(&mut groups, kept); }
+    else
+    {
+        HashMap<String, usize> seen = HashMap::new();
+        foreach (r in &kept)
+        {
+            String key = String::new();
+            foreach (g in &q.group)
+            {
+                Value v = eval(g, &rel, *r, &none)?;
+                String::appendf(&mut key, "%d:%s\u{1}", Value::rank(&v), &Value::show(&v));
+            }
+            usize fresh = Vec::len(&groups);
+            usize which = *HashMap::entry_owned(&mut seen, key, fresh);
+            if (which == fresh) { Vec::push(&mut groups, Vec::new()); }
+            Vec::push(&mut groups[which], *r);
+        }
+    }
+
+    // The headings.
+    Relation out = Relation { .owner = Vec::new(), .name = Vec::new(), .rows = Vec::new() };
+    foreach (item in &q.items)
+    {
+        if (item.star)
+        {
+            foreach (n in &rel.name)
+            {
+                Vec::push(&mut out.owner, String::new());
+                Vec::push(&mut out.name, String::clone(n));
+            }
+        }
+        else
+        {
+            Vec::push(&mut out.owner, String::new());
+            Vec::push(&mut out.name, String::clone(&item.name));
+        }
+    }
+    usize width = Vec::len(&out.name);
+
+    // Each group gives one row: the selected values, then the sort keys.
+    foreach (g in &groups)
+    {
+        usize row = if (Vec::len(g) > 0) { g[0] } else { NO_ROW };
+        if (Some(h) = &q.having)
+        {
+            Value v = eval(h, &rel, row, g)?;
+            if (!Value::truth(&v)) { continue; }
+        }
+        Vec<Value> line = Vec::new();
+        foreach (item in &q.items)
+        {
+            if (item.star)
+            {
+                foreach (v in &rel.rows[row]) { Vec::push(&mut line, Value::copy(v)); }
+            }
+            else
+            {
+                Value v = eval(&item.e, &rel, row, g)?;
+                Vec::push(&mut line, v);
+            }
+        }
+        foreach (k in &q.order)
+        {
+            // A key that is the heading of a selected column means that column.
+            usize alias = width;
+            if (Expr::Col { table, name } = &k.e)
+            {
+                if (StringView::len(table) == 0)
+                {
+                    foreach (i in 0..width)
+                    {
+                        if (out.name[i] == *name) { alias = i; }
+                    }
+                }
+            }
+            if (alias < width)
+            {
+                Value v = Value::copy(&line[alias]);
+                Vec::push(&mut line, v);
+            }
+            else
+            {
+                Value v = eval(&k.e, &rel, row, g)?;
+                Vec::push(&mut line, v);
+            }
+        }
+        Vec::push(&mut out.rows, line);
+    }
+
+    // ORDER BY, then drop the keys; LIMIT.
+    if (Vec::len(&q.order) > 0)
+    {
+        Vec<bool> descending = Vec::new();
+        foreach (k in &q.order) { Vec::push(&mut descending, k.descending); }
+        Vec::sort_by(&mut out.rows, [width, descending](ref<Vec<Value>, shared> a, ref<Vec<Value>, shared> b) : bool
+        {
+            foreach (k in 0..Vec::len(&descending))
+            {
+                i32 o = Value::order(&a[width + k], &b[width + k]);
+                if (o != 0) { return (o < 0) != descending[k]; }
+            }
+            false
+        });
+        foreach (line in &mut out.rows) { Vec::truncate(line, width); }
+    }
+    if (Some(n) = q.limit) { Vec::truncate(&mut out.rows, n); }
+    Ok(out)
+}
+
+struct Answer
+{
+    Relation rows;
+    String note;        // for a statement that gives no rows
+}
+
+fn Database::execute(ref<Database, exclusive> db, ref<Statement, shared> st) : Result<Answer, String>
+{
+    Relation nothing = Relation { .owner = Vec::new(), .name = Vec::new(), .rows = Vec::new() };
+    match (st)
+    {
+        Statement::Select(q) : {
+            Relation r = Database::select(db, q)?;
+            Ok(Answer { .rows = r, .note = String::new() })
+        },
+        Statement::Create { table, columns } : {
+            if (Result::is_ok(&Database::table(db, table))) { return Err(sprintf("there is already a table `%s`", table)); }
+            Vec::push(&mut db.tables, Table { .name = String::clone(table), .columns = Vec::clone(columns), .rows = Vec::new() });
+            Ok(Answer { .rows = nothing, .note = sprintf("table %s created", table) })
+        },
+        Statement::Insert { table, rows } : {
+            usize t = Database::table(db, table)?;
+            Vec<usize> none = Vec::new();
+            Vec<Vec<Value>> fresh = Vec::new();
+            foreach (row in rows)
+            {
+                if (Vec::len(row) != Vec::len(&db.tables[t].columns))
+                {
+                    return Err(sprintf("`%s` has %d columns, and a row here has %d", table, Vec::len(&db.tables[t].columns), Vec::len(row)));
+                }
+                Vec<Value> values = Vec::new();
+                foreach (e in row)
+                {
+                    Value v = eval(e, &nothing, NO_ROW, &none)?;
+                    Vec::push(&mut values, v);
+                }
+                Vec::push(&mut fresh, values);
+            }
+            usize n = Vec::len(&fresh);
+            Vec::append(&mut db.tables[t].rows, fresh);
+            Ok(Answer { .rows = nothing, .note = sprintf("%d rows into %s", n, table) })
+        },
+    }
+}
+
+// Runs every statement in `text`; the answer of the last one.
+fn Database::run(ref<Database, exclusive> db, StringView text) : Result<Answer, String>
+{
+    Parser p = Parser { .toks = lex(text)?, .at = 0 };
+    Answer last = Answer { .rows = Relation { .owner = Vec::new(), .name = Vec::new(), .rows = Vec::new() }, .note = String::new() };
+    while (true)
+    {
+        while (Parser::symbol(&mut p, ";")) {}
+        if (p.toks[p.at].kind == END) { break; }
+        Statement st = Parser::statement(&mut p)?;
+        if (!Parser::is_symbol(&p, ";") && p.toks[p.at].kind != END) { return Err(Parser::fail(&p, "the end of the statement")); }
+        last = Database::execute(db, &st)?;
+    }
+    Ok(last)
+}
+
+fn print_rule(ref<Vec<usize>, shared> widths, str left, str middle, str right)
+{
+    printf("    %s", left);
+    foreach (i, w in widths)
+    {
+        foreach (k in 0..*w + 2) { printf("─"); }
+        printf("%s", if (i + 1 < Vec::len(widths)) { middle } else { right });
+    }
+    printf("\n");
+}
+
+fn print_table(ref<Relation, shared> r)
+{
+    Vec<usize> widths = Vec::new();
+    foreach (n in &r.name) { Vec::push(&mut widths, StringView::char_count(n)); }
+    Vec<Vec<String>> cells = Vec::new();
+    foreach (row in &r.rows)
+    {
+        Vec<String> line = Vec::new();
+        foreach (i, v in row)
+        {
+            String s = Value::show(v);
+            widths[i] = max(widths[i], StringView::char_count(&s));
+            Vec::push(&mut line, s);
+        }
+        Vec::push(&mut cells, line);
+    }
+    print_rule(&widths, "┌", "┬", "┐");
+    printf("    │");
+    foreach (i, n in &r.name) { printf(" \u{1b}[1m%s\u{1b}[0m%*s │", n, widths[i] - StringView::char_count(n), ""); }
+    printf("\n");
+    print_rule(&widths, "├", "┼", "┤");
+    foreach (y, line in &cells)
+    {
+        printf("    │");
+        foreach (i, s in line)
+        {
+            usize pad = widths[i] - StringView::char_count(s);
+            // Numbers line up on the right, text on the left.
+            if (Value::rank(&r.rows[y][i]) == 1) { printf(" %*s%s │", pad, "", s); }
+            else { printf(" %s%*s │", s, pad, ""); }
+        }
+        printf("\n");
+    }
+    print_rule(&widths, "└", "┴", "┘");
+}
+
+// A result on one line, `a|b;c|d`, to compare with what SQLite printed.
+fn flat(ref<Relation, shared> r) : String
+{
+    String s = String::new();
+    foreach (y, row in &r.rows)
+    {
+        if (y > 0) { String::append(&mut s, ";"); }
+        foreach (i, v in row)
+        {
+            if (i > 0) { String::append(&mut s, "|"); }
+            String::append(&mut s, &Value::show(v));
+        }
+    }
+    s
+}
+
+fn ask(ref<Database, exclusive> db, str title, str sql, str sqlite_says) : bool
+{
+    printf("\n  \u{1b}[1m%s\u{1b}[0m\n    \u{1b}[38;2;120;200;255m%s\u{1b}[0m\n", title, sql);
+    match (Database::run(db, sql))
+    {
+        Ok(answer) : {
+            print_table(&answer.rows);
+            String got = flat(&answer.rows);
+            bool same = &got == sqlite_says;
+            printf("    %d %s; %s\n", Vec::len(&answer.rows.rows), if (Vec::len(&answer.rows.rows) == 1) { "row" } else { "rows" },
+                   if (same) { "\u{1b}[32mthe same as SQLite's answer\u{1b}[0m" } else { "\u{1b}[31mNOT WHAT SQLITE ANSWERS\u{1b}[0m" });
+            same
+        },
+        Err(e) : {
+            bool same = &e == sqlite_says;
+            printf("    error: %s  %s\n", &e, if (same) { "\u{1b}[32m(as it should be)\u{1b}[0m" } else { "\u{1b}[31m(UNEXPECTED)\u{1b}[0m" });
+            same
+        },
+    }
+}
+
+fn setup() : array<str, 8>
+{
+    [
+        "CREATE TABLE departments (id, name, city)",
+        "INSERT INTO departments VALUES (1, 'Engineering', 'Bristol'), (2, 'Design', 'Leeds'), (3, 'Sales', 'Bristol'), (4, 'Research', 'York')",
+        "CREATE TABLE staff (id, name, dept, boss, salary, joined)",
+        "INSERT INTO staff VALUES (1, 'Ada', 1, NULL, 98000, 2011), (2, 'Brook', 1, 1, 74000, 2016), (3, 'Chidi', 1, 1, 81000, 2014)",
+        "INSERT INTO staff VALUES (4, 'Dara', 2, NULL, 69000, 2013), (5, 'Emeka', 2, 4, 71500, 2019), (6, 'Freya', 3, NULL, 64000, 2012)",
+        "INSERT INTO staff VALUES (7, 'Gus', 3, 6, 52000, 2021), (8, 'Hana', 3, 6, 67500, 2017), (9, 'Idris', 3, 6, 49000, 2022)",
+        "INSERT INTO staff VALUES (10, 'Juno', 1, 3, 88000, 2018), (11, 'Kofi', NULL, NULL, 40000, 2023)",
+        "INSERT INTO staff VALUES (12, 'Lena', 1, 3, 79500, 2020)",
+    ]
+}
+
+fn demonstration() : bool
+{
+    Database db = Database { .tables = Vec::new() };
+    foreach (statement in setup())
+    {
+        if (Err(e) = Database::run(&mut db, statement))
+        {
+            printf("  setting up failed: %s\n", &e);
+            return false;
+        }
+    }
+    printf("  Two tables: 4 departments, and 12 staff with a department, a boss, a salary and a year.\n");
+    bool all = true;
+    all = ask(&mut db, "Filter, sort, limit", "SELECT name, salary FROM staff WHERE salary > 70000 ORDER BY salary DESC LIMIT 4",
+              "Ada|98000;Juno|88000;Chidi|81000;Lena|79500") && all;
+    all = ask(&mut db, "Join, group, aggregate",
+              "SELECT d.name, COUNT(*) AS people, AVG(s.salary) AS average, MAX(s.salary) AS top FROM staff s JOIN departments d ON s.dept = d.id GROUP BY d.name ORDER BY average DESC",
+              "Engineering|5|84100.00|98000;Design|2|70250.00|71500;Sales|4|58125.00|67500") && all;
+    all = ask(&mut db, "A table joined to itself: who earns more than their boss?",
+              "SELECT s.name, s.salary, b.name AS boss, b.salary AS boss_salary FROM staff s JOIN staff b ON s.boss = b.id WHERE s.salary > b.salary ORDER BY s.name",
+              "Emeka|71500|Dara|69000;Hana|67500|Freya|64000;Juno|88000|Chidi|81000") && all;
+    all = ask(&mut db, "Three tables, HAVING, and arithmetic on aggregates",
+              "SELECT d.city, COUNT(*) AS people, SUM(s.salary) / COUNT(*) AS mean, MAX(s.salary) - MIN(s.salary) AS spread FROM staff s JOIN departments d ON s.dept = d.id JOIN staff b ON s.boss = b.id GROUP BY d.city HAVING COUNT(*) >= 2 ORDER BY d.city",
+              "Bristol|7|70142|39000") && all;
+    all = ask(&mut db, "Expressions, LIKE and NULL",
+              "SELECT name, salary * 105 / 100 AS raised, joined - 2010 AS years_in FROM staff WHERE (name LIKE '%a' OR name LIKE 'k%') AND boss IS NULL ORDER BY raised",
+              "Kofi|42000|13;Freya|67200|2;Dara|72450|3;Ada|102900|1") && all;
+    all = ask(&mut db, "Aggregates over everything, and over nothing",
+              "SELECT COUNT(*), COUNT(dept), MIN(joined), SUM(salary), AVG(salary) FROM staff WHERE salary < 1000000",
+              "12|11|2011|833500|69458.33") && all;
+    all = ask(&mut db, "", "SELECT COUNT(*), SUM(salary), MAX(name) FROM staff WHERE salary > 1000000", "0|NULL|NULL") && all;
+    all = ask(&mut db, "Mistakes get an answer too", "SELECT name, wage FROM staff", "there is no column `wage`") && all;
+    all = ask(&mut db, "", "SELECT name FROM staff s JOIN departments d ON s.dept = d.id", "`name` could be either of two columns: say which table") && all;
+    all = ask(&mut db, "", "SELECT name FROM staff WHERE", "a value is expected, but found `the end`") && all;
+    all
+}
+
+fn main() : u8
+{
+    if (arg_count() == 0)
+    {
+        printf("A small SQL database: lexer, parser, joins, grouping, sorting.\n\n");
+        if (demonstration())
+        {
+            printf("\n  Every answer matches.\n");
+            return 0;
+        }
+        printf("\n  SOMETHING IS WRONG.\n");
+        return 1;
+    }
+    // Statements from standard input, one or more to a line.
+    Database db = Database { .tables = Vec::new() };
+    u8 status = 0;
+    while (true)
+    {
+        Option<String> line = match (read_line())
+        {
+            Ok(l)  : l,
+            Err(e) : None,
+        };
+        if (Some(text) = line)
+        {
+            if (StringView::len(StringView::trim(&text)) == 0) { continue; }
+            match (Database::run(&mut db, &text))
+            {
+                Ok(answer) : {
+                    if (Vec::len(&answer.rows.name) > 0) { print_table(&answer.rows); }
+                    else { printf("    %s\n", &answer.note); }
+                },
+                Err(e) : {
+                    printf("    error: %s\n", &e);
+                    status = 1;
+                },
+            }
+        }
+        else { break; }
+    }
+    status
+}

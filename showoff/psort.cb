@@ -1,0 +1,392 @@
+// psort.cb -- a stable merge sort that keeps every core busy from the
+// first comparison to the last.
+//
+// The easy parallel sort gives each thread a piece to sort, and then
+// merges the pieces. But the last merge, of two halves into the whole,
+// is half of all the merging work, and done the easy way it runs on one
+// thread while the others watch.
+//
+// Here no merge is ever done by one thread. To merge runs A and B with
+// P threads, the output is cut into P equal pieces, and for each cut a
+// binary search finds how many elements of A and how many of B come
+// before it (the "co-rank"). Each thread then merges its own stretch of
+// A and of B straight into its own piece of the output. No locks: the
+// pieces are disjoint slices, which the compiler checks.
+//
+// The elements are 64-bit records sorted by their top 32 bits only; the
+// bottom 32 hold where the record started. A stable sort must keep
+// records with equal keys in their starting order, so the result has to
+// be exactly what sorting by the whole 64 bits gives. That, and the
+// standard library's sort, are what every result is compared with.
+//
+//     cobc -o psort psort.cb
+//     ./psort                4 million records
+//     ./psort 50000000       more
+//     cobc --unittest --run psort.cb
+
+import std;
+
+const usize SMALL = 24;         // runs this short are sorted by insertion
+
+fn before(u64 a, u64 b) : bool
+{
+    (a >> 32) < (b >> 32)
+}
+
+fn key_less(ref<u64, shared> a, ref<u64, shared> b) : bool
+{
+    before(*a, *b)
+}
+
+// Merges the sorted runs src[lo..mid] and src[mid..hi] into dst[lo..hi].
+// On a tie the element of the first run goes first: that is stability.
+fn merge_into(slice<u64, shared> src, slice<u64, exclusive> dst, usize lo, usize mid, usize hi)
+{
+    usize i = lo;
+    usize j = mid;
+    usize k = lo;
+    while (i < mid && j < hi)
+    {
+        if (before(src[j], src[i]))
+        {
+            dst[k] = src[j];
+            j += 1;
+        }
+        else
+        {
+            dst[k] = src[i];
+            i += 1;
+        }
+        k += 1;
+    }
+    while (i < mid)
+    {
+        dst[k] = src[i];
+        i += 1;
+        k += 1;
+    }
+    while (j < hi)
+    {
+        dst[k] = src[j];
+        j += 1;
+        k += 1;
+    }
+}
+
+fn merge_pass(slice<u64, shared> src, slice<u64, exclusive> dst, usize width)
+{
+    usize n = slice_len(src);
+    usize lo = 0;
+    while (lo < n)
+    {
+        usize mid = min(lo + width, n);
+        usize hi = min(lo + 2 * width, n);
+        merge_into(src, dst, lo, mid, hi);
+        lo = hi;
+    }
+}
+
+// One thread's sort: short runs by insertion, then merges of doubling
+// width, back and forth between the slice and a buffer.
+fn sort_run(slice<u64, exclusive> a)
+{
+    usize n = slice_len(a);
+    usize lo = 0;
+    while (lo < n)
+    {
+        usize hi = min(lo + SMALL, n);
+        foreach (i in lo + 1..hi)
+        {
+            u64 x = a[i];
+            usize j = i;
+            while (j > lo && before(x, a[j - 1]))
+            {
+                a[j] = a[j - 1];
+                j -= 1;
+            }
+            a[j] = x;
+        }
+        lo = hi;
+    }
+    if (n <= SMALL) { return; }
+    Vec<u64> buffer = Vec::filled(n, 0: u64);
+    usize width = SMALL;
+    bool in_buffer = false;
+    while (width < n)
+    {
+        if (in_buffer) { merge_pass(&buffer, a, width); } else { merge_pass(a, &mut buffer, width); }
+        in_buffer = !in_buffer;
+        width *= 2;
+    }
+    if (in_buffer)
+    {
+        foreach (i in 0..n) { a[i] = buffer[i]; }
+    }
+}
+
+// How many of the first `k` elements of the merge of `a` and `b` come
+// from `a`. A binary search: no merging is done to find out.
+fn co_rank(slice<u64, shared> a, slice<u64, shared> b, usize k) : usize
+{
+    usize lo = if (k > slice_len(b)) { k - slice_len(b) } else { 0 };
+    usize hi = min(k, slice_len(a));
+    while (lo < hi)
+    {
+        usize i = (lo + hi) / 2;
+        usize j = k - i;
+        // If b's last taken element does not come strictly before a[i],
+        // then a[i] belongs among the first k too: take more from a.
+        if (j > 0 && !before(b[j - 1], a[i])) { lo = i + 1; } else { hi = i; }
+    }
+    lo
+}
+
+// One thread's share of a merge: the elements numbered `k` onwards of
+// the merge of `a` and `b`, as many as `out` holds.
+fn merge_piece(slice<u64, exclusive> out, slice<u64, shared> a, slice<u64, shared> b, usize k)
+{
+    usize end = k + slice_len(out);
+    usize i = co_rank(a, b, k);
+    usize i_end = co_rank(a, b, end);
+    usize j = k - i;
+    usize j_end = end - i_end;
+    usize o = 0;
+    while (i < i_end && j < j_end)
+    {
+        if (before(b[j], a[i]))
+        {
+            out[o] = b[j];
+            j += 1;
+        }
+        else
+        {
+            out[o] = a[i];
+            i += 1;
+        }
+        o += 1;
+    }
+    while (i < i_end)
+    {
+        out[o] = a[i];
+        i += 1;
+        o += 1;
+    }
+    while (j < j_end)
+    {
+        out[o] = b[j];
+        j += 1;
+        o += 1;
+    }
+}
+
+// One round: the runs of `run` elements in `src` are merged in pairs
+// into `dst`. Whatever the round, there are `threads` threads and each
+// writes one piece of `dst`; only which two runs a piece draws on changes.
+fn merge_round(ref<Vec<u64>, shared> src, ref<Vec<u64>, exclusive> dst, usize run, usize threads)
+{
+    usize piece = Vec::len(src) / threads;
+    Vec<slice<u64, exclusive>> outs = slice_parts(dst, threads);
+    Vec<handle<void>> workers = Vec::new();
+    usize number = 0;
+    while (Vec::len(&outs) > 0)
+    {
+        slice<u64, exclusive> out = Vec::remove(&mut outs, 0);
+        usize start = number * piece / (2 * run) * (2 * run);       // where this piece's pair of runs begins
+        Vec::push(&mut workers, spawn(merge_piece, out, &src[start..start + run], &src[start + run..start + 2 * run], number * piece - start));
+        number += 1;
+    }
+    foreach (w in workers) { join(w); }
+}
+
+// Sorts `v` by key, stably, on `threads` threads (a power of two).
+fn parallel_sort(ref<Vec<u64>, exclusive> v, usize threads)
+{
+    usize n = Vec::len(v);
+    assert(count_ones(threads) == 1, "the number of threads must be a power of two");
+    if (threads == 1 || n < 4096)
+    {
+        sort_run(v);
+        return;
+    }
+    // Padding to a multiple of the thread count makes every piece the
+    // same size, so the same cuts serve every round. The padding has the
+    // largest key and comes last in the input, so a stable sort leaves
+    // it at the end, where it is cut off again.
+    usize padded = (n + threads - 1) / threads * threads;
+    foreach (i in n..padded) { Vec::push(v, max_value<u64>()); }
+
+    Vec<slice<u64, exclusive>> parts = slice_parts(v, threads);
+    Vec<handle<void>> workers = Vec::new();
+    while (Vec::len(&parts) > 0)
+    {
+        slice<u64, exclusive> part = Vec::remove(&mut parts, 0);
+        Vec::push(&mut workers, spawn(sort_run, part));
+    }
+    foreach (w in workers) { join(w); }
+
+    Vec<u64> other = Vec::filled(padded, 0: u64);
+    usize run = padded / threads;
+    bool in_other = false;
+    while (run < padded)
+    {
+        if (in_other) { merge_round(&other, v, run, threads); } else { merge_round(v, &mut other, run, threads); }
+        in_other = !in_other;
+        run *= 2;
+    }
+    if (in_other) { swap(v, &mut other); }
+    Vec::truncate(v, n);
+}
+
+// Records with keys drawn as `shape` says, each stamped with its position.
+fn records(usize n, u32 shape, ref<Rng, exclusive> rng) : Vec<u64>
+{
+    Vec<u64> v = Vec::new();
+    Vec::reserve(&mut v, n + 16);
+    foreach (i in 0..n)
+    {
+        u64 key = match (shape)
+        {
+            0 : Rng::below(rng, 0xFFFFFFFF),                    // random
+            1 : Rng::below(rng, 100),                           // few different keys: stability does the work
+            2 : narrow<u64>(i),                                 // already sorted
+            3 : narrow<u64>(n - i),                             // backwards
+            4 : narrow<u64>(i % 1000),                          // a sawtooth
+            _ : 7,                                              // all the same
+        };
+        Vec::push(&mut v, (key << 32) | narrow<u64>(i));
+    }
+    v
+}
+
+fn shape_name(u32 shape) : str
+{
+    match (shape)
+    {
+        0 : "random keys",
+        1 : "only 100 different keys",
+        2 : "already sorted",
+        3 : "backwards",
+        4 : "a sawtooth",
+        _ : "all keys the same",
+    }
+}
+
+fn ms_since(u64 t0) : f64
+{
+    to_float<f64>(monotonic_ns() - t0) / 1000000.0
+}
+
+unittest "sorted by key, with equal keys left in their order"
+{
+    Rng rng = Rng::new(3);
+    foreach (round in 0..60: u32)
+    {
+        usize n = narrow<usize>(Rng::below(&mut rng, 30000));
+        Vec<u64> v = records(n, round % 6, &mut rng);
+        Vec<u64> expected = Vec::clone(&v);
+        Vec::sort(&mut expected);
+        parallel_sort(&mut v, 1 << (round % 4));
+        assert(Vec::eq(&v, &expected));
+    }
+}
+
+unittest "co_rank splits a merge where merging would"
+{
+    Vec<u64> a = Vec::from_slice(&[1: u64 << 32, 3 << 32, 3 << 32, 9 << 32]);
+    Vec<u64> b = Vec::from_slice(&[2: u64 << 32, 3 << 32, 4 << 32]);
+    // The merge is 1 2 3 3 3' 4 9: a's threes come before b's.
+    assert(co_rank(&a, &b, 0) == 0 && co_rank(&a, &b, 1) == 1 && co_rank(&a, &b, 2) == 1);
+    assert(co_rank(&a, &b, 4) == 3 && co_rank(&a, &b, 5) == 3 && co_rank(&a, &b, 7) == 4);
+}
+
+fn main() : u8
+{
+    usize n = 4000000;
+    if (arg_count() > 0)
+    {
+        String text = Result::unwrap_or(arg(0), String::new());
+        if (Ok(v) = StringView::parse<usize>(&text)) { n = clamp(v, 1000, 200000000); }
+        else
+        {
+            eprintf("usage: psort [RECORDS]\n");
+            return 2;
+        }
+    }
+    usize cores = cpu_count();
+    usize most = 1;
+    while (most * 2 <= min(cores, 64)) { most *= 2; }
+    printf("A stable parallel merge sort: %d records, %d cores.\n\n", n, cores);
+
+    Rng rng = Rng::new(11);
+    bool ok = true;
+
+    printf("  Is it right? Each input sorted on %d threads and compared, record for record, with the\n", most);
+    printf("  standard library's stable sort by key, and with a sort by the whole record:\n");
+    foreach (shape in 0..6: u32)
+    {
+        Vec<u64> input = records(n / 4, shape, &mut rng);
+        Vec<u64> by_key = Vec::clone(&input);
+        Vec::sort_by(&mut by_key, key_less);
+        Vec<u64> whole = Vec::clone(&input);
+        Vec::sort(&mut whole);
+        Vec<u64> mine = input;
+        parallel_sort(&mut mine, most);
+        bool same = Vec::eq(&mine, &by_key) && Vec::eq(&mine, &whole);
+        ok = ok && same;
+        printf("    %s %-24s %d records\n", if (same) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" }, shape_name(shape), n / 4);
+    }
+    // Lengths that do not divide evenly, and tiny ones.
+    bool odd = true;
+    foreach (length in [0: usize, 1, 2, 4095, 4097, 65537, 99991, 262143])
+    {
+        Vec<u64> v = records(length, 1, &mut rng);
+        Vec<u64> expected = Vec::clone(&v);
+        Vec::sort(&mut expected);
+        parallel_sort(&mut v, most);
+        odd = odd && Vec::eq(&v, &expected);
+    }
+    ok = ok && odd;
+    printf("    %s awkward lengths: 0, 1, 2, 4095, 4097, 65537, 99991, 262143\n", if (odd) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" });
+
+    printf("\n  How fast? %d records with random keys, the best of three runs each:\n", n);
+    Vec<u64> input = records(n, 0, &mut rng);
+    f64 library = 1.0e30;
+    foreach (attempt in 0..3: u32)
+    {
+        Vec<u64> v = Vec::clone(&input);
+        u64 t0 = monotonic_ns();
+        Vec::sort_by(&mut v, key_less);
+        library = min(library, ms_since(t0));
+    }
+    printf("    the standard library's sort_by   %8.1f ms\n", library);
+    f64 single = 0.0;
+    usize threads = 1;
+    while (threads <= most)
+    {
+        f64 best = 1.0e30;
+        foreach (attempt in 0..3: u32)
+        {
+            Vec<u64> v = Vec::clone(&input);
+            u64 t0 = monotonic_ns();
+            parallel_sort(&mut v, threads);
+            best = min(best, ms_since(t0));
+        }
+        if (threads == 1) { single = best; }
+        printf("    this sort on %2d thread%s        %8.1f ms   %5.2f times one thread   ", threads, if (threads == 1) { " " } else { "s" }, best,
+               single / best);
+        foreach (bar in 0..to_int<usize>(single / best * 3.0 + 0.5)) { printf("▇"); }
+        printf("\n");
+        threads *= 2;
+    }
+
+    if (ok)
+    {
+        printf("\n  Every result was the right one.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A RESULT WAS WRONG.\n");
+        1
+    }
+}

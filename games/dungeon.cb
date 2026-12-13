@@ -1,0 +1,790 @@
+// dungeon.cb -- a small roguelike: three levels down to the Cobalt Crown.
+//
+// Every level is dug afresh: rooms scattered at random and joined by
+// corridors. You see only what your lamp reaches, and remember what you
+// have seen. Monsters sleep until they see you, then follow the shortest
+// way to you. Play it yourself, or watch a bot explore, fight, drink
+// potions when it is hurt and (usually) come out with the crown.
+//
+//     cobc -o dungeon dungeon.cb
+//     ./dungeon              play: type moves and press Enter
+//     ./dungeon demo         watch the bot play
+//     ./dungeon demo 25 7    the bot, 25 ms a turn, dungeon number 7
+//
+// Keys (several can go on one line, such as `dddds`):
+//     w a s d   move, or attack what stands there
+//     p         drink a potion        r   rest a turn        x   give up
+
+import std;
+
+const i32 MW = 72;
+const i32 MH = 22;
+const u32 LAST_LEVEL = 3;
+const i32 LAMP = 9;
+
+const u8 WALL = 0;
+const u8 FLOOR = 1;
+const u8 STAIRS = 2;
+
+const u8 POTION = 0;
+const u8 GOLD = 1;
+const u8 SWORD = 2;
+const u8 CROWN = 3;
+
+const array<i32, 4> DX = [0, 1, 0, -1];
+const array<i32, 4> DY = [-1, 0, 1, 0];
+
+struct Monster
+{
+    i32 x;
+    i32 y;
+    i32 hp;
+    u8 kind;        // 0 rat, 1 goblin, 2 ogre, 3 wraith
+    bool awake;
+}
+
+struct Item
+{
+    i32 x;
+    i32 y;
+    u8 kind;
+}
+
+struct Room
+{
+    i32 x;
+    i32 y;
+    i32 w;
+    i32 h;
+}
+
+struct Game
+{
+    Vec<u8> tile;
+    Vec<bool> seen;
+    Vec<bool> visible;
+    Vec<i32> dist;          // steps to the player, -1 where there is no way
+    Vec<Monster> mobs;
+    Vec<Item> items;
+    Vec<String> log;
+    Rng rng;
+    i32 px;
+    i32 py;
+    i32 hp;
+    i32 max_hp;
+    i32 potions;
+    i32 swords;
+    i32 gold;
+    i32 kills;
+    u32 level;
+    u64 turns;
+    bool won;
+    bool dead;
+}
+
+fn at(i32 x, i32 y) : usize
+{
+    narrow<usize>(y * MW + x)
+}
+
+fn inside(i32 x, i32 y) : bool
+{
+    x >= 0 && y >= 0 && x < MW && y < MH
+}
+
+fn tile(ref<Game, shared> g, i32 x, i32 y) : u8
+{
+    if (inside(x, y)) { g.tile[at(x, y)] } else { WALL }
+}
+
+// A whole number from lo to hi, both included.
+fn roll(ref<Game, exclusive> g, i32 lo, i32 hi) : i32
+{
+    lo + narrow<i32>(Rng::below(&mut g.rng, narrow<u64>(hi - lo + 1)))
+}
+
+fn say(ref<Game, exclusive> g, String text)
+{
+    Vec::push(&mut g.log, text);
+}
+
+fn kind_name(u8 kind) : str
+{
+    match (kind)
+    {
+        0 : "rat",
+        1 : "goblin",
+        2 : "ogre",
+        _ : "wraith",
+    }
+}
+
+fn kind_glyph(u8 kind) : str
+{
+    match (kind)
+    {
+        0 : "r",
+        1 : "g",
+        2 : "O",
+        _ : "W",
+    }
+}
+
+fn mob_at(ref<Game, shared> g, i32 x, i32 y) : Option<usize>
+{
+    foreach (i, m in &g.mobs)
+    {
+        if (m.x == x && m.y == y) { return Some(i); }
+    }
+    None
+}
+
+fn item_at(ref<Game, shared> g, i32 x, i32 y) : Option<usize>
+{
+    foreach (i, it in &g.items)
+    {
+        if (it.x == x && it.y == y) { return Some(i); }
+    }
+    None
+}
+
+fn overlaps(ref<Vec<Room>, shared> rooms, Room r) : bool
+{
+    foreach (o in rooms)
+    {
+        if (r.x <= o.x + o.w + 1 && o.x <= r.x + r.w + 1 && r.y <= o.y + o.h + 1 && o.y <= r.y + r.h + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A free floor square in the room.
+fn spot(ref<Game, exclusive> g, Room r) : Item
+{
+    while (true)
+    {
+        i32 x = roll(g, r.x, r.x + r.w - 1);
+        i32 y = roll(g, r.y, r.y + r.h - 1);
+        bool taken = (x == g.px && y == g.py) || g.tile[at(x, y)] != FLOOR;
+        if (Some(i) = mob_at(g, x, y)) { taken = true; }
+        if (Some(i) = item_at(g, x, y)) { taken = true; }
+        if (!taken) { return Item { .x = x, .y = y, .kind = 0 }; }
+    }
+    Item { .x = r.x, .y = r.y, .kind = 0 }
+}
+
+// Digs a new level and puts the player, the monsters and the loot in it.
+fn dig(ref<Game, exclusive> g)
+{
+    for (usize i = 0; i < Vec::len(&g.tile); i += 1)
+    {
+        g.tile[i] = WALL;
+        g.seen[i] = false;
+    }
+    Vec::clear(&mut g.mobs);
+    Vec::clear(&mut g.items);
+    Vec<Room> rooms = Vec::new();
+    while (Vec::len(&rooms) < 5)
+    {
+        Vec::clear(&mut rooms);
+        foreach (attempt in 0..90: u32)
+        {
+            i32 w = roll(g, 5, 13);
+            i32 h = roll(g, 3, 6);
+            i32 x = roll(g, 1, MW - w - 2);
+            i32 y = roll(g, 1, MH - h - 2);
+            Room r = Room { .x = x, .y = y, .w = w, .h = h };
+            if (!overlaps(&rooms, r) && Vec::len(&rooms) < 10) { Vec::push(&mut rooms, r); }
+        }
+    }
+    foreach (r in &rooms)
+    {
+        foreach (y in r.y..r.y + r.h)
+        {
+            foreach (x in r.x..r.x + r.w)
+            {
+                g.tile[at(x, y)] = FLOOR;
+            }
+        }
+    }
+    // Corridors: each room to the next, across then down, or down then across.
+    foreach (i in 1..Vec::len(&rooms))
+    {
+        Room a = rooms[i - 1];
+        Room b = rooms[i];
+        i32 ax = a.x + a.w / 2;
+        i32 ay = a.y + a.h / 2;
+        i32 bx = b.x + b.w / 2;
+        i32 by = b.y + b.h / 2;
+        bool across_first = roll(g, 0, 1) == 0;
+        i32 row = if (across_first) { ay } else { by };
+        i32 column = if (across_first) { bx } else { ax };
+        foreach (x in min(ax, bx)..=max(ax, bx))
+        {
+            g.tile[at(x, row)] = FLOOR;
+        }
+        foreach (y in min(ay, by)..=max(ay, by))
+        {
+            g.tile[at(column, y)] = FLOOR;
+        }
+    }
+    Room first = rooms[0];
+    Room last = rooms[Vec::len(&rooms) - 1];
+    g.px = first.x + first.w / 2;
+    g.py = first.y + first.h / 2;
+    i32 lx = last.x + last.w / 2;
+    i32 ly = last.y + last.h / 2;
+    if (g.level < LAST_LEVEL) { g.tile[at(lx, ly)] = STAIRS; }
+    else { Vec::push(&mut g.items, Item { .x = lx, .y = ly, .kind = CROWN }); }
+
+    i32 depth = narrow<i32>(g.level);
+    foreach (i in 1..Vec::len(&rooms))
+    {
+        Room r = rooms[i];
+        i32 crowd = roll(g, 0, 2) + (if (r.w * r.h > 40) { 1 } else { 0 });
+        foreach (k in 0..crowd)
+        {
+            Item s = spot(g, r);
+            i32 pick = roll(g, 0, 9) + depth * 2;
+            u8 kind = if (pick < 6) { 0 } else if (pick < 11) { 1 } else if (pick < 14) { 2 } else { 3 };
+            i32 hp = match (kind)
+            {
+                0 : 3,
+                1 : 6,
+                2 : 13,
+                _ : 9,
+            };
+            Vec::push(&mut g.mobs, Monster { .x = s.x, .y = s.y, .hp = hp, .kind = kind, .awake = false });
+        }
+        i32 luck = roll(g, 0, 9);
+        if (luck < 3)
+        {
+            Item s = spot(g, r);
+            Vec::push(&mut g.items, Item { .x = s.x, .y = s.y, .kind = POTION });
+        }
+        if (luck >= 3 && luck < 8)
+        {
+            Item s = spot(g, r);
+            Vec::push(&mut g.items, Item { .x = s.x, .y = s.y, .kind = GOLD });
+        }
+        if (luck == 9)
+        {
+            Item s = spot(g, r);
+            Vec::push(&mut g.items, Item { .x = s.x, .y = s.y, .kind = SWORD });
+        }
+    }
+}
+
+// Whether a straight line from the player to (x1, y1) meets no wall on the way.
+fn line_of_sight(ref<Game, shared> g, i32 x1, i32 y1) : bool
+{
+    i32 x = g.px;
+    i32 y = g.py;
+    i32 dx = abs(x1 - x);
+    i32 dy = -abs(y1 - y);
+    i32 sx = if (x < x1) { 1 } else { -1 };
+    i32 sy = if (y < y1) { 1 } else { -1 };
+    i32 err = dx + dy;
+    while (true)
+    {
+        if (x == x1 && y == y1) { return true; }
+        if ((x != g.px || y != g.py) && tile(g, x, y) == WALL) { return false; }
+        i32 e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x += sx; }
+        if (e2 <= dx) { err += dx; y += sy; }
+    }
+    true
+}
+
+// What the lamp shows, and how far every square is from the player.
+fn look(ref<Game, exclusive> g)
+{
+    for (usize i = 0; i < Vec::len(&g.visible); i += 1)
+    {
+        g.visible[i] = false;
+        g.dist[i] = -1;
+    }
+    foreach (y in max(0, g.py - LAMP)..=min(MH - 1, g.py + LAMP))
+    {
+        foreach (x in max(0, g.px - LAMP)..=min(MW - 1, g.px + LAMP))
+        {
+            i32 dx = x - g.px;
+            i32 dy = (y - g.py) * 2;       // characters are twice as tall as wide
+            if (dx * dx + dy * dy <= LAMP * LAMP * 3 && line_of_sight(g, x, y))
+            {
+                g.visible[at(x, y)] = true;
+                g.seen[at(x, y)] = true;
+            }
+        }
+    }
+    Vec<usize> queue = Vec::new();
+    Vec::push(&mut queue, at(g.px, g.py));
+    g.dist[at(g.px, g.py)] = 0;
+    usize head = 0;
+    while (head < Vec::len(&queue))
+    {
+        usize c = queue[head];
+        head += 1;
+        i32 cx = narrow<i32>(c) % MW;
+        i32 cy = narrow<i32>(c) / MW;
+        foreach (d in 0..4: usize)
+        {
+            i32 nx = cx + DX[d];
+            i32 ny = cy + DY[d];
+            if (tile(g, nx, ny) != WALL && g.dist[at(nx, ny)] < 0)
+            {
+                g.dist[at(nx, ny)] = g.dist[c] + 1;
+                Vec::push(&mut queue, at(nx, ny));
+            }
+        }
+    }
+}
+
+fn monsters_move(ref<Game, exclusive> g)
+{
+    for (usize i = 0; i < Vec::len(&g.mobs); i += 1)
+    {
+        Monster m = g.mobs[i];
+        if (!m.awake)
+        {
+            if (g.visible[at(m.x, m.y)])
+            {
+                g.mobs[i].awake = true;
+                String text = sprintf("The %s notices you.", kind_name(m.kind));
+                say(g, text);
+            }
+            continue;
+        }
+        if (abs(m.x - g.px) + abs(m.y - g.py) == 1)
+        {
+            i32 hurt = match (m.kind)
+            {
+                0 : roll(g, 1, 2),
+                1 : roll(g, 1, 4),
+                2 : roll(g, 3, 7),
+                _ : roll(g, 2, 5),
+            };
+            if (roll(g, 0, 4) == 0)
+            {
+                String text = sprintf("The %s misses.", kind_name(m.kind));
+                say(g, text);
+            }
+            else
+            {
+                g.hp -= hurt;
+                String text = sprintf("The %s hits you for %d.", kind_name(m.kind), hurt);
+                say(g, text);
+                if (g.hp <= 0)
+                {
+                    g.hp = 0;
+                    g.dead = true;
+                    String end = sprintf("You are killed by the %s on level %d.", kind_name(m.kind), g.level);
+                    say(g, end);
+                    return;
+                }
+            }
+            continue;
+        }
+        // Step to the neighbouring square nearest the player. Rats dither.
+        if (m.kind == 0 && roll(g, 0, 3) == 0) { continue; }
+        i32 best = g.dist[at(m.x, m.y)];
+        i32 bx = m.x;
+        i32 by = m.y;
+        foreach (d in 0..4: usize)
+        {
+            i32 nx = m.x + DX[d];
+            i32 ny = m.y + DY[d];
+            if (tile(g, nx, ny) == WALL) { continue; }
+            i32 far = g.dist[at(nx, ny)];
+            bool free = true;
+            if (Some(other) = mob_at(g, nx, ny)) { free = false; }
+            if (far >= 0 && far < best && free)
+            {
+                best = far;
+                bx = nx;
+                by = ny;
+            }
+        }
+        g.mobs[i].x = bx;
+        g.mobs[i].y = by;
+    }
+}
+
+fn pick_up(ref<Game, exclusive> g)
+{
+    if (Some(i) = item_at(g, g.px, g.py))
+    {
+        Item it = Vec::remove(&mut g.items, i);
+        if (it.kind == POTION)
+        {
+            g.potions += 1;
+            say(g, "You pocket a potion.");
+        }
+        else if (it.kind == GOLD)
+        {
+            i32 coins = roll(g, 5, 20) * narrow<i32>(g.level);
+            g.gold += coins;
+            String text = sprintf("You scoop up %d gold.", coins);
+            say(g, text);
+        }
+        else if (it.kind == SWORD)
+        {
+            g.swords += 1;
+            say(g, "A sharper blade! You hit harder now.");
+        }
+        else
+        {
+            g.won = true;
+            say(g, "You lift the Cobalt Crown. The dungeon falls silent.");
+        }
+    }
+}
+
+fn attack(ref<Game, exclusive> g, usize i)
+{
+    Monster m = g.mobs[i];
+    if (roll(g, 0, 7) == 0)
+    {
+        String text = sprintf("You miss the %s.", kind_name(m.kind));
+        say(g, text);
+        return;
+    }
+    i32 hurt = roll(g, 2, 5) + g.swords * 2;
+    if (m.hp <= hurt)
+    {
+        _ = Vec::remove(&mut g.mobs, i);
+        g.kills += 1;
+        String text = sprintf("You slay the %s.", kind_name(m.kind));
+        say(g, text);
+    }
+    else
+    {
+        g.mobs[i].hp -= hurt;
+        g.mobs[i].awake = true;
+        String text = sprintf("You hit the %s for %d.", kind_name(m.kind), hurt);
+        say(g, text);
+    }
+}
+
+// One command of the player's, and the world's answer to it.
+fn act(ref<Game, exclusive> g, u8 key)
+{
+    i32 dx = 0;
+    i32 dy = 0;
+    if (key == b'w') { dy = -1; }
+    else if (key == b's') { dy = 1; }
+    else if (key == b'a') { dx = -1; }
+    else if (key == b'd') { dx = 1; }
+    else if (key == b'p')
+    {
+        if (g.potions == 0)
+        {
+            say(g, "You have no potion.");
+            return;
+        }
+        if (g.hp == g.max_hp)
+        {
+            say(g, "You are not hurt; the potion stays in your pack.");
+            return;
+        }
+        g.potions -= 1;
+        i32 healed = min(g.max_hp - g.hp, 14);
+        g.hp += healed;
+        String text = sprintf("You drink a potion and feel %d better.", healed);
+        say(g, text);
+    }
+    else if (key == b'x')
+    {
+        g.dead = true;
+        say(g, "You give up and climb back to daylight.");
+        return;
+    }
+    else if (key != b'r')
+    {
+        return;
+    }
+    if (dx != 0 || dy != 0)
+    {
+        i32 nx = g.px + dx;
+        i32 ny = g.py + dy;
+        if (tile(g, nx, ny) == WALL) { return; }
+        if (Some(i) = mob_at(g, nx, ny))
+        {
+            attack(g, i);
+        }
+        else
+        {
+            g.px = nx;
+            g.py = ny;
+            pick_up(g);
+            if (g.won) { return; }
+            if (tile(g, nx, ny) == STAIRS)
+            {
+                g.level += 1;
+                dig(g);
+                String text = sprintf("You go down the stairs to level %d.", g.level);
+                say(g, text);
+                look(g);
+                return;
+            }
+        }
+    }
+    g.turns += 1;
+    if (g.turns % 14 == 0 && g.hp < g.max_hp) { g.hp += 1; }
+    look(g);
+    monsters_move(g);
+}
+
+fn rgb(ref<String, exclusive> out, i32 r, i32 gr, i32 b, f64 light)
+{
+    String::appendf(out, "\u{1b}[38;2;%d;%d;%dm", to_int<i32>(to_float<f64>(r) * light),
+                    to_int<i32>(to_float<f64>(gr) * light), to_int<i32>(to_float<f64>(b) * light));
+}
+
+fn draw(ref<Game, shared> g, ref<String, exclusive> out)
+{
+    String::clear(out);
+    String::append(out, "\u{1b}[H");
+    foreach (y in 0..MH)
+    {
+        foreach (x in 0..MW)
+        {
+            usize i = at(x, y);
+            if (!g.seen[i])
+            {
+                String::append(out, " ");
+                continue;
+            }
+            u8 t = g.tile[i];
+            if (!g.visible[i])
+            {
+                // Remembered, not seen now: dim, and without its monsters.
+                String::append(out, "\u{1b}[38;2;46;48;66m");
+                String::append(out, if (t == WALL) { "▓" } else if (t == STAIRS) { ">" } else { "·" });
+                continue;
+            }
+            i32 ddx = x - g.px;
+            i32 ddy = (y - g.py) * 2;
+            f64 light = max(0.35, 1.0 - sqrt(to_float<f64>(ddx * ddx + ddy * ddy)) / 20.0);
+            if (x == g.px && y == g.py)
+            {
+                String::append(out, "\u{1b}[1;38;2;255;255;255m@\u{1b}[22m");
+            }
+            else if (Some(m) = mob_at(g, x, y))
+            {
+                u8 kind = g.mobs[m].kind;
+                if (kind == 0) { rgb(out, 200, 150, 100, 1.0); }
+                else if (kind == 1) { rgb(out, 110, 220, 90, 1.0); }
+                else if (kind == 2) { rgb(out, 255, 90, 70, 1.0); }
+                else { rgb(out, 190, 130, 255, 1.0); }
+                String::append(out, kind_glyph(kind));
+            }
+            else if (Some(k) = item_at(g, x, y))
+            {
+                u8 kind = g.items[k].kind;
+                if (kind == POTION) { rgb(out, 255, 110, 190, 1.0); String::append(out, "!"); }
+                else if (kind == GOLD) { rgb(out, 255, 210, 60, 1.0); String::append(out, "$"); }
+                else if (kind == SWORD) { rgb(out, 190, 230, 255, 1.0); String::append(out, "/"); }
+                else { rgb(out, 70, 150, 255, 1.0); String::append(out, "♛"); }
+            }
+            else if (t == WALL)
+            {
+                rgb(out, 150, 140, 170, light);
+                String::append(out, "▓");
+            }
+            else if (t == STAIRS)
+            {
+                rgb(out, 255, 240, 120, 1.0);
+                String::append(out, ">");
+            }
+            else
+            {
+                rgb(out, 200, 170, 110, light);
+                String::append(out, "·");
+            }
+        }
+        String::append(out, "\u{1b}[0m\n");
+    }
+    String::appendf(out, " Level %d/%d   HP ", g.level, LAST_LEVEL);
+    String::append(out, if (g.hp * 3 <= g.max_hp) { "\u{1b}[38;2;255;80;80m" } else { "\u{1b}[38;2;120;230;120m" });
+    foreach (k in 0..10: i32)
+    {
+        String::append(out, if (k * g.max_hp < g.hp * 10) { "█" } else { "░" });
+    }
+    String::appendf(out, "\u{1b}[0m %d/%d   potions %d   blade +%d   gold %d   slain %d   turn %d\u{1b}[K\n",
+                    g.hp, g.max_hp, g.potions, g.swords * 2, g.gold, g.kills, g.turns);
+    usize n = Vec::len(&g.log);
+    foreach (k in 0..4: usize)
+    {
+        if (n + k >= 4)
+        {
+            String::appendf(out, " %s", &g.log[n + k - 4]);
+        }
+        String::append(out, "\u{1b}[K\n");
+    }
+}
+
+// The bot: the key it would press now.
+fn bot(ref<Game, shared> g) : u8
+{
+    bool danger = false;
+    foreach (m in &g.mobs)
+    {
+        if (m.awake && g.visible[at(m.x, m.y)]) { danger = true; }
+    }
+    if (g.potions > 0 && g.hp * 5 <= g.max_hp * 2) { return b'p'; }
+    if (!danger && g.hp * 3 < g.max_hp * 2) { return b'r'; }
+    // Breadth-first over what it knows, remembering the first step of each way.
+    Vec<u8> first = Vec::filled(narrow<usize>(MW * MH), 255: u8);
+    Vec<usize> queue = Vec::new();
+    usize start = at(g.px, g.py);
+    Vec::push(&mut queue, start);
+    first[start] = 4;
+    usize head = 0;
+    u8 to_stairs = 255;
+    while (head < Vec::len(&queue))
+    {
+        usize c = queue[head];
+        head += 1;
+        i32 cx = narrow<i32>(c) % MW;
+        i32 cy = narrow<i32>(c) / MW;
+        if (c != start)
+        {
+            bool want = false;
+            if (Some(m) = mob_at(g, cx, cy)) { want = g.visible[c]; }
+            if (Some(k) = item_at(g, cx, cy)) { want = true; }
+            foreach (d in 0..4: usize)
+            {
+                i32 nx = cx + DX[d];
+                i32 ny = cy + DY[d];
+                if (inside(nx, ny) && !g.seen[at(nx, ny)]) { want = true; }
+            }
+            if (want) { return first[c]; }
+            if (g.tile[c] == STAIRS)
+            {
+                // Stairs are for when nothing else is left to find.
+                if (to_stairs == 255) { to_stairs = first[c]; }
+                continue;
+            }
+        }
+        foreach (d in 0..4: usize)
+        {
+            i32 nx = cx + DX[d];
+            i32 ny = cy + DY[d];
+            if (!inside(nx, ny)) { continue; }
+            usize n = at(nx, ny);
+            if (g.seen[n] && g.tile[n] != WALL && first[n] == 255)
+            {
+                first[n] = if (c == start) { narrow<u8>(d) } else { first[c] };
+                Vec::push(&mut queue, n);
+            }
+        }
+    }
+    if (to_stairs != 255) { return to_stairs; }
+    b'r'
+}
+
+fn key_of(u8 step) : u8
+{
+    match (step)
+    {
+        0 : b'w',
+        1 : b'd',
+        2 : b's',
+        3 : b'a',
+        _ : step,
+    }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    bool demo = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(text) = arg(0)) { demo = &text == "demo"; }
+    }
+    u64 delay = arg_number(1, 45);
+    u64 seed = arg_number(2, os_random_u64() % 100000);
+    usize cells = narrow<usize>(MW * MH);
+    Game g = Game {
+        .tile = Vec::filled(cells, WALL),
+        .seen = Vec::filled(cells, false),
+        .visible = Vec::filled(cells, false),
+        .dist = Vec::filled(cells, -1: i32),
+        .mobs = Vec::new(),
+        .items = Vec::new(),
+        .log = Vec::new(),
+        .rng = Rng::new(seed),
+        .px = 0,
+        .py = 0,
+        .hp = 30,
+        .max_hp = 30,
+        .potions = 1,
+        .swords = 0,
+        .gold = 0,
+        .kills = 0,
+        .level = 1,
+        .turns = 0,
+        .won = false,
+        .dead = false,
+    };
+    dig(&mut g);
+    look(&mut g);
+    String intro = sprintf("Dungeon %d. Somewhere on level %d lies the Cobalt Crown.", seed, LAST_LEVEL);
+    say(&mut g, intro);
+    String out = String::new();
+    printf("\u{1b}[2J");
+    if (demo) { printf("\u{1b}[?25l"); }
+    while (!g.won && !g.dead)
+    {
+        draw(&g, &mut out);
+        printf("%s", &out);
+        if (demo)
+        {
+            flush_stdout();
+            if (delay > 0) { sleep_ms(delay); }
+            act(&mut g, key_of(bot(&g)));
+            if (g.turns > 6000) { break; }
+        }
+        else
+        {
+            printf(" w a s d move   p potion   r rest   x give up > \u{1b}[K");
+            flush_stdout();
+            Option<String> line = match (read_line())
+            {
+                Ok(l)  : l,
+                Err(e) : None,
+            };
+            if (Some(text) = line)
+            {
+                foreach (key in StringView::as_bytes(&text))
+                {
+                    if (!g.won && !g.dead) { act(&mut g, ascii_to_lower(*key)); }
+                }
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+    draw(&g, &mut out);
+    printf("%s\u{1b}[?25h", &out);
+    if (g.won) { printf(" You win, with %d gold, after %d turns and %d fights won.\n", g.gold, g.turns, g.kills); }
+    else if (g.dead) { printf(" The end: level %d, %d gold, %d turns.\n", g.level, g.gold, g.turns); }
+    else { printf(" Left on level %d with %d gold after %d turns.\n", g.level, g.gold, g.turns); }
+}

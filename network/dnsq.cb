@@ -1,0 +1,939 @@
+// dnsq.cb -- a DNS lookup tool that speaks the protocol itself.
+//
+// Nothing here asks the system's resolver to do the work: the program
+// builds the query packet (RFC 1035, with an EDNS0 record so replies may
+// be larger than 512 bytes), sends it over UDP, falls back to TCP when
+// the reply says it was truncated, and decodes the answer, compressed
+// names and all.
+//
+// With --trace it does not use a resolver at all. It starts at the root
+// servers and follows the referrals down, zone by zone, as a recursive
+// resolver does: asking each level's name servers, using the glue
+// addresses a referral carries, looking up a name server's own address
+// when there is no glue, and starting again when the answer is an alias.
+//
+//     cobc -o dnsq dnsq.cb
+//     ./dnsq example.com                 A records, through the system's resolver
+//     ./dnsq example.com MX              another type (A AAAA NS CNAME SOA PTR MX TXT SRV CAA ...)
+//     ./dnsq -s 9.9.9.9 example.com TXT  ask a particular server
+//     ./dnsq -x 8.8.8.8                  reverse lookup
+//     ./dnsq --trace www.wikipedia.org   walk down from the root
+//     ./dnsq --short --tcp example.com   only the data; over TCP
+//     cobc --unittest --run dnsq.cb
+
+import std;
+
+const u16 T_A = 1;
+const u16 T_NS = 2;
+const u16 T_CNAME = 5;
+const u16 T_SOA = 6;
+const u16 T_PTR = 12;
+const u16 T_MX = 15;
+const u16 T_TXT = 16;
+const u16 T_AAAA = 28;
+const u16 T_SRV = 33;
+const u16 T_OPT = 41;
+const u16 T_CAA = 257;
+
+const u16 FLAG_QR = 0x8000;
+const u16 FLAG_AA = 0x0400;
+const u16 FLAG_TC = 0x0200;
+const u16 FLAG_RD = 0x0100;
+const u16 FLAG_RA = 0x0080;
+
+struct Record
+{
+    String name;
+    u16 rtype;
+    u32 ttl;
+    String data;        // the record's data as a zone file writes it
+}
+
+struct Message
+{
+    u16 id;
+    u16 flags;
+    String qname;
+    u16 qtype;
+    Vec<Record> answers;
+    Vec<Record> authority;
+    Vec<Record> additional;
+}
+
+fn type_name(u16 t) : String
+{
+    str known = match (t)
+    {
+        1  : "A", 2 : "NS", 5 : "CNAME", 6 : "SOA", 12 : "PTR", 15 : "MX", 16 : "TXT", 28 : "AAAA",
+        33 : "SRV", 41 : "OPT", 43 : "DS", 46 : "RRSIG", 47 : "NSEC", 48 : "DNSKEY", 64 : "SVCB",
+        65 : "HTTPS", 255 : "ANY", 257 : "CAA",
+        _  : "",
+    };
+    if (str_len(known) > 0) { String::copy(known) } else { sprintf("TYPE%d", t) }
+}
+
+fn type_code(StringView text) : Option<u16>
+{
+    String up = StringView::to_ascii_upper(text);
+    foreach (t in [1: u16, 2, 5, 6, 12, 15, 16, 28, 33, 43, 46, 47, 48, 64, 65, 255, 257])
+    {
+        if (type_name(t) == up) { return Some(t); }
+    }
+    if (Some(digits) = StringView::strip_prefix(&up, "TYPE"))
+    {
+        return Result::ok(StringView::parse<u16>(digits));
+    }
+    None
+}
+
+fn rcode_name(u16 flags) : str
+{
+    match (flags & 0xf)
+    {
+        0 : "NOERROR", 1 : "FORMERR", 2 : "SERVFAIL", 3 : "NXDOMAIN", 4 : "NOTIMP", 5 : "REFUSED",
+        _ : "RCODE?",
+    }
+}
+
+// ---------------------------------------------------------------- encoding
+
+// A name as the wire carries it: each label with its length before it,
+// and a zero length at the end.
+fn put_name(ref<Vec<u8>, exclusive> out, StringView name) : Result<void, String>
+{
+    usize start = Vec::len(out);
+    foreach (label in StringView::split(name, "."))
+    {
+        usize len = StringView::len(label);
+        if (len == 0) { continue; }
+        if (len > 63) { return Err(sprintf("the label `%s` is longer than 63 bytes", label)); }
+        Vec::push(out, narrow<u8>(len));
+        Vec::extend_from(out, StringView::as_bytes(label));
+    }
+    Vec::push(out, 0);
+    if (Vec::len(out) - start > 255) { return Err("the name is longer than 255 bytes"); }
+    Ok(())
+}
+
+fn build_query(u16 id, StringView name, u16 qtype, bool recurse) : Result<Vec<u8>, String>
+{
+    Vec<u8> q = Vec::new();
+    Vec::push_be(&mut q, id);
+    Vec::push_be(&mut q, if (recurse) { FLAG_RD } else { 0: u16 });
+    Vec::push_be(&mut q, 1: u16);       // one question
+    Vec::push_be(&mut q, 0: u16);
+    Vec::push_be(&mut q, 0: u16);
+    Vec::push_be(&mut q, 1: u16);       // one additional record: OPT
+    put_name(&mut q, name)?;
+    Vec::push_be(&mut q, qtype);
+    Vec::push_be(&mut q, 1: u16);       // class IN
+    // EDNS0 (RFC 6891): the root name, type OPT, and in the class field
+    // the largest UDP reply this end takes.
+    Vec::push(&mut q, 0);
+    Vec::push_be(&mut q, T_OPT);
+    Vec::push_be(&mut q, 1232: u16);
+    Vec::push_be(&mut q, 0: u32);
+    Vec::push_be(&mut q, 0: u16);
+    Ok(q)
+}
+
+// ---------------------------------------------------------------- decoding
+
+fn need(slice<u8, shared> m, usize at, usize count) : Result<void, str>
+{
+    if (at + count > slice_len(m)) { Err("the message ends inside a field") } else { Ok(()) }
+}
+
+fn be16(slice<u8, shared> m, usize at) : Result<u16, str>
+{
+    need(m, at, 2)?;
+    Ok(read_be<u16>(m, at))
+}
+
+fn be32(slice<u8, shared> m, usize at) : Result<u32, str>
+{
+    need(m, at, 4)?;
+    Ok(read_be<u32>(m, at))
+}
+
+fn push_escaped(ref<String, exclusive> out, u8 b, bool in_name)
+{
+    if (b == b'\\' || b == b'"' || (in_name && b == b'.'))
+    {
+        String::push_ascii(out, b'\\');
+        String::push_ascii(out, b);
+    }
+    else if (b > 0x20 && b < 0x7f || (b == b' ' && !in_name))
+    {
+        String::push_ascii(out, b);
+    }
+    else
+    {
+        String::appendf(out, "\\%03d", b);
+    }
+}
+
+// Reads the name at `*pos` and moves `*pos` past it. A length byte whose
+// top two bits are set is a pointer: the rest of the name is elsewhere
+// in the message. A pointer must point backwards, which is also what
+// stops a hostile message from sending the reader round in circles.
+fn read_name(slice<u8, shared> m, ref<usize, exclusive> pos) : Result<String, str>
+{
+    String out = String::new();
+    usize at = *pos;
+    bool jumped = false;
+    while (true)
+    {
+        need(m, at, 1)?;
+        usize len = widen<usize>(m[at]);
+        if (len == 0)
+        {
+            at += 1;
+            break;
+        }
+        if ((len & 0xc0) == 0xc0)
+        {
+            need(m, at, 2)?;
+            usize target = ((len & 0x3f) << 8) | widen<usize>(m[at + 1]);
+            if (target >= at) { return Err("a compression pointer points forwards"); }
+            if (!jumped) { *pos = at + 2; }
+            jumped = true;
+            at = target;
+            continue;
+        }
+        if (len > 63) { return Err("a label has a reserved length"); }
+        need(m, at + 1, len)?;
+        foreach (i in at + 1..at + 1 + len) { push_escaped(&mut out, m[i], true); }
+        String::push_ascii(&mut out, b'.');
+        if (StringView::len(&out) > 1024) { return Err("a name is too long"); }
+        at += 1 + len;
+    }
+    if (!jumped) { *pos = at; }
+    if (StringView::len(&out) == 0) { String::push_ascii(&mut out, b'.'); }
+    Ok(out)
+}
+
+// A record's data as text. Names inside it may be compressed, so it is
+// read from the whole message.
+fn data_text(slice<u8, shared> m, usize at, usize len, u16 rtype) : Result<String, str>
+{
+    usize end = at + len;
+    usize p = at;
+    if (rtype == T_A)
+    {
+        if (len != 4) { return Err("an A record is not 4 bytes"); }
+        return Ok(sprintf("%d.%d.%d.%d", m[at], m[at + 1], m[at + 2], m[at + 3]));
+    }
+    if (rtype == T_AAAA)
+    {
+        if (len != 16) { return Err("an AAAA record is not 16 bytes"); }
+        array<u8, 16> b = [0; 16];
+        foreach (i in 0..16) { b[i] = m[at + i]; }
+        IpAddr ip = V6(b);
+        return Ok(IpAddr::text(&ip));
+    }
+    if (rtype == T_NS || rtype == T_CNAME || rtype == T_PTR)
+    {
+        return read_name(m, &mut p);
+    }
+    if (rtype == T_MX)
+    {
+        u16 preference = be16(m, p)?;
+        p += 2;
+        return Ok(sprintf("%d %s", preference, &read_name(m, &mut p)?));
+    }
+    if (rtype == T_SOA)
+    {
+        String primary = read_name(m, &mut p)?;
+        String mailbox = read_name(m, &mut p)?;
+        need(m, p, 20)?;
+        return Ok(sprintf("%s %s %d %d %d %d %d", &primary, &mailbox, be32(m, p)?, be32(m, p + 4)?, be32(m, p + 8)?,
+            be32(m, p + 12)?, be32(m, p + 16)?));
+    }
+    if (rtype == T_SRV)
+    {
+        need(m, p, 6)?;
+        p += 6;
+        return Ok(sprintf("%d %d %d %s", be16(m, at)?, be16(m, at + 2)?, be16(m, at + 4)?, &read_name(m, &mut p)?));
+    }
+    if (rtype == T_TXT)
+    {
+        // One or more strings, each with its length before it.
+        String out = String::new();
+        while (p < end)
+        {
+            usize n = widen<usize>(m[p]);
+            if (p + 1 + n > end) { return Err("a TXT string runs past its record"); }
+            if (p > at) { String::push_ascii(&mut out, b' '); }
+            String::push_ascii(&mut out, b'"');
+            foreach (i in p + 1..p + 1 + n) { push_escaped(&mut out, m[i], false); }
+            String::push_ascii(&mut out, b'"');
+            p += 1 + n;
+        }
+        return Ok(out);
+    }
+    if (rtype == T_CAA && len >= 2)
+    {
+        usize tag = widen<usize>(m[at + 1]);
+        if (2 + tag > len) { return Err("a CAA tag runs past its record"); }
+        String out = sprintf("%d ", m[at]);
+        foreach (i in at + 2..at + 2 + tag) { push_escaped(&mut out, m[i], false); }
+        String::append(&mut out, " \"");
+        foreach (i in at + 2 + tag..end) { push_escaped(&mut out, m[i], false); }
+        String::push_ascii(&mut out, b'"');
+        return Ok(out);
+    }
+    // Any other type, the way RFC 3597 writes unknown data.
+    Ok(sprintf("\\# %d %s", len, &to_hex(&m[at..end])))
+}
+
+fn read_record(slice<u8, shared> m, ref<usize, exclusive> pos) : Result<Record, str>
+{
+    String name = read_name(m, pos)?;
+    usize at = *pos;
+    need(m, at, 10)?;
+    u16 rtype = read_be<u16>(m, at);
+    u16 class = read_be<u16>(m, at + 2);
+    u32 ttl = read_be<u32>(m, at + 4);
+    usize len = widen<usize>(read_be<u16>(m, at + 8));
+    need(m, at + 10, len)?;
+    *pos = at + 10 + len;
+    String data = if (rtype == T_OPT)
+    {
+        sprintf("EDNS0, UDP size %d", class)
+    }
+    else
+    {
+        data_text(m, at + 10, len, rtype)?
+    };
+    Ok(Record { .name = name, .rtype = rtype, .ttl = ttl, .data = data })
+}
+
+fn read_section(slice<u8, shared> m, ref<usize, exclusive> pos, u16 count) : Result<Vec<Record>, str>
+{
+    Vec<Record> out = Vec::new();
+    foreach (i in 0..count) { Vec::push(&mut out, read_record(m, pos)?); }
+    Ok(out)
+}
+
+fn parse_message(slice<u8, shared> m) : Result<Message, str>
+{
+    need(m, 0, 12)?;
+    u16 questions = read_be<u16>(m, 4);
+    usize pos = 12;
+    String qname = ".";
+    u16 qtype = 0;
+    foreach (i in 0..questions)
+    {
+        qname = read_name(m, &mut pos)?;
+        qtype = be16(m, pos)?;
+        need(m, pos, 4)?;
+        pos += 4;
+    }
+    Vec<Record> answers = read_section(m, &mut pos, read_be<u16>(m, 6))?;
+    Vec<Record> authority = read_section(m, &mut pos, read_be<u16>(m, 8))?;
+    Vec<Record> additional = read_section(m, &mut pos, read_be<u16>(m, 10))?;
+    Ok(Message {
+        .id = read_be<u16>(m, 0),
+        .flags = read_be<u16>(m, 2),
+        .qname = qname,
+        .qtype = qtype,
+        .answers = answers,
+        .authority = authority,
+        .additional = additional,
+    })
+}
+
+// --------------------------------------------------------------- transport
+
+struct Reply
+{
+    Vec<u8> bytes;
+    bool tcp;
+    u64 micros;
+}
+
+fn net_text(NetError e) : String
+{
+    String::copy(NetError::text(&e))
+}
+
+fn over_tcp(SocketAddr server, slice<u8, shared> query, u64 timeout_ms) : Result<Vec<u8>, NetError>
+{
+    TcpStream s = TcpStream::connect_timeout(server, timeout_ms)?;
+    TcpStream::set_read_timeout_ms(&mut s, timeout_ms);
+    // Over TCP each message has its length before it, as two bytes.
+    Vec<u8> framed = Vec::new();
+    Vec::push_be(&mut framed, narrow<u16>(slice_len(query)));
+    Vec::extend_from(&mut framed, query);
+    TcpStream::write(&mut s, &framed)?;
+    Vec<u8> head = Vec::new();
+    TcpStream::read_exact(&mut s, &mut head, 2)?;
+    Vec<u8> body = Vec::new();
+    TcpStream::read_exact(&mut s, &mut body, widen<usize>(read_be<u16>(&head, 0)))?;
+    Ok(body)
+}
+
+fn over_udp(SocketAddr server, slice<u8, shared> query, u64 timeout_ms) : Result<Vec<u8>, NetError>
+{
+    IpAddr any = match (server.ip)
+    {
+        V4(_) : IpAddr::unspecified_v4(),
+        V6(_) : IpAddr::unspecified_v6(),
+    };
+    UdpSocket u = UdpSocket::bind(SocketAddr::new(any, 0))?;
+    UdpSocket::connect(&mut u, server)?;
+    UdpSocket::set_read_timeout_ms(&mut u, timeout_ms);
+    NetError last = TimedOut;
+    foreach (attempt in 0..2)
+    {
+        _ = UdpSocket::send(&mut u, query)?;
+        while (true)
+        {
+            match (UdpSocket::recv(&mut u, 4096))
+            {
+                // Only a reply carrying this query's id is the answer.
+                Ok(bytes) : if (Vec::len(&bytes) >= 12 && bytes[0] == query[0] && bytes[1] == query[1]) { return Ok(bytes); },
+                Err(e)    :
+                {
+                    last = e;
+                    break;
+                },
+            }
+        }
+    }
+    Err(last)
+}
+
+fn exchange(SocketAddr server, slice<u8, shared> query, bool force_tcp, u64 timeout_ms) : Result<Reply, String>
+{
+    u64 start = monotonic_ns();
+    bool tcp = force_tcp;
+    Vec<u8> bytes = Vec::new();
+    if (!tcp)
+    {
+        bytes = Result::map_err(over_udp(server, query, timeout_ms), net_text)?;
+        // Truncated: the whole answer did not fit; ask again over TCP.
+        tcp = (read_be<u16>(&bytes, 2) & FLAG_TC) != 0;
+    }
+    if (tcp)
+    {
+        bytes = Result::map_err(over_tcp(server, query, timeout_ms), net_text)?;
+    }
+    Ok(Reply { .bytes = bytes, .tcp = tcp, .micros = (monotonic_ns() - start) / 1000 })
+}
+
+fn ask(SocketAddr server, StringView name, u16 qtype, bool recurse, bool force_tcp, u64 timeout_ms) : Result<Reply, String>
+{
+    u16 id = narrow_wrapping<u16>(os_random_u64());
+    Vec<u8> query = build_query(id, name, qtype, recurse)?;
+    exchange(server, &query, force_tcp, timeout_ms)
+}
+
+// --------------------------------------------------------------- iteration
+
+struct Server
+{
+    String name;
+    SocketAddr addr;
+}
+
+fn root_servers() : Vec<Server>
+{
+    Vec<Server> out = Vec::new();
+    array<str, 13> addrs = ["198.41.0.4", "170.247.170.2", "192.33.4.12", "199.7.91.13", "192.203.230.10",
+        "192.5.5.241", "192.112.36.4", "198.97.190.53", "192.36.148.17", "192.58.128.30", "193.0.14.129",
+        "199.7.83.42", "202.12.27.33"];
+    foreach (i, a in addrs)
+    {
+        String letter = String::new();
+        String::push_ascii(&mut letter, b'a' + narrow<u8>(i));
+        Vec::push(&mut out, Server {
+            .name = sprintf("%s.root-servers.net.", &letter),
+            .addr = SocketAddr::new(Result::unwrap(IpAddr::parse(a)), 53),
+        });
+    }
+    out
+}
+
+fn same_name(StringView a, StringView b) : bool
+{
+    StringView::to_ascii_lower(a) == StringView::to_ascii_lower(b)
+}
+
+fn fqdn(StringView name) : String
+{
+    if (StringView::ends_with(name, ".")) { String::copy(name) } else { sprintf("%s.", name) }
+}
+
+struct Walk
+{
+    bool show;
+    bool tcp;
+    u64 timeout_ms;
+    usize queries;
+}
+
+// Asks the servers of one zone, in an order that starts somewhere
+// random, until one of them answers.
+fn ask_zone(ref<Vec<Server>, shared> servers, StringView name, u16 qtype, ref<Walk, exclusive> w, StringView zone,
+    usize depth) : Result<Message, String>
+{
+    usize n = Vec::len(servers);
+    usize first = narrow<usize>(os_random_u64() % widen<u64>(n));
+    String why = "no server answered";
+    foreach (k in 0..min(n, 4))
+    {
+        ref<Server, shared> s = &servers[(first + k) % n];
+        w.queries += 1;
+        match (ask(s.addr, name, qtype, false, w.tcp, w.timeout_ms))
+        {
+            Ok(reply) :
+            {
+                match (parse_message(&reply.bytes))
+                {
+                    Ok(msg) :
+                    {
+                        if (w.show)
+                        {
+                            printf(";; %*s%s %s @ %s (%s), a server of %s: ", depth * 4, "", name, &type_name(qtype),
+                                &s.name, &IpAddr::text(&s.addr.ip), zone);
+                            printf("%s in %d.%d ms\n", &verdict(&msg), reply.micros / 1000, reply.micros % 1000 / 100);
+                        }
+                        return Ok(msg);
+                    },
+                    Err(e)  : why = sprintf("%s sent a reply that cannot be read: %s", &s.name, e),
+                }
+            },
+            Err(e)    :
+            {
+                if (w.show) { printf(";; %*s%s (%s) did not answer: %s\n", depth * 4, "", &s.name, &IpAddr::text(&s.addr.ip), &e); }
+                why = sprintf("%s: %s", &s.name, &e);
+            },
+        }
+    }
+    Err(why)
+}
+
+// One line saying what kind of reply this is.
+fn verdict(ref<Message, shared> msg) : String
+{
+    if ((msg.flags & 0xf) != 0) { return String::copy(rcode_name(msg.flags)); }
+    if (Vec::len(&msg.answers) > 0) { return sprintf("%d answer%s", Vec::len(&msg.answers), plural(Vec::len(&msg.answers))); }
+    foreach (r in &msg.authority)
+    {
+        if (r.rtype == T_NS) { return sprintf("referral to %s", &r.name); }
+    }
+    "no such data"
+}
+
+fn plural(usize n) : str
+{
+    if (n == 1) { "" } else { "s" }
+}
+
+// Resolves `name` from the root down. `chain` collects the aliases
+// followed on the way, so the caller can show the whole path.
+fn iterate(StringView name, u16 qtype, ref<Walk, exclusive> w, usize depth) : Result<Message, String>
+{
+    if (depth > 4) { return Err("too many name servers that need looking up themselves"); }
+    String target = fqdn(name);
+    Vec<Record> chain = Vec::new();
+    Vec<Server> servers = root_servers();
+    String zone = ".";
+    foreach (step in 0..40)
+    {
+        Message msg = ask_zone(&servers, &target, qtype, w, &zone, depth)?;
+        if ((msg.flags & 0xf) != 0)
+        {
+            Vec::append(&mut chain, replace(&mut msg.answers, Vec::new()));
+            msg.answers = chain;
+            return Ok(msg);
+        }
+        if (Vec::len(&msg.answers) > 0)
+        {
+            // Either the answer, or an alias to start again with.
+            Option<String> alias = None;
+            bool answered = false;
+            foreach (r in &msg.answers)
+            {
+                if (r.rtype == qtype) { answered = true; }
+                if (r.rtype == T_CNAME && same_name(&r.name, &target)) { alias = Some(String::clone(&r.data)); }
+            }
+            Vec::append(&mut chain, replace(&mut msg.answers, Vec::new()));
+            if (answered || Option::is_none(&alias))
+            {
+                msg.answers = chain;
+                return Ok(msg);
+            }
+            target = Option::unwrap(alias);
+            servers = root_servers();
+            zone = ".";
+            continue;
+        }
+        // A referral: the authority section names the servers of a zone
+        // further down, and the additional section may carry their addresses.
+        Vec<Server> next = Vec::new();
+        String next_zone = String::new();
+        Vec<String> unglued = Vec::new();
+        foreach (ns in &msg.authority)
+        {
+            if (ns.rtype != T_NS) { continue; }
+            next_zone = String::clone(&ns.name);
+            bool glued = false;
+            foreach (g in &msg.additional)
+            {
+                if (g.rtype == T_A && same_name(&g.name, &ns.data))
+                {
+                    if (Ok(ip) = IpAddr::parse(&g.data))
+                    {
+                        Vec::push(&mut next, Server { .name = String::clone(&ns.data), .addr = SocketAddr::new(ip, 53) });
+                        glued = true;
+                    }
+                }
+            }
+            if (!glued) { Vec::push(&mut unglued, String::clone(&ns.data)); }
+        }
+        if (StringView::len(&next_zone) == 0)
+        {
+            msg.answers = chain;
+            return Ok(msg);         // no data of this type: the reply carries the zone's SOA
+        }
+        if (same_name(&next_zone, &zone)) { return Err(sprintf("the servers of %s refer to themselves", &zone)); }
+        if (Vec::len(&next) == 0)
+        {
+            // No glue: find the address of one of the named servers first.
+            foreach (ns_name in &unglued)
+            {
+                if (Ok(found) = iterate(ns_name, T_A, w, depth + 1))
+                {
+                    foreach (r in &found.answers)
+                    {
+                        if (r.rtype != T_A) { continue; }
+                        if (Ok(ip) = IpAddr::parse(&r.data))
+                        {
+                            Vec::push(&mut next, Server { .name = String::clone(ns_name), .addr = SocketAddr::new(ip, 53) });
+                        }
+                    }
+                }
+                if (Vec::len(&next) > 0) { break; }
+            }
+            if (Vec::len(&next) == 0) { return Err(sprintf("none of the name servers of %s has an address", &next_zone)); }
+        }
+        servers = next;
+        zone = next_zone;
+    }
+    Err("gave up after 40 steps")
+}
+
+// ------------------------------------------------------------------ output
+
+fn print_section(str title, ref<Vec<Record>, shared> records)
+{
+    usize shown = 0;
+    foreach (r in records)
+    {
+        if (r.rtype == T_OPT) { continue; }
+        if (shown == 0) { printf("\n;; %s SECTION:\n", title); }
+        shown += 1;
+        printf("%-30s %-7d IN  %-6s %s\n", &r.name, r.ttl, &type_name(r.rtype), &r.data);
+    }
+}
+
+fn print_message(ref<Message, shared> msg, bool short)
+{
+    if (short)
+    {
+        foreach (r in &msg.answers) { printf("%s\n", &r.data); }
+        return;
+    }
+    printf(";; status: %s, id: %d, flags:", rcode_name(msg.flags), msg.id);
+    if ((msg.flags & FLAG_QR) != 0) { printf(" qr"); }
+    if ((msg.flags & FLAG_AA) != 0) { printf(" aa"); }
+    if ((msg.flags & FLAG_TC) != 0) { printf(" tc"); }
+    if ((msg.flags & FLAG_RD) != 0) { printf(" rd"); }
+    if ((msg.flags & FLAG_RA) != 0) { printf(" ra"); }
+    printf("\n\n;; QUESTION SECTION:\n;%-29s         IN  %s\n", &msg.qname, &type_name(msg.qtype));
+    print_section("ANSWER", &msg.answers);
+    print_section("AUTHORITY", &msg.authority);
+    print_section("ADDITIONAL", &msg.additional);
+}
+
+// The name a reverse lookup asks about: the address backwards, under
+// in-addr.arpa (by byte) or ip6.arpa (by hex digit).
+fn reverse_name(StringView text) : Result<String, String>
+{
+    String out = String::new();
+    match (IpAddr::parse(text))
+    {
+        Ok(V4(b)) : String::appendf(&mut out, "%d.%d.%d.%d.in-addr.arpa.", b[3], b[2], b[1], b[0]),
+        Ok(V6(b)) :
+        {
+            foreach (i in 0..16)
+            {
+                String::appendf(&mut out, "%x.%x.", b[15 - i] & 0xf, b[15 - i] >> 4);
+            }
+            String::append(&mut out, "ip6.arpa.");
+        },
+        Err(_)    : { return Err(sprintf("`%s` is not an IP address", text)); },
+    }
+    Ok(out)
+}
+
+// The resolvers the system is set up to use.
+fn system_servers() : Vec<SocketAddr>
+{
+    Vec<SocketAddr> out = Vec::new();
+    if (Ok(text) = read_file("/etc/resolv.conf"))
+    {
+        foreach (line in StringView::lines(&text))
+        {
+            Vec<StringView> words = StringView::split_whitespace(line);
+            if (Vec::len(&words) >= 2 && words[0] == "nameserver")
+            {
+                if (Ok(ip) = IpAddr::parse(words[1])) { Vec::push(&mut out, SocketAddr::new(ip, 53)); }
+            }
+        }
+    }
+    out
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("dnsq [options] NAME [TYPE]"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    Option<String> server = Args::option(&mut a, "server", "s", "ADDR", "the server to ask (default: the system's resolver)");
+    Option<String> port_text = Args::option(&mut a, "port", "p", "PORT", "its port (default 53)");
+    Option<String> type_text = Args::option(&mut a, "type", "t", "TYPE", "the record type (default A)");
+    bool reverse = Args::flag(&mut a, "reverse", "x", "NAME is an address: look up its PTR record");
+    bool trace = Args::flag(&mut a, "trace", "", "resolve from the root servers down, showing each step");
+    bool tcp = Args::flag(&mut a, "tcp", "", "use TCP from the start");
+    bool short = Args::flag(&mut a, "short", "", "print only the answers' data");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) == 0 || Vec::len(&rest) > 2)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    u16 qtype = T_A;
+    String name = String::clone(&rest[0]);
+    if (reverse)
+    {
+        name = reverse_name(&rest[0])?;
+        qtype = T_PTR;
+    }
+    if (Vec::len(&rest) == 2) { type_text = Some(String::clone(&rest[1])); }
+    if (Some(t) = &type_text)
+    {
+        qtype = match (type_code(t))
+        {
+            Some(code) : code,
+            None       : { return Err(sprintf("`%s` is not a record type this program knows", t)); },
+        };
+    }
+    name = fqdn(&name);
+
+    if (trace)
+    {
+        Walk w = Walk { .show = !short, .tcp = tcp, .timeout_ms = 2500, .queries = 0 };
+        u64 start = monotonic_ns();
+        Message msg = iterate(&name, qtype, &mut w, 0)?;
+        if (!short) { printf("\n"); }
+        print_message(&msg, short);
+        if (!short)
+        {
+            printf("\n;; resolved from the root in %d queries, %d ms\n", w.queries, (monotonic_ns() - start) / 1000000);
+        }
+        return Ok(if ((msg.flags & 0xf) == 0 && Vec::len(&msg.answers) > 0) { 0 } else { 1 });
+    }
+
+    u16 port = 53;
+    if (Some(p) = &port_text)
+    {
+        port = match (StringView::parse<u16>(p))
+        {
+            Ok(n)  : n,
+            Err(_) : { return Err(sprintf("`%s` is not a port", p)); },
+        };
+    }
+    Vec<SocketAddr> servers = Vec::new();
+    match (&server)
+    {
+        Some(s) :
+        {
+            match (IpAddr::parse(s))
+            {
+                Ok(ip) : Vec::push(&mut servers, SocketAddr::new(ip, port)),
+                // A server given by name is the one place the system's resolver is asked.
+                Err(_) : servers = Result::map_err(resolve(s, port), net_text)?,
+            }
+        },
+        None    : servers = system_servers(),
+    }
+    if (Vec::len(&servers) == 0) { Vec::push(&mut servers, SocketAddr::new(Result::unwrap(IpAddr::parse("1.1.1.1")), 53)); }
+
+    String why = String::new();
+    foreach (at in &servers)
+    {
+        match (ask(*at, &name, qtype, true, tcp, 3000))
+        {
+            Ok(reply) :
+            {
+                Message msg = match (parse_message(&reply.bytes))
+                {
+                    Ok(m)  : m,
+                    Err(e) : { return Err(sprintf("the reply cannot be read: %s", e)); },
+                };
+                print_message(&msg, short);
+                if (!short)
+                {
+                    printf("\n;; %d bytes from %s over %s in %d.%d ms\n", Vec::len(&reply.bytes), &SocketAddr::text(at),
+                        if (reply.tcp) { "TCP" } else { "UDP" }, reply.micros / 1000, reply.micros % 1000 / 100);
+                }
+                return Ok(if ((msg.flags & 0xf) == 0 && Vec::len(&msg.answers) > 0) { 0 } else { 1 });
+            },
+            Err(e)    : why = sprintf("%s: %s", &SocketAddr::text(at), &e),
+        }
+    }
+    Err(why)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("dnsq: %s\n", &e);
+            2
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "a query is laid out as RFC 1035 says"
+{
+    Vec<u8> q = Result::unwrap(build_query(0x1234, "www.example.com.", T_MX, true));
+    assert(to_hex(&q) == "12340100000100000000000103777777076578616d706c6503636f6d00000f000100002904d0000000000000");
+    assert(Result::is_err(&build_query(1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com", T_A, true)));
+}
+
+// A reply written by hand: two answers whose names are pointers back to
+// the question, and an MX whose target is "mail" + a pointer.
+fn sample_reply(u16 id) : Vec<u8>
+{
+    Vec<u8> m = Vec::new();
+    Vec::push_be(&mut m, id);
+    Vec::push_be(&mut m, 0x8180: u16);
+    Vec::push_be(&mut m, 1: u16);
+    Vec::push_be(&mut m, 3: u16);
+    Vec::push_be(&mut m, 0: u16);
+    Vec::push_be(&mut m, 0: u16);
+    _ = put_name(&mut m, "example.com");             // at offset 12
+    Vec::push_be(&mut m, 255: u16);
+    Vec::push_be(&mut m, 1: u16);
+    Vec::extend_from(&mut m, &[0xc0: u8, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 93, 184, 215, 14]);
+    Vec::extend_from(&mut m, &[0xc0: u8, 12, 0, 15, 0, 1, 0, 0, 0, 60, 0, 9, 0, 10, 4, b'm', b'a', b'i', b'l', 0xc0, 12]);
+    Vec::extend_from(&mut m, &[0xc0: u8, 12, 0, 16, 0, 1, 0, 0, 0, 5, 0, 8, 2, b'h', b'i', 4, b'a', b'"', b'b', 7]);
+    m
+}
+
+unittest "compressed names and record data are decoded"
+{
+    Vec<u8> bytes = sample_reply(7);
+    Message msg = Result::unwrap(parse_message(&bytes));
+    assert(msg.qname == "example.com." && msg.qtype == 255 && msg.id == 7);
+    assert(Vec::len(&msg.answers) == 3);
+    assert(msg.answers[0].name == "example.com." && msg.answers[0].data == "93.184.215.14" && msg.answers[0].ttl == 300);
+    assert(msg.answers[1].data == "10 mail.example.com.");
+    assert(msg.answers[2].data == "\"hi\" \"a\\\"b\\007\"");
+}
+
+unittest "hostile messages are refused, not followed"
+{
+    // A name that is a pointer to itself, and one that points forwards.
+    Vec<u8> m = Vec::filled(12, 0: u8);
+    m[5] = 1;
+    Vec::extend_from(&mut m, &[0xc0: u8, 12, 0, 1, 0, 1]);
+    assert(Result::is_err(&parse_message(&m)));
+    // Every cut of a good message short of its end is an error, never a fault.
+    Vec<u8> good = sample_reply(1);
+    foreach (cut in 0..Vec::len(&good))
+    {
+        assert(Result::is_err(&parse_message(&good[0..cut])));
+    }
+    // And random bytes after a plausible header do not fault either.
+    Rng r = Rng::new(99);
+    foreach (round in 0..2000)
+    {
+        Vec<u8> junk = Vec::from_slice(&good[0..12]);
+        foreach (i in 0..40) { Vec::push(&mut junk, narrow_wrapping<u8>(Rng::next_u64(&mut r))); }
+        _ = parse_message(&junk);
+    }
+}
+
+fn udp_responder(UdpSocket u) : bool
+{
+    match (UdpSocket::recv_from(&mut u, 512))
+    {
+        Ok(d)  :
+        {
+            Vec<u8> reply = sample_reply(read_be<u16>(&d.data, 0));
+            Result::is_ok(&UdpSocket::send_to(&mut u, &reply, d.from))
+        },
+        Err(_) : false,
+    }
+}
+
+fn tcp_responder(TcpListener l) : bool
+{
+    match (TcpListener::accept(&mut l))
+    {
+        Ok(s)  :
+        {
+            Vec<u8> head = Vec::new();
+            if (Err(_) = TcpStream::read_exact(&mut s, &mut head, 2)) { return false; }
+            Vec<u8> query = Vec::new();
+            if (Err(_) = TcpStream::read_exact(&mut s, &mut query, widen<usize>(read_be<u16>(&head, 0)))) { return false; }
+            Vec<u8> reply = sample_reply(read_be<u16>(&query, 0));
+            Vec<u8> framed = Vec::new();
+            Vec::push_be(&mut framed, narrow<u16>(Vec::len(&reply)));
+            Vec::append(&mut framed, reply);
+            Result::is_ok(&TcpStream::write(&mut s, &framed))
+        },
+        Err(_) : false,
+    }
+}
+
+unittest "a question and its answer cross the loopback, over UDP and over TCP"
+{
+    UdpSocket u = Result::unwrap(UdpSocket::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr at = UdpSocket::local_addr(&u);
+    handle<bool> server = spawn(udp_responder, u);
+    Reply reply = Result::unwrap(ask(at, "example.com", 255, true, false, 2000));
+    assert(join(server));
+    assert(!reply.tcp);
+    Message msg = Result::unwrap(parse_message(&reply.bytes));
+    assert(Vec::len(&msg.answers) == 3);
+
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr tcp_at = TcpListener::local_addr(&l);
+    handle<bool> tcp_server = spawn(tcp_responder, l);
+    Reply second = Result::unwrap(ask(tcp_at, "example.com", 255, true, true, 2000));
+    assert(join(tcp_server));
+    assert(second.tcp && Vec::len(&second.bytes) == Vec::len(&reply.bytes));
+}
+
+unittest "reverse names"
+{
+    assert(Result::unwrap(reverse_name("8.8.4.4")) == "4.4.8.8.in-addr.arpa.");
+    assert(Result::unwrap(reverse_name("2001:db8::1"))
+        == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.");
+    assert(type_code("mx") == Some(15) && type_code("TYPE99") == Some(99) && type_code("nope") == None);
+}

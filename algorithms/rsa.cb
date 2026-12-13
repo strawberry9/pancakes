@@ -1,0 +1,1034 @@
+// rsa.cb -- RSA from the multiplication up: big numbers, Miller-Rabin, Montgomery.
+//
+// RSA (Rivest, Shamir and Adleman, 1977) rests on one fact: multiplying
+// two large primes is easy and undoing it is not. A key is two primes p
+// and q; the public part is n = p*q and an exponent e, the private part
+// an exponent d with e*d = 1 modulo (p-1)(q-1). Then (m^e)^d = m modulo
+// n for every m, so one exponent locks what the other unlocks.
+//
+// Three older algorithms carry it, all written here on numbers held as
+// 64-bit limbs:
+//
+//   Miller-Rabin (1976/1980) finds the primes. A prime n has only two
+//     square roots of 1, so for n - 1 = d * 2^s the sequence a^d,
+//     a^(2d), ... must reach 1 by way of -1. A composite fails that
+//     for at least three bases in four.
+//   Montgomery multiplication (1985) multiplies modulo n without ever
+//     dividing by n: numbers are kept multiplied by R = 2^(64k), and
+//     the reduction divides by R, which is free.
+//   The Chinese remainder theorem makes the private operation about
+//     three times faster: two half-size powers, modulo p and modulo q.
+//
+// There is no long division anywhere in the file; even d is found
+// without one. The standard library's big integers are used only as
+// the judge. With --export the program writes its key and a signature
+// in the usual formats, so that OpenSSL can be asked for its opinion.
+//
+// This is a demonstration: the arithmetic takes a time that depends on
+// the secret numbers, which real implementations must avoid.
+//
+//     cobc -o rsa rsa.cb
+//     ./rsa                    the demonstration (a new 2048-bit key each run)
+//     ./rsa --export DIR       also write private.pem, public.pem, message.txt, message.sig
+//     cobc --unittest --run rsa.cb
+
+import std;
+
+const u64 E = 65537;
+
+// --------------------------------------------- natural numbers, in limbs
+//
+// A number is a Vec<u64>, least significant limb first.
+
+fn nat_cmp(slice<u64, shared> a, slice<u64, shared> b) : i32
+{
+    usize i = max(slice_len(a), slice_len(b));
+    while (i > 0)
+    {
+        i -= 1;
+        u64 x = if (i < slice_len(a)) { a[i] } else { 0 };
+        u64 y = if (i < slice_len(b)) { b[i] } else { 0 };
+        if (x != y) { return if (x < y) { -1 } else { 1 }; }
+    }
+    0
+}
+
+// a += b; the carry out of the top limb.
+fn nat_add(slice<u64, exclusive> a, slice<u64, shared> b) : u64
+{
+    u128 carry = 0;
+    foreach (i in 0..slice_len(a))
+    {
+        u128 sum = widen<u128>(a[i]) + carry + (if (i < slice_len(b)) { widen<u128>(b[i]) } else { 0 });
+        a[i] = narrow_wrapping<u64>(sum);
+        carry = sum >> 64;
+    }
+    narrow<u64>(carry)
+}
+
+// a -= b; the borrow out of the top limb.
+fn nat_sub(slice<u64, exclusive> a, slice<u64, shared> b) : u64
+{
+    u64 borrow = 0;
+    foreach (i in 0..slice_len(a))
+    {
+        u64 y = if (i < slice_len(b)) { b[i] } else { 0 };
+        u128 d = (widen<u128>(a[i]) | ((1: u128) << 64)) - widen<u128>(y) - widen<u128>(borrow);
+        a[i] = narrow_wrapping<u64>(d);
+        borrow = if ((d >> 64) == 0) { 1 } else { 0 };
+    }
+    borrow
+}
+
+// a *= 2; the bit that falls off the top.
+fn nat_double(slice<u64, exclusive> a) : u64
+{
+    u64 carry = 0;
+    foreach (i in 0..slice_len(a))
+    {
+        u64 top = a[i] >> 63;
+        a[i] = (a[i] << 1) | carry;
+        carry = top;
+    }
+    carry
+}
+
+fn nat_shift_right(slice<u64, shared> a, usize bits) : Vec<u64>
+{
+    usize limbs = bits / 64;
+    u32 rest = narrow<u32>(bits % 64);
+    Vec<u64> out = Vec::new();
+    foreach (i in limbs..slice_len(a))
+    {
+        u64 v = a[i] >> rest;
+        if (rest > 0 && i + 1 < slice_len(a)) { v |= a[i + 1] << (64 - rest); }
+        Vec::push(&mut out, v);
+    }
+    out
+}
+
+fn nat_mul(slice<u64, shared> a, slice<u64, shared> b) : Vec<u64>
+{
+    Vec<u64> out = Vec::filled(slice_len(a) + slice_len(b), 0: u64);
+    foreach (i in 0..slice_len(a))
+    {
+        u128 carry = 0;
+        u128 x = widen<u128>(a[i]);
+        foreach (j in 0..slice_len(b))
+        {
+            u128 v = widen<u128>(out[i + j]) + x * widen<u128>(b[j]) + carry;
+            out[i + j] = narrow_wrapping<u64>(v);
+            carry = v >> 64;
+        }
+        out[i + slice_len(b)] = narrow<u64>(carry);
+    }
+    out
+}
+
+fn nat_rem_small(slice<u64, shared> a, u64 m) : u64
+{
+    u128 r = 0;
+    usize i = slice_len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        r = ((r << 64) | widen<u128>(a[i])) % widen<u128>(m);
+    }
+    narrow<u64>(r)
+}
+
+// a /= d; the remainder.
+fn nat_div_small(slice<u64, exclusive> a, u64 d) : u64
+{
+    u128 r = 0;
+    usize i = slice_len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        u128 v = (r << 64) | widen<u128>(a[i]);
+        a[i] = narrow<u64>(v / widen<u128>(d));
+        r = v % widen<u128>(d);
+    }
+    narrow<u64>(r)
+}
+
+// a = a * m + add, growing by a limb when it must.
+fn nat_mul_small_add(ref<Vec<u64>, exclusive> a, u64 m, u64 add)
+{
+    u128 carry = widen<u128>(add);
+    foreach (i in 0..Vec::len(a))
+    {
+        u128 v = widen<u128>(a[i]) * widen<u128>(m) + carry;
+        a[i] = narrow_wrapping<u64>(v);
+        carry = v >> 64;
+    }
+    if (carry > 0) { Vec::push(a, narrow<u64>(carry)); }
+}
+
+fn nat_trim(ref<Vec<u64>, exclusive> a)
+{
+    while (Vec::len(a) > 1 && a[$ - 1] == 0) { _ = Vec::pop(a); }
+}
+
+fn nat_resized(slice<u64, shared> a, usize limbs) : Vec<u64>
+{
+    Vec<u64> out = Vec::filled(limbs, 0: u64);
+    foreach (i in 0..slice_len(a))
+    {
+        if (i < limbs) { out[i] = a[i]; } else { assert(a[i] == 0, "a number too large for its place"); }
+    }
+    out
+}
+
+fn nat_bits(slice<u64, shared> a) : usize
+{
+    usize i = slice_len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        if (a[i] != 0) { return i * 64 + 64 - widen<usize>(leading_zeros(a[i])); }
+    }
+    0
+}
+
+fn nat_is_small(slice<u64, shared> a, u64 value) : bool
+{
+    nat_cmp(a, &[value]) == 0
+}
+
+fn nat_from_decimal(StringView text) : Vec<u64>
+{
+    Vec<u64> out = Vec::from_slice(&[0: u64]);
+    foreach (c in StringView::as_bytes(text))
+    {
+        assert(*c >= b'0' && *c <= b'9', "a decimal digit");
+        nat_mul_small_add(&mut out, 10, widen<u64>(*c - b'0'));
+    }
+    out
+}
+
+fn nat_to_decimal(slice<u64, shared> a) : String
+{
+    Vec<u64> rest = Vec::from_slice(a);
+    nat_trim(&mut rest);
+    Vec<u64> chunks = Vec::new();       // 18 digits each, least significant first
+    while (!nat_is_small(&rest, 0))
+    {
+        Vec::push(&mut chunks, nat_div_small(&mut rest, 1000000000000000000));
+        nat_trim(&mut rest);
+    }
+    if (Vec::len(&chunks) == 0) { return "0"; }
+    String out = sprintf("%d", chunks[$ - 1]);
+    usize i = Vec::len(&chunks) - 1;
+    while (i > 0)
+    {
+        i -= 1;
+        String::appendf(&mut out, "%018d", chunks[i]);
+    }
+    out
+}
+
+// Big-endian bytes, exactly `width` of them.
+fn nat_to_bytes(slice<u64, shared> a, usize width) : Vec<u8>
+{
+    Vec<u8> out = Vec::filled(width, 0: u8);
+    foreach (i in 0..slice_len(a) * 8)
+    {
+        u8 byte = narrow_wrapping<u8>(a[i / 8] >> narrow<u32>(8 * (i % 8)));
+        if (i < width) { out[width - 1 - i] = byte; } else { assert(byte == 0, "a number too large for its bytes"); }
+    }
+    out
+}
+
+fn nat_from_bytes(slice<u8, shared> bytes, usize limbs) : Vec<u64>
+{
+    Vec<u64> out = Vec::filled(limbs, 0: u64);
+    usize n = slice_len(bytes);
+    foreach (i in 0..n)
+    {
+        if (bytes[n - 1 - i] != 0) { out[i / 8] |= widen<u64>(bytes[n - 1 - i]) << narrow<u32>(8 * (i % 8)); }
+    }
+    out
+}
+
+// ---------------------------------------------------------- Montgomery
+
+// Arithmetic modulo an odd n of k limbs. With R = 2^(64k), the
+// "Montgomery form" of x is x*R mod n; `mul` takes two numbers in that
+// form and gives their product in it.
+struct Mont
+{
+    Vec<u64> n;
+    u64 inv;            // -1/n modulo 2^64
+    Vec<u64> one;       // R mod n: the form of 1
+    Vec<u64> r2;        // R*R mod n: multiplying by it puts a number into the form
+    Vec<u64> unit;      // plain 1: multiplying by it takes a number out
+}
+
+fn Mont::new(slice<u64, shared> modulus) : Mont
+{
+    Vec<u64> n = Vec::from_slice(modulus);
+    nat_trim(&mut n);
+    assert((n[0] & 1) == 1, "an odd modulus");
+    usize k = Vec::len(&n);
+    // 1/n modulo 2^64 by Newton's iteration: each round doubles the
+    // number of correct bits, and n itself is right to three.
+    u64 x = n[0];
+    foreach (round in 0..6) { x = wrapping_mul(x, wrapping_sub(2, wrapping_mul(n[0], x))); }
+    // R mod n and R*R mod n by doubling 1 modulo n, 64k times and 64k more.
+    Vec<u64> v = Vec::filled(k, 0: u64);
+    v[0] = 1;
+    Vec<u64> unit = Vec::clone(&v);
+    if (k == 1 && n[0] == 1) { v[0] = 0; }
+    Vec<u64> one = Vec::new();
+    foreach (step in 0..128 * k)
+    {
+        if (step == 64 * k) { one = Vec::clone(&v); }
+        u64 carry = nat_double(&mut v);
+        if (carry != 0 || nat_cmp(&v, &n) >= 0) { _ = nat_sub(&mut v, &n); }
+    }
+    Mont { .n = n, .inv = wrapping_sub(0, x), .one = one, .r2 = v, .unit = unit }
+}
+
+// a*b/R mod n, for a and b below n (Koc's "coarsely integrated"
+// method). After each limb of b is multiplied in, a multiple of n is
+// added that makes the lowest limb zero, and the whole is shifted down
+// a limb; k rounds divide by R.
+fn Mont::mul(ref<Mont, shared> m, slice<u64, shared> a, slice<u64, shared> b) : Vec<u64>
+{
+    usize k = Vec::len(&m.n);
+    assert(slice_len(a) == k && slice_len(b) == k);
+    Vec<u64> t = Vec::filled(k + 2, 0: u64);
+    foreach (i in 0..k)
+    {
+        u128 x = widen<u128>(b[i]);
+        u128 carry = 0;
+        foreach (j in 0..k)
+        {
+            u128 v = widen<u128>(t[j]) + widen<u128>(a[j]) * x + carry;
+            t[j] = narrow_wrapping<u64>(v);
+            carry = v >> 64;
+        }
+        u128 top = widen<u128>(t[k]) + carry;
+        t[k] = narrow_wrapping<u64>(top);
+        t[k + 1] = narrow<u64>(top >> 64);
+        u128 q = widen<u128>(wrapping_mul(t[0], m.inv));
+        carry = (widen<u128>(t[0]) + q * widen<u128>(m.n[0])) >> 64;
+        foreach (j in 1..k)
+        {
+            u128 v = widen<u128>(t[j]) + q * widen<u128>(m.n[j]) + carry;
+            t[j - 1] = narrow_wrapping<u64>(v);
+            carry = v >> 64;
+        }
+        u128 last = widen<u128>(t[k]) + carry;
+        t[k - 1] = narrow_wrapping<u64>(last);
+        t[k] = t[k + 1] + narrow<u64>(last >> 64);
+    }
+    bool over = t[k] != 0;
+    Vec::truncate(&mut t, k);
+    if (over || nat_cmp(&t, &m.n) >= 0) { _ = nat_sub(&mut t, &m.n); }
+    t
+}
+
+// base^exp, base and result in Montgomery form. The exponent is read
+// four bits at a time from the top: four squarings, then one
+// multiplication by a power of the base from a table of sixteen.
+fn Mont::pow(ref<Mont, shared> m, slice<u64, shared> base, slice<u64, shared> exp) : Vec<u64>
+{
+    Vec<Vec<u64>> table = Vec::new();
+    Vec::push(&mut table, Vec::clone(&m.one));
+    Vec::push(&mut table, Vec::from_slice(base));
+    foreach (i in 2: usize..16) { Vec::push(&mut table, Mont::mul(m, &table[i - 1], base)); }
+    Vec<u64> result = Vec::clone(&m.one);
+    usize nibbles = (nat_bits(exp) + 3) / 4;
+    while (nibbles > 0)
+    {
+        nibbles -= 1;
+        foreach (s in 0..4) { result = Mont::mul(m, &result, &result); }
+        usize nibble = narrow<usize>((exp[nibbles / 16] >> narrow<u32>(4 * (nibbles % 16))) & 15);
+        if (nibble != 0) { result = Mont::mul(m, &result, &table[nibble]); }
+    }
+    result
+}
+
+fn Mont::enter(ref<Mont, shared> m, slice<u64, shared> x) : Vec<u64>
+{
+    Mont::mul(m, x, &m.r2)
+}
+
+fn Mont::leave(ref<Mont, shared> m, slice<u64, shared> x) : Vec<u64>
+{
+    Mont::mul(m, x, &m.unit)
+}
+
+// base^exp mod n, in and out as ordinary numbers; base is below n.
+fn mod_pow(ref<Mont, shared> m, slice<u64, shared> base, slice<u64, shared> exp) : Vec<u64>
+{
+    Mont::leave(m, &Mont::pow(m, &Mont::enter(m, base), exp))
+}
+
+// ------------------------------------------------------------ randomness
+
+struct Source
+{
+    bool from_os;
+    Rng rng;            // used when not from the operating system: repeatable, and not secret
+}
+
+fn Source::limb(ref<Source, exclusive> s) : u64
+{
+    if (s.from_os) { os_random_u64() } else { Rng::next_u64(&mut s.rng) }
+}
+
+// ----------------------------------------------------------- Miller-Rabin
+
+// Whether odd n > 2 passes the test for the base `a` (1 < a < n - 1,
+// given as an ordinary number): a^d = 1, or a^(d * 2^r) = -1 for some
+// r < s, where n - 1 = d * 2^s with d odd. Every prime passes for every
+// base; a composite passes for at most one base in four.
+fn passes(ref<Mont, shared> m, slice<u64, shared> a) : bool
+{
+    Vec<u64> n_less_1 = Vec::clone(&m.n);
+    n_less_1[0] -= 1;
+    usize s = 0;
+    while (((n_less_1[s / 64] >> narrow<u32>(s % 64)) & 1) == 0) { s += 1; }
+    Vec<u64> d = nat_shift_right(&n_less_1, s);
+    Vec<u64> minus_one = Vec::clone(&m.n);
+    _ = nat_sub(&mut minus_one, &m.one);
+    Vec<u64> x = Mont::pow(m, &Mont::enter(m, a), &d);
+    if (Vec::eq(&x, &m.one) || Vec::eq(&x, &minus_one)) { return true; }
+    foreach (r in 1..s)
+    {
+        x = Mont::mul(m, &x, &x);
+        if (Vec::eq(&x, &minus_one)) { return true; }
+        if (Vec::eq(&x, &m.one)) { return false; }      // a square root of 1 that is not -1
+    }
+    false
+}
+
+// The primes below `limit`, by the sieve of Eratosthenes.
+fn primes_below(usize limit) : Vec<u64>
+{
+    Vec<bool> crossed = Vec::filled(limit, false);
+    Vec<u64> primes = Vec::new();
+    foreach (i in 2..limit)
+    {
+        if (crossed[i]) { continue; }
+        Vec::push(&mut primes, widen<u64>(i));
+        usize j = i * i;
+        while (j < limit)
+        {
+            crossed[j] = true;
+            j += i;
+        }
+    }
+    primes
+}
+
+// Whether n is prime: certainly not when this says false; when it says
+// true, wrong with a chance below 1 in 4^rounds.
+fn is_prime(slice<u64, shared> number, usize rounds, ref<Source, exclusive> source) : bool
+{
+    Vec<u64> n = Vec::from_slice(number);
+    nat_trim(&mut n);
+    if (Vec::len(&n) == 1 && n[0] < 4) { return n[0] >= 2; }
+    Vec<u64> small = primes_below(2000);
+    foreach (p in &small)
+    {
+        if (nat_rem_small(&n, *p) == 0) { return nat_is_small(&n, *p); }
+    }
+    Mont m = Mont::new(&n);
+    usize bits = nat_bits(&n);
+    foreach (round in 0..rounds)
+    {
+        // A random base of one bit fewer than n, so below it; at least 2.
+        Vec<u64> a = Vec::new();
+        foreach (i in 0..Vec::len(&n)) { Vec::push(&mut a, Source::limb(source)); }
+        a = nat_shift_right(&a, Vec::len(&n) * 64 - (bits - 1));
+        a = nat_resized(&a, Vec::len(&n));
+        if (nat_cmp(&a, &[2]) < 0) { a[0] = 2; }
+        if (!passes(&m, &a)) { return false; }
+    }
+    true
+}
+
+// The same test on machine words, with the twelve bases that are known
+// to be enough for every number below 2^64 (Sorenson and Webster): for
+// those, the answer is not a matter of chance.
+fn mul_mod(u64 a, u64 b, u64 m) : u64
+{
+    narrow<u64>(widen<u128>(a) * widen<u128>(b) % widen<u128>(m))
+}
+
+fn pow_mod(u64 base, u64 exp, u64 m) : u64
+{
+    u64 result = 1 % m;
+    u64 b = base % m;
+    u64 e = exp;
+    while (e > 0)
+    {
+        if ((e & 1) == 1) { result = mul_mod(result, b, m); }
+        b = mul_mod(b, b, m);
+        e >>= 1;
+    }
+    result
+}
+
+fn passes_u64(u64 n, u64 a) : bool
+{
+    u32 s = trailing_zeros(n - 1);
+    u64 x = pow_mod(a, (n - 1) >> s, n);
+    if (x == 1 || x == n - 1) { return true; }
+    foreach (r in 1..s)
+    {
+        x = mul_mod(x, x, n);
+        if (x == n - 1) { return true; }
+    }
+    false
+}
+
+fn is_prime_u64(u64 n) : bool
+{
+    foreach (p in [2: u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37])
+    {
+        if (n % p == 0) { return n == p; }
+    }
+    if (n < 2) { return false; }
+    foreach (a in [2: u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37])
+    {
+        if (!passes_u64(n, a)) { return false; }
+    }
+    true
+}
+
+// A random prime of exactly `bits` bits (a multiple of 64) whose top
+// two bits are set, so that the product of two has twice as many bits,
+// and with p - 1 not divisible by E. The search starts at a random odd
+// number and walks up by twos; the remainders of the start modulo the
+// small primes are worked out once, and rule out nine candidates in
+// ten without touching the big number again.
+fn random_prime(usize bits, ref<Source, exclusive> source, ref<usize, exclusive> tested) : Vec<u64>
+{
+    assert(bits >= 64 && bits % 64 == 0);
+    Vec<u64> small = primes_below(2000);
+    while (true)
+    {
+        Vec<u64> start = Vec::new();
+        foreach (i in 0..bits / 64) { Vec::push(&mut start, Source::limb(source)); }
+        start[0] |= 1;
+        start[$ - 1] |= 3 << 62;
+        Vec<u64> rems = Vec::new();
+        foreach (p in &small) { Vec::push(&mut rems, nat_rem_small(&start, *p)); }
+        u64 rem_e = nat_rem_small(&start, E);
+        u64 delta = 0;
+        while (delta < 100000)
+        {
+            bool ruled_out = (rem_e + delta) % E == 1;
+            foreach (j, p in &small)
+            {
+                if ((rems[j] + delta) % *p == 0)
+                {
+                    ruled_out = true;
+                    break;
+                }
+            }
+            if (!ruled_out)
+            {
+                Vec<u64> candidate = Vec::clone(&start);
+                if (nat_add(&mut candidate, &[delta]) != 0) { break; }
+                *tested += 1;
+                // One round rejects nearly every composite; the rest are for certainty.
+                if (is_prime(&candidate, 1, source) && is_prime(&candidate, 31, source)) { return candidate; }
+            }
+            delta += 2;
+        }
+    }
+    Vec::new()
+}
+
+// ------------------------------------------------------------------- RSA
+
+struct Key
+{
+    usize bits;
+    Vec<u64> n;
+    Vec<u64> d;
+    Vec<u64> p;
+    Vec<u64> q;
+    Vec<u64> dp;        // d mod (p - 1)
+    Vec<u64> dq;        // d mod (q - 1)
+    Vec<u64> qinv;      // 1/q mod p
+    Mont mod_n;
+    Mont mod_p;
+    Mont mod_q;
+}
+
+// The d with E*d = 1 modulo `phi`, without dividing by anything large.
+// E*d = 1 + k*phi for some k below E; modulo E that reads k*phi = -1,
+// which gives k from phi mod E, and then d = (1 + k*phi) / E exactly.
+fn inverse_of_e(slice<u64, shared> phi) : Vec<u64>
+{
+    u64 r = nat_rem_small(phi, E);
+    assert(r != 0, "E shares no factor with phi");
+    u64 k = E - pow_mod(r, E - 2, E);       // -1/r modulo the prime E
+    Vec<u64> d = Vec::from_slice(phi);
+    nat_mul_small_add(&mut d, k, 1);
+    u64 left = nat_div_small(&mut d, E);
+    assert(left == 0);
+    nat_resized(&d, slice_len(phi))
+}
+
+// a mod p for a below 2p.
+fn reduce_once(slice<u64, shared> a, slice<u64, shared> p) : Vec<u64>
+{
+    Vec<u64> out = Vec::from_slice(a);
+    if (nat_cmp(&out, p) >= 0) { _ = nat_sub(&mut out, p); }
+    out
+}
+
+fn less_one(slice<u64, shared> a) : Vec<u64>
+{
+    Vec<u64> out = Vec::from_slice(a);
+    _ = nat_sub(&mut out, &[1]);
+    out
+}
+
+fn Key::from_primes(slice<u64, shared> p, slice<u64, shared> q) : Key
+{
+    usize half = slice_len(p);
+    assert(slice_len(q) == half && nat_cmp(p, q) != 0);
+    Vec<u64> n = nat_mul(p, q);
+    Vec<u64> p1 = less_one(p);
+    Vec<u64> q1 = less_one(q);
+    Vec<u64> phi = nat_mul(&p1, &q1);
+    Mont mod_p = Mont::new(p);
+    // 1/q mod p is q^(p - 2) mod p, p being prime (Fermat).
+    Vec<u64> p2 = less_one(&p1);
+    Vec<u64> qinv = mod_pow(&mod_p, &reduce_once(q, p), &p2);
+    Key { .bits = nat_bits(&n), .d = inverse_of_e(&phi), .p = Vec::from_slice(p), .q = Vec::from_slice(q), .dp = inverse_of_e(&p1),
+        .dq = inverse_of_e(&q1), .qinv = qinv, .mod_n = Mont::new(&n), .mod_p = mod_p, .mod_q = Mont::new(q), .n = n }
+}
+
+fn Key::generate(usize bits, ref<Source, exclusive> source, ref<usize, exclusive> tested) : Key
+{
+    Vec<u64> p = random_prime(bits / 2, source, tested);
+    Vec<u64> q = random_prime(bits / 2, source, tested);
+    while (nat_cmp(&p, &q) == 0) { q = random_prime(bits / 2, source, tested); }
+    Key::from_primes(&p, &q)
+}
+
+// m^E mod n: what anyone can do.
+fn Key::public_op(ref<Key, shared> k, slice<u64, shared> m) : Vec<u64>
+{
+    mod_pow(&k.mod_n, m, &[E])
+}
+
+// c^d mod n, directly.
+fn Key::private_op_plain(ref<Key, shared> k, slice<u64, shared> c) : Vec<u64>
+{
+    mod_pow(&k.mod_n, c, &k.d)
+}
+
+// c mod p for c below n. With c = hi * R + lo (R the size of p), and
+// p's top bit set so that hi and lo are both below 2p, it is
+// (hi mod p) * R + (lo mod p), and Montgomery's multiplication by R*R
+// multiplies by R.
+fn half_of(ref<Mont, shared> m, slice<u64, shared> c) : Vec<u64>
+{
+    usize half = Vec::len(&m.n);
+    Vec<u64> out = Mont::enter(m, &reduce_once(&c[half..2 * half], &m.n));
+    u64 carry = nat_add(&mut out, &reduce_once(&c[0..half], &m.n));
+    if (carry != 0 || nat_cmp(&out, &m.n) >= 0) { _ = nat_sub(&mut out, &m.n); }
+    out
+}
+
+// c^d mod n by way of p and q (Garner's form of the Chinese remainder
+// theorem): two powers of half the size with exponents of half the
+// length, then m = m2 + q * ((m1 - m2) / q mod p).
+fn Key::private_op(ref<Key, shared> k, slice<u64, shared> c) : Vec<u64>
+{
+    Vec<u64> m1 = mod_pow(&k.mod_p, &half_of(&k.mod_p, c), &k.dp);
+    Vec<u64> m2 = mod_pow(&k.mod_q, &half_of(&k.mod_q, c), &k.dq);
+    Vec<u64> difference = m1;
+    if (nat_sub(&mut difference, &reduce_once(&m2, &k.p)) != 0) { _ = nat_add(&mut difference, &k.p); }
+    Vec<u64> h = Mont::enter(&k.mod_p, &Mont::mul(&k.mod_p, &difference, &k.qinv));
+    Vec<u64> m = nat_mul(&h, &k.q);
+    _ = nat_add(&mut m, &m2);
+    m
+}
+
+// The block that is signed (PKCS #1 v1.5, RFC 8017 section 9.2): 00 01
+// FF ... FF 00, then a DER header naming SHA-256, then the digest.
+fn signing_block(StringView message, usize width) : Vec<u8>
+{
+    array<u8, 19> header = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+    array<u8, 32> digest = sha256(StringView::as_bytes(message));
+    Vec<u8> block = Vec::filled(width - 52, 0xFF: u8);
+    block[0] = 0;
+    block[1] = 1;
+    Vec::push(&mut block, 0);
+    Vec::extend_from(&mut block, &header);
+    Vec::extend_from(&mut block, &digest);
+    block
+}
+
+fn Key::sign(ref<Key, shared> k, StringView message) : Vec<u8>
+{
+    usize width = k.bits / 8;
+    Vec<u64> block = nat_from_bytes(&signing_block(message, width), Vec::len(&k.n));
+    nat_to_bytes(&Key::private_op(k, &block), width)
+}
+
+fn Key::verify(ref<Key, shared> k, StringView message, slice<u8, shared> signature) : bool
+{
+    usize width = k.bits / 8;
+    if (slice_len(signature) != width) { return false; }
+    Vec<u64> s = nat_from_bytes(signature, Vec::len(&k.n));
+    if (nat_cmp(&s, &k.n) >= 0) { return false; }
+    Vec::eq(&nat_to_bytes(&Key::public_op(k, &s), width), &signing_block(message, width))
+}
+
+// ----------------------------------------------------------- DER and PEM
+
+fn der(u8 tag, slice<u8, shared> body) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    Vec::push(&mut out, tag);
+    usize n = slice_len(body);
+    if (n < 128) { Vec::push(&mut out, narrow<u8>(n)); }
+    else if (n < 256)
+    {
+        Vec::push(&mut out, 0x81);
+        Vec::push(&mut out, narrow<u8>(n));
+    }
+    else
+    {
+        Vec::push(&mut out, 0x82);
+        Vec::push(&mut out, narrow<u8>(n >> 8));
+        Vec::push(&mut out, narrow<u8>(n & 255));
+    }
+    Vec::extend_from(&mut out, body);
+    out
+}
+
+// An INTEGER: the fewest bytes, with a zero in front when the top bit is set.
+fn der_integer(slice<u64, shared> a) : Vec<u8>
+{
+    usize width = (nat_bits(a) + 8) / 8;
+    der(0x02, &nat_to_bytes(a, width))
+}
+
+fn pem(str label, slice<u8, shared> body) : String
+{
+    String text = base64_encode(body);
+    String out = sprintf("-----BEGIN %s-----\n", label);
+    usize at = 0;
+    while (at < StringView::len(&text))
+    {
+        usize end = min(at + 64, StringView::len(&text));
+        String::appendf(&mut out, "%s\n", &text[at..end]);
+        at = end;
+    }
+    String::appendf(&mut out, "-----END %s-----\n", label);
+    out
+}
+
+// SubjectPublicKeyInfo: what `openssl ... -pubin` reads.
+fn Key::public_pem(ref<Key, shared> k) : String
+{
+    Vec<u8> numbers = der_integer(&k.n);
+    Vec::extend_from(&mut numbers, &der_integer(&[E]));
+    Vec<u8> bits = Vec::from_slice(&[0: u8]);
+    Vec::extend_from(&mut bits, &der(0x30, &numbers));
+    // rsaEncryption, 1.2.840.113549.1.1.1, with a NULL parameter.
+    Vec<u8> body = der(0x30, &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+    Vec::extend_from(&mut body, &der(0x03, &bits));
+    pem("PUBLIC KEY", &der(0x30, &body))
+}
+
+// RSAPrivateKey (RFC 8017 appendix A.1.2).
+fn Key::private_pem(ref<Key, shared> k) : String
+{
+    Vec<u8> body = der_integer(&[0]);
+    Vec::extend_from(&mut body, &der_integer(&k.n));
+    Vec::extend_from(&mut body, &der_integer(&[E]));
+    Vec::extend_from(&mut body, &der_integer(&k.d));
+    Vec::extend_from(&mut body, &der_integer(&k.p));
+    Vec::extend_from(&mut body, &der_integer(&k.q));
+    Vec::extend_from(&mut body, &der_integer(&k.dp));
+    Vec::extend_from(&mut body, &der_integer(&k.dq));
+    Vec::extend_from(&mut body, &der_integer(&k.qinv));
+    pem("RSA PRIVATE KEY", &der(0x30, &body))
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn big(slice<u64, shared> a) : BigUint
+{
+    BigUint::from_bytes_be(&nat_to_bytes(a, slice_len(a) * 8))
+}
+
+// 2^exponent - 1.
+fn mersenne(usize exponent) : Vec<u64>
+{
+    Vec<u64> out = Vec::filled(exponent / 64 + 1, 0: u64);
+    foreach (i in 0..exponent) { out[i / 64] |= (1: u64) << narrow<u32>(i % 64); }
+    nat_trim(&mut out);
+    out
+}
+
+fn short_hex(slice<u64, shared> a) : String
+{
+    String hex = to_hex(&nat_to_bytes(a, slice_len(a) * 8));
+    sprintf("%s...%s", &hex[0..16], &hex[$ - 16..$])
+}
+
+fn argument(usize i) : String
+{
+    match (arg(i))
+    {
+        Ok(text) : text,
+        Err(e)   : "",
+    }
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+    Source os = Source { .from_os = true, .rng = Rng::new(0) };
+    String export_to = "";
+    if (arg_count() == 2 && argument(0) == "--export") { export_to = argument(1); }
+    else if (arg_count() != 0)
+    {
+        eprintf("usage: rsa [--export DIR]\n");
+        return 2;
+    }
+
+    printf("1. Miller-Rabin\n");
+    printf("   2^127 - 1 (Lucas, 1876):          %s  %s\n", if (is_prime(&mersenne(127), 32, &mut os)) { "prime" } else { "composite" },
+        check(is_prime(&mersenne(127), 32, &mut os), &mut failures));
+    printf("   2^521 - 1 (Robinson, 1952):       %s  %s\n", if (is_prime(&mersenne(521), 32, &mut os)) { "prime" } else { "composite" },
+        check(is_prime(&mersenne(521), 32, &mut os), &mut failures));
+    printf("   2^523 - 1:                        %s  %s\n", if (is_prime(&mersenne(523), 32, &mut os)) { "prime" } else { "composite" },
+        check(!is_prime(&mersenne(523), 32, &mut os), &mut failures));
+    // 10^100 + 267 is the first prime after 10^100.
+    Vec<u64> googol = nat_from_decimal("10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    u64 beyond = 1;
+    while (true)
+    {
+        Vec<u64> candidate = Vec::clone(&googol);
+        _ = nat_add(&mut candidate, &[beyond]);
+        if (is_prime(&candidate, 32, &mut os)) { break; }
+        beyond += 2;
+    }
+    printf("   the first prime after 10^100:     10^100 + %d  %s\n", beyond, check(beyond == 267, &mut failures));
+    // Carmichael numbers pass Fermat's test (a^(n-1) = 1) for every base that shares no factor with them.
+    foreach (n in [561: u64, 1729, 294409, 9746347772161])
+    {
+        bool fermat = pow_mod(2, n - 1, n) == 1 && pow_mod(3 + 2 * (n % 2), n - 1, n) == 1 && pow_mod(1000003, n - 1, n) == 1;
+        printf("   %-14d Fermat's test is fooled: %-5v  Miller-Rabin: %s  %s\n", n, fermat,
+            if (is_prime_u64(n)) { "prime" } else { "composite" }, check(fermat && !is_prime_u64(n) && !is_prime(&[n], 32, &mut os), &mut failures));
+    }
+    // 3215031751 passes for the bases 2, 3, 5 and 7, and is 151 * 751 * 28351.
+    u64 liar = 3215031751;
+    printf("   3215031751 passes for bases 2, 3, 5, 7: %v; for 11: %v  %s\n",
+        passes_u64(liar, 2) && passes_u64(liar, 3) && passes_u64(liar, 5) && passes_u64(liar, 7), passes_u64(liar, 11),
+        check(passes_u64(liar, 2) && passes_u64(liar, 3) && passes_u64(liar, 5) && passes_u64(liar, 7) && !passes_u64(liar, 11)
+            && 151 * 751 * 28351 == liar, &mut failures));
+    usize by_test = 0;
+    foreach (n in 0: u64..1000000)
+    {
+        if (is_prime_u64(n)) { by_test += 1; }
+    }
+    printf("   primes below 1,000,000: %d by Miller-Rabin, %d by the sieve of Eratosthenes  %s\n", by_test, Vec::len(&primes_below(1000000)),
+        check(by_test == 78498 && Vec::len(&primes_below(1000000)) == 78498, &mut failures));
+
+    printf("\n2. A 2048-bit key\n");
+    usize tested = 0;
+    u64 t0 = monotonic_ns();
+    Key key = Key::generate(2048, &mut os, &mut tested);
+    u64 t1 = monotonic_ns();
+    printf("   two 1024-bit primes in %d ms, after Miller-Rabin on %d candidates\n", (t1 - t0) / 1000000, tested);
+    printf("   p = %s\n   q = %s\n   n = %s  (%d bits)\n", &short_hex(&key.p), &short_hex(&key.q), &short_hex(&key.n), key.bits);
+    // Everything about the key, recomputed by the standard library's big integers.
+    BigUint one = BigUint::from_u64(1);
+    BigUint bp = big(&key.p);
+    BigUint bq = big(&key.q);
+    BigUint phi = BigUint::mul(&BigUint::sub(&bp, &one), &BigUint::sub(&bq, &one));
+    BigUint be = BigUint::from_u64(E);
+    bool key_ok = BigUint::eq(&BigUint::mul(&bp, &bq), &big(&key.n))
+        && BigUint::eq(&BigUint::rem(&BigUint::mul(&be, &big(&key.d)), &phi), &one)
+        && BigUint::eq(&BigUint::rem(&big(&key.d), &BigUint::sub(&bp, &one)), &big(&key.dp))
+        && BigUint::eq(&BigUint::rem(&big(&key.d), &BigUint::sub(&bq, &one)), &big(&key.dq))
+        && BigUint::eq(&BigUint::rem(&BigUint::mul(&bq, &big(&key.qinv)), &bp), &one);
+    printf("   n = p*q, E*d = 1 mod (p-1)(q-1), and the three shortcut numbers, by the standard library  %s\n",
+        check(key_ok && key.bits == 2048, &mut failures));
+
+    printf("\n3. Locking and unlocking\n");
+    Vec<u64> secret = Vec::new();
+    foreach (i in 0..Vec::len(&key.n)) { Vec::push(&mut secret, Source::limb(&mut os)); }
+    secret[$ - 1] >>= 1;                // below n
+    Vec<u64> locked = Key::public_op(&key, &secret);
+    u64 t2 = monotonic_ns();
+    Vec<u64> by_crt = Key::private_op(&key, &locked);
+    u64 t3 = monotonic_ns();
+    Vec<u64> plain = Key::private_op_plain(&key, &locked);
+    u64 t4 = monotonic_ns();
+    BigUint judge = BigUint::mod_pow(&big(&locked), &big(&key.d), &big(&key.n));
+    printf("   a random number, locked with E and unlocked with d, comes back  %s\n",
+        check(Vec::eq(&by_crt, &secret) && Vec::eq(&plain, &secret), &mut failures));
+    printf("   the standard library's mod_pow gives the same  %s\n", check(BigUint::eq(&judge, &big(&secret)), &mut failures));
+    printf("   unlocking: %d.%d ms directly, %d.%d ms by way of p and q\n", (t4 - t3) / 1000000, (t4 - t3) / 100000 % 10, (t3 - t2) / 1000000,
+        (t3 - t2) / 100000 % 10);
+
+    printf("\n4. Signing\n");
+    str message = "The magic words are squeamish ossifrage.\n";
+    Vec<u8> signature = Key::sign(&key, message);
+    Vec<u8> other = Vec::clone(&signature);
+    other[100] ^= 1;
+    printf("   signature %s... (%d bytes)\n", &to_hex(&signature[0..12]), Vec::len(&signature));
+    printf("   it verifies; a changed message does not; a changed signature does not  %s\n",
+        check(Key::verify(&key, message, &signature) && !Key::verify(&key, "The magic words are squeamish ossifrage!\n", &signature)
+            && !Key::verify(&key, message, &other), &mut failures));
+
+    if (export_to != "")
+    {
+        bool written = Result::is_ok(&write_file(&sprintf("%s/private.pem", &export_to), &Key::private_pem(&key)))
+            && Result::is_ok(&write_file(&sprintf("%s/public.pem", &export_to), &Key::public_pem(&key)))
+            && Result::is_ok(&write_file(&sprintf("%s/message.txt", &export_to), message))
+            && Result::is_ok(&write_bytes(&sprintf("%s/message.sig", &export_to), &signature));
+        printf("\n   private.pem, public.pem, message.txt and message.sig written to %s  %s\n", &export_to, check(written, &mut failures));
+        printf("   ask OpenSSL:  openssl rsa -check -noout -in private.pem\n");
+        printf("                 openssl dgst -sha256 -verify public.pem -signature message.sig message.txt\n");
+    }
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "numbers in limbs"
+{
+    Vec<u64> a = nat_from_decimal("340282366920938463463374607431768211456");       // 2^128
+    assert(Vec::eq(&a, &Vec::from_slice(&[0: u64, 0, 1])) && nat_bits(&a) == 129);
+    assert(nat_to_decimal(&a) == "340282366920938463463374607431768211456" && nat_to_decimal(&[0]) == "0");
+    assert(nat_sub(&mut a, &[1]) == 0 && Vec::eq(&a, &Vec::from_slice(&[0xFFFFFFFFFFFFFFFF: u64, 0xFFFFFFFFFFFFFFFF, 0])));
+    assert(nat_add(&mut a, &[1]) == 0 && a[2] == 1 && nat_double(&mut a) == 0 && a[2] == 2);
+    assert(nat_cmp(&[5, 0, 0], &[5]) == 0 && nat_cmp(&[5], &[4, 1]) < 0 && nat_cmp(&[0, 2], &[9, 1]) > 0);
+    // Against the standard library, on random numbers of random sizes.
+    Rng r = Rng::new(11);
+    foreach (round in 0..300)
+    {
+        Vec<u64> x = Vec::new();
+        Vec<u64> y = Vec::new();
+        foreach (i in 0..1 + Rng::below(&mut r, 9)) { Vec::push(&mut x, Rng::next_u64(&mut r)); }
+        foreach (i in 0..1 + Rng::below(&mut r, 9)) { Vec::push(&mut y, Rng::next_u64(&mut r)); }
+        assert(BigUint::eq(&big(&nat_mul(&x, &y)), &BigUint::mul(&big(&x), &big(&y))));
+        assert(nat_to_decimal(&x) == BigUint::text(&big(&x)));
+        assert(Vec::eq(&nat_from_decimal(&nat_to_decimal(&x)), &x) || x[$ - 1] == 0);
+        u64 small = 1 + Rng::below(&mut r, 1000000007);
+        assert(BigUint::eq(&BigUint::from_u64(nat_rem_small(&x, small)), &BigUint::rem(&big(&x), &BigUint::from_u64(small))));
+        usize shift = narrow<usize>(Rng::below(&mut r, 64 * widen<u64>(Vec::len(&x))));
+        assert(BigUint::eq(&big(&nat_shift_right(&x, shift)), &BigUint::shift_right(&big(&x), shift)));
+        assert(Vec::eq(&nat_from_bytes(&nat_to_bytes(&x, Vec::len(&x) * 8), Vec::len(&x)), &x));
+    }
+}
+
+unittest "Montgomery powers agree with the standard library"
+{
+    Rng r = Rng::new(12);
+    foreach (round in 0..200)
+    {
+        usize k = 1 + narrow<usize>(Rng::below(&mut r, 6));
+        Vec<u64> n = Vec::new();
+        Vec<u64> base = Vec::new();
+        Vec<u64> exp = Vec::new();
+        foreach (i in 0..k)
+        {
+            Vec::push(&mut n, Rng::next_u64(&mut r));
+            Vec::push(&mut base, Rng::next_u64(&mut r));
+        }
+        foreach (i in 0..1 + Rng::below(&mut r, 4)) { Vec::push(&mut exp, Rng::next_u64(&mut r)); }
+        n[0] |= 1;
+        // Small moduli too, down to 3, and exponents down to 0.
+        if (round % 10 == 0) { n[k - 1] = 0; }
+        if (round % 25 == 0) { exp = Vec::from_slice(&[Rng::below(&mut r, 3)]); }
+        if (k == 1 && n[0] < 3) { n[0] = 3; }
+        Mont m = Mont::new(&n);
+        usize limbs = Vec::len(&m.n);
+        // The base, brought below n by the standard library.
+        BigUint reduced = BigUint::rem(&big(&base), &big(&n));
+        Vec<u64> b = nat_from_bytes(&BigUint::to_bytes_be(&reduced), limbs);
+        assert(BigUint::eq(&big(&mod_pow(&m, &b, &exp)), &BigUint::mod_pow(&reduced, &big(&exp), &big(&n))));
+        assert(Vec::eq(&Mont::leave(&m, &Mont::enter(&m, &b)), &b));
+    }
+}
+
+unittest "primes"
+{
+    Source s = Source { .from_os = false, .rng = Rng::new(13) };
+    // Every number below 20,000, against the sieve.
+    Vec<u64> sieve = primes_below(20000);
+    usize next = 0;
+    foreach (n in 0: u64..20000)
+    {
+        bool want = next < Vec::len(&sieve) && sieve[next] == n;
+        if (want) { next += 1; }
+        assert(is_prime_u64(n) == want && is_prime(&[n], 16, &mut s) == want, "%d", n);
+    }
+    // The two implementations agree on random 64-bit numbers, and on products of two primes.
+    Rng r = Rng::new(14);
+    usize found = 0;
+    foreach (round in 0..3000)
+    {
+        u64 n = Rng::next_u64(&mut r) | 1;
+        bool prime = is_prime_u64(n);
+        if (prime) { found += 1; }
+        assert(is_prime(&[n], 16, &mut s) == prime);
+    }
+    assert(found > 100 && found < 220);         // one odd 64-bit number in about 22 is prime
+    assert(is_prime_u64(18446744073709551557) && !is_prime_u64(18446744073709551556) && !is_prime_u64(4294967291 * 4294967279));
+    assert(!is_prime(&nat_mul(&[18446744073709551557], &[18446744073709551533]), 16, &mut s));
+    assert(is_prime(&mersenne(89), 16, &mut s) && !is_prime(&mersenne(91), 16, &mut s) && is_prime(&mersenne(607), 8, &mut s));
+}
+
+unittest "a small key, a fixed key and the padding"
+{
+    // The primes 2^64 - 59 and 2^64 - 83: a 128-bit key (too small to pad a SHA-256 signature into).
+    Key k = Key::from_primes(&[18446744073709551557], &[18446744073709551533]);
+    assert(k.bits == 128);
+    Rng r = Rng::new(15);
+    foreach (round in 0..200)
+    {
+        Vec<u64> m = Vec::from_slice(&[Rng::next_u64(&mut r), Rng::next_u64(&mut r) >> 1]);
+        Vec<u64> c = Key::public_op(&k, &m);
+        assert(Vec::eq(&Key::private_op(&k, &c), &m) && Vec::eq(&Key::private_op_plain(&k, &c), &m));
+        assert(Vec::eq(&Key::public_op(&k, &Key::private_op(&k, &m)), &m));
+    }
+    // A generated 512-bit key from a fixed seed: signatures verify, and only for what was signed.
+    Source s = Source { .from_os = false, .rng = Rng::new(16) };
+    usize tested = 0;
+    Key key = Key::generate(512, &mut s, &mut tested);
+    assert(key.bits == 512 && tested >= 2);
+    Vec<u8> signature = Key::sign(&key, "attack at dawn");
+    assert(Vec::len(&signature) == 64 && Key::verify(&key, "attack at dawn", &signature));
+    assert(!Key::verify(&key, "attack at dusk", &signature) && !Key::verify(&key, "attack at dawn", &signature[0..63]));
+    Vec<u8> block = signing_block("attack at dawn", 64);
+    assert(Vec::len(&block) == 64 && block[0] == 0 && block[1] == 1 && block[2] == 0xFF && block[11] == 0xFF && block[12] == 0
+        && block[13] == 0x30);
+    assert(Vec::eq(&Vec::from_slice(&block[32..64]), &Vec::from_slice(&sha256(StringView::as_bytes("attack at dawn")))));
+    // DER lengths in all three forms.
+    assert(Vec::len(&der(4, &Vec::filled(127, 0: u8))) == 129 && Vec::len(&der(4, &Vec::filled(128, 0: u8))) == 131
+        && Vec::len(&der(4, &Vec::filled(256, 0: u8))) == 260);
+    assert(Vec::eq(&der_integer(&[128]), &Vec::from_slice(&[2: u8, 2, 0, 128])) && Vec::eq(&der_integer(&[0]), &Vec::from_slice(&[2: u8, 1, 0])));
+}

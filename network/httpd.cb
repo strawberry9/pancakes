@@ -1,0 +1,793 @@
+// httpd.cb -- a static file web server, written on bare TCP sockets.
+//
+// The HTTP/1.1 here is the program's own: it reads request lines and
+// headers, keeps connections alive, and answers GET and HEAD with
+//
+//   - files, streamed in pieces so a large one never sits in memory,
+//   - byte ranges (206), so downloads resume and video seeks,
+//   - 304 Not Modified, by ETag or by date,
+//   - a directory listing, or the directory's index.html,
+//   - and a refusal for any path that would leave the directory served,
+//     whether by `..`, by percent-encoding, or through a symbolic link.
+//
+// Each connection has its own thread; the threads share the settings
+// and a few atomic counters through one Arc. Ctrl-C stops accepting,
+// lets the requests in progress finish, and prints the totals.
+//
+//     cobc -o httpd httpd.cb
+//     ./httpd                         serve the current directory at http://127.0.0.1:8080/
+//     ./httpd -d ~/site -p 9000       another directory and port
+//     ./httpd -b 0.0.0.0              reachable from other machines
+//     ./httpd --no-listing -q         no directory listings; no access log
+//     cobc --unittest --run httpd.cb
+
+import std;
+
+const usize MAX_LINE = 8192;
+const usize MAX_HEADERS = 100;
+const usize MAX_CONNECTIONS = 256;
+const u64 IDLE_MS = 10000;
+
+struct Shared
+{
+    String root;                // canonical: absolute, links followed
+    bool listing;
+    bool quiet;
+    AtomicBool stop;
+    Atomic<u64> requests;
+    Atomic<u64> bytes;
+    mutex<u64> log;             // holds the count of lines written; taken to write one
+}
+
+struct Req
+{
+    String method;
+    String target;
+    bool http11;
+    Vec<Header> headers;
+}
+
+// What became of a request, for the log.
+struct Served
+{
+    u16 status;
+    u64 bytes;
+}
+
+fn mime_type(StringView path) : str
+{
+    String ext = StringView::to_ascii_lower(&Option::unwrap_or(path_extension(path), String::new()));
+    StringView e = &ext;
+    match (e)
+    {
+        "html"  : "text/html; charset=utf-8",
+        "htm"   : "text/html; charset=utf-8",
+        "css"   : "text/css; charset=utf-8",
+        "js"    : "text/javascript; charset=utf-8",
+        "mjs"   : "text/javascript; charset=utf-8",
+        "json"  : "application/json",
+        "txt"   : "text/plain; charset=utf-8",
+        "md"    : "text/plain; charset=utf-8",
+        "cb"    : "text/plain; charset=utf-8",
+        "c"     : "text/plain; charset=utf-8",
+        "h"     : "text/plain; charset=utf-8",
+        "xml"   : "application/xml",
+        "csv"   : "text/csv; charset=utf-8",
+        "svg"   : "image/svg+xml",
+        "png"   : "image/png",
+        "jpg"   : "image/jpeg",
+        "jpeg"  : "image/jpeg",
+        "gif"   : "image/gif",
+        "webp"  : "image/webp",
+        "ico"   : "image/x-icon",
+        "pdf"   : "application/pdf",
+        "wasm"  : "application/wasm",
+        "zip"   : "application/zip",
+        "gz"    : "application/gzip",
+        "mp3"   : "audio/mpeg",
+        "mp4"   : "video/mp4",
+        "webm"  : "video/webm",
+        "woff2" : "font/woff2",
+        _       : "application/octet-stream",
+    }
+}
+
+fn html_escape(StringView text) : String
+{
+    // Bytes above 127 are parts of UTF-8 characters, so the text is
+    // copied in whole runs between the characters that are escaped.
+    String result = String::new();
+    usize from = 0;
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    foreach (i, b in bytes)
+    {
+        str repl = match (*b)
+        {
+            b'<' : "&lt;",
+            b'>' : "&gt;",
+            b'&' : "&amp;",
+            b'"' : "&quot;",
+            _    : "",
+        };
+        if (str_len(repl) > 0)
+        {
+            String::append(&mut result, &text[from..i]);
+            String::append(&mut result, repl);
+            from = i + 1;
+        }
+    }
+    String::append(&mut result, &text[from..$]);
+    result
+}
+
+// --------------------------------------------------------------- requests
+
+// Reads one request's head. `Ok(None)`: the client has gone, or said
+// nothing for too long. `Err(status)`: what it sent is not a request
+// this server takes.
+fn read_request(ref<TcpStream, exclusive> s) : Result<Option<Req>, u16>
+{
+    String line = String::new();
+    // A blank line or two before a request is allowed (RFC 9112 §2.2).
+    foreach (attempt in 0..3)
+    {
+        match (TcpStream::read_line(s))
+        {
+            Ok(Some(l))     : line = l,
+            Ok(None)        : { return Ok(None); },
+            Err(NotUtf8(_)) : { return Err(400); },
+            Err(_)          : { return Ok(None); },
+        }
+        if (StringView::len(&line) > 0) { break; }
+    }
+    if (StringView::len(&line) > MAX_LINE) { return Err(414); }
+    Vec<StringView> parts = StringView::split(&line, " ");
+    if (Vec::len(&parts) != 3) { return Err(400); }
+    bool http11 = parts[2] == "HTTP/1.1";
+    if (!http11 && parts[2] != "HTTP/1.0")
+    {
+        return Err(if (StringView::starts_with(parts[2], "HTTP/")) { 505 } else { 400 });
+    }
+    Req req = Req {
+        .method = String::copy(parts[0]),
+        .target = String::copy(parts[1]),
+        .http11 = http11,
+        .headers = Vec::new(),
+    };
+    while (true)
+    {
+        String h = match (TcpStream::read_line(s))
+        {
+            Ok(Some(l))     : l,
+            Ok(None)        : { return Ok(None); },
+            Err(NotUtf8(_)) : { return Err(400); },
+            Err(_)          : { return Ok(None); },
+        };
+        if (StringView::len(&h) == 0) { break; }
+        if (StringView::len(&h) > MAX_LINE || Vec::len(&req.headers) >= MAX_HEADERS) { return Err(431); }
+        match (StringView::find(&h, ":"))
+        {
+            Some(colon) : Vec::push(&mut req.headers, Header::new(&h[0..colon], StringView::trim(&h[colon + 1..$]))),
+            None        : { return Err(400); },
+        }
+    }
+    // A body is read and thrown away, so the next request starts where
+    // it should; GET and HEAD have no use for one.
+    if (Option::is_some(&find_header(&req.headers, "Transfer-Encoding"))) { return Err(501); }
+    if (Some(text) = find_header(&req.headers, "Content-Length"))
+    {
+        match (StringView::parse<usize>(text))
+        {
+            Ok(n)  :
+            {
+                if (n > 1048576) { return Err(413); }
+                Vec<u8> body = Vec::new();
+                if (Err(_) = TcpStream::read_exact(s, &mut body, n)) { return Ok(None); }
+            },
+            Err(_) : { return Err(400); },
+        }
+    }
+    Ok(Some(req))
+}
+
+// The file a request's target names, inside the root, or the status
+// that refuses it. The target is decoded first and its `.` and `..`
+// resolved as text; then the file system is asked where the path really
+// leads, and that must still be under the root.
+fn locate(StringView root, StringView target) : Result<String, u16>
+{
+    StringView path = target;
+    if (Some(q) = StringView::find(path, "?")) { path = &path[0..q]; }
+    if (!StringView::starts_with(path, "/")) { return Err(400); }
+    Vec<u8> raw = match (percent_decode(path))
+    {
+        Some(b) : b,
+        None    : { return Err(400); },
+    };
+    if (Vec::contains(&raw, 0)) { return Err(400); }
+    String decoded = match (String::from_utf8(raw))
+    {
+        Ok(t)  : t,
+        Err(_) : { return Err(400); },
+    };
+    Vec<StringView> kept = Vec::new();
+    foreach (part in StringView::split(&decoded, "/"))
+    {
+        if (part == "" || part == ".") { continue; }
+        if (part == "..")
+        {
+            if (Option::is_none(&Vec::pop(&mut kept))) { return Err(403); }
+            continue;
+        }
+        Vec::push(&mut kept, part);
+    }
+    String full = String::copy(root);
+    foreach (part in &kept) { String::appendf(&mut full, "/%s", *part); }
+    match (path_canonical(&full))
+    {
+        Ok(real)          :
+        {
+            bool inside = real == root
+                || (StringView::starts_with(&real, root) && StringView::as_bytes(&real)[StringView::len(root)] == b'/');
+            if (inside) { Ok(real) } else { Err(403) }
+        },
+        Err(NotFound)     : Err(404),
+        Err(NotDirectory) : Err(404),
+        Err(_)            : Err(403),
+    }
+}
+
+struct Range
+{
+    u64 first;
+    u64 last;       // inclusive
+}
+
+// One `bytes=` range of a file of `len` bytes. `Ok(None)`: no usable
+// Range header, serve the whole file. `Err(())`: a range that lies
+// outside the file (416).
+fn parse_range(StringView text, u64 len) : Result<Option<Range>, void>
+{
+    StringView spec = match (StringView::strip_prefix(StringView::trim(text), "bytes="))
+    {
+        Some(rest) : rest,
+        None       : { return Ok(None); },
+    };
+    if (StringView::contains(spec, ",")) { return Ok(None); }       // several ranges: not offered
+    usize dash = match (StringView::find(spec, "-"))
+    {
+        Some(d) : d,
+        None    : { return Ok(None); },
+    };
+    StringView a = StringView::trim(&spec[0..dash]);
+    StringView b = StringView::trim(&spec[dash + 1..$]);
+    if (StringView::len(a) == 0)
+    {
+        // "-N": the last N bytes.
+        match (StringView::parse<u64>(b))
+        {
+            Ok(n)  :
+            {
+                if (n == 0 || len == 0) { return Err(()); }
+                return Ok(Some(Range { .first = len - min(n, len), .last = len - 1 }));
+            },
+            Err(_) : { return Ok(None); },
+        }
+    }
+    u64 first = match (StringView::parse<u64>(a))
+    {
+        Ok(n)  : n,
+        Err(_) : { return Ok(None); },
+    };
+    if (first >= len) { return Err(()); }
+    u64 last = len - 1;
+    if (StringView::len(b) > 0)
+    {
+        match (StringView::parse<u64>(b))
+        {
+            Ok(n)  : last = min(n, len - 1),
+            Err(_) : { return Ok(None); },
+        }
+        if (last < first) { return Ok(None); }
+    }
+    Ok(Some(Range { .first = first, .last = last }))
+}
+
+// -------------------------------------------------------------- responses
+
+fn head_text(u16 status, bool keep, StringView more, u64 length) : String
+{
+    String h = sprintf("HTTP/1.1 %d %s\r\n", status, reason_phrase(status));
+    String::appendf(&mut h, "Date: %s\r\nServer: cobalt-httpd\r\n", &DateTime::to_http_date(&DateTime::now()));
+    String::appendf(&mut h, "Connection: %s\r\n", if (keep) { "keep-alive" } else { "close" });
+    String::append(&mut h, more);
+    String::appendf(&mut h, "Content-Length: %d\r\n\r\n", length);
+    h
+}
+
+fn send_page(ref<TcpStream, exclusive> s, u16 status, bool keep, bool body_wanted, StringView more, StringView page) : Served
+{
+    String h = head_text(status, keep, more, widen<u64>(StringView::len(page)));
+    if (body_wanted) { String::append(&mut h, page); }
+    _ = TcpStream::write_text(s, &h);
+    Served { .status = status, .bytes = if (body_wanted) { widen<u64>(StringView::len(page)) } else { 0 } }
+}
+
+fn send_error(ref<TcpStream, exclusive> s, u16 status, bool keep, bool body_wanted, StringView more) : Served
+{
+    String page = sprintf("<!doctype html><title>%d %s</title><h1>%d %s</h1>\n", status, reason_phrase(status), status,
+        reason_phrase(status));
+    String headers = sprintf("Content-Type: text/html; charset=utf-8\r\n%s", more);
+    send_page(s, status, keep, body_wanted, &headers, &page)
+}
+
+fn size_text(u64 n) : String
+{
+    if (n < 1024) { return sprintf("%d B", n); }
+    f64 x = to_float<f64>(n) / 1024.0;
+    foreach (unit in ["KiB", "MiB", "GiB"])
+    {
+        if (x < 1024.0 || unit == "GiB") { return sprintf("%.1f %s", x, unit); }
+        x /= 1024.0;
+    }
+    String::new()
+}
+
+// The page for a directory with no index.html: its entries, directories
+// first, each with its size and date.
+fn listing_page(StringView dir, StringView shown) : Result<String, u16>
+{
+    Vec<String> names = match (list_dir(dir))
+    {
+        Ok(n)  : n,
+        Err(_) : { return Err(403); },
+    };
+    String title = html_escape(shown);
+    String page = sprintf("<!doctype html><meta charset=utf-8><title>Index of %s</title>\n", &title);
+    String::append(&mut page, "<style>body{font:15px/1.5 system-ui,sans-serif;margin:2em auto;max-width:52em;padding:0 1em}");
+    String::append(&mut page, "table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.15em .8em .15em 0}");
+    String::append(&mut page, "td.n,th.n{text-align:right;white-space:nowrap}a{text-decoration:none}a:hover{text-decoration:underline}");
+    String::append(&mut page, "tr:hover{background:#8881}</style>\n");
+    String::appendf(&mut page, "<h1>Index of %s</h1>\n<table><tr><th>Name<th class=n>Size<th class=n>Modified (UTC)</tr>\n", &title);
+    if (shown != "/") { String::append(&mut page, "<tr><td><a href=\"../\">../</a><td><td></tr>\n"); }
+    foreach (pass in 0..2)
+    {
+        foreach (name in &names)
+        {
+            if (StringView::starts_with(name, ".")) { continue; }
+            FileInfo info = match (file_info(&path_join(dir, name)))
+            {
+                Ok(i)  : i,
+                Err(_) : { continue; },
+            };
+            bool is_dir = match (info.kind) { Dir : true, _ : false };
+            if (is_dir != (pass == 0)) { continue; }
+            String href = percent_encode(StringView::as_bytes(name));
+            String when = DateTime::to_iso(&DateTime::from_unix(info.modified_unix));
+            String size = if (is_dir) { String::new() } else { size_text(info.len) };
+            String::appendf(&mut page, "<tr><td><a href=\"%s%s\">%s%s</a><td class=n>%s<td class=n>%s</tr>\n", &href,
+                if (is_dir) { "/" } else { "" }, &html_escape(name), if (is_dir) { "/" } else { "" }, &size,
+                &StringView::replace(&when[0..16], "T", " "));
+        }
+    }
+    String::append(&mut page, "</table>\n");
+    Ok(page)
+}
+
+fn send_file(ref<TcpStream, exclusive> s, ref<Req, shared> req, StringView path, ref<FileInfo, shared> info, bool keep) : Served
+{
+    bool body_wanted = req.method != "HEAD";
+    u64 len = info.len;
+    String etag = sprintf("\"%x-%x\"", info.modified_unix, len);
+    DateTime modified = DateTime::from_unix(info.modified_unix);
+    String common = sprintf("Last-Modified: %s\r\nETag: %s\r\nAccept-Ranges: bytes\r\n", &DateTime::to_http_date(&modified), &etag);
+
+    // Unchanged since the client's copy? The ETag decides when it is sent; else the date.
+    bool fresh = false;
+    if (Some(tag) = Req::find(req, "If-None-Match"))
+    {
+        fresh = tag == "*" || StringView::contains(tag, &etag);
+    }
+    else if (Some(since) = Req::find(req, "If-Modified-Since"))
+    {
+        if (Ok(t) = DateTime::from_http_date(since)) { fresh = info.modified_unix <= DateTime::to_unix(&t); }
+    }
+    if (fresh)
+    {
+        _ = TcpStream::write_text(s, &head_text(304, keep, &common, 0));
+        return Served { .status = 304, .bytes = 0 };
+    }
+
+    u64 first = 0;
+    u64 count = len;
+    u16 status = 200;
+    String headers = sprintf("Content-Type: %s\r\n%s", mime_type(path), &common);
+    if (Some(text) = Req::find(req, "Range"))
+    {
+        match (parse_range(text, len))
+        {
+            Ok(Some(r)) :
+            {
+                first = r.first;
+                count = r.last - r.first + 1;
+                status = 206;
+                String::appendf(&mut headers, "Content-Range: bytes %d-%d/%d\r\n", r.first, r.last, len);
+            },
+            Ok(None)    : {},
+            Err(_)      : { return send_error(s, 416, keep, body_wanted, &sprintf("Content-Range: bytes */%d\r\n", len)); },
+        }
+    }
+    File f = match (File::open(path))
+    {
+        Ok(f)  : f,
+        Err(_) : { return send_error(s, 403, keep, body_wanted, ""); },
+    };
+    if (Err(_) = TcpStream::write_text(s, &head_text(status, keep, &headers, count))) { return Served { .status = status, .bytes = 0 }; }
+    if (!body_wanted) { return Served { .status = status, .bytes = 0 }; }
+    if (first > 0)
+    {
+        if (Err(_) = File::seek(&mut f, first)) { return Served { .status = status, .bytes = 0 }; }
+    }
+    // The body goes out in pieces of at most 64 KiB.
+    u64 sent = 0;
+    Vec<u8> piece = Vec::new();
+    while (sent < count)
+    {
+        Vec::clear(&mut piece);
+        usize want = narrow<usize>(min(count - sent, 65536));
+        match (File::read(&mut f, &mut piece, want))
+        {
+            Ok(n)  :
+            {
+                if (n == 0) { break; }      // the file shrank under us
+                if (Err(_) = TcpStream::write(s, &piece)) { break; }
+                sent += widen<u64>(n);
+            },
+            Err(_) : { break; },
+        }
+    }
+    Served { .status = status, .bytes = sent }
+}
+
+fn Req::find(ref<Req, shared> r, StringView name) : Option<StringView> from r
+{
+    find_header(&r.headers, name)
+}
+
+// Answers one request. `keep` says whether the connection stays open
+// afterwards; a response that could not be sent whole closes it.
+fn respond(ref<TcpStream, exclusive> s, ref<Shared, shared> sh, ref<Req, shared> req, bool keep) : Served
+{
+    bool body_wanted = req.method != "HEAD";
+    if (req.method != "GET" && req.method != "HEAD")
+    {
+        return send_error(s, 405, keep, true, "Allow: GET, HEAD\r\n");
+    }
+    String path = match (locate(&sh.root, &req.target))
+    {
+        Ok(p)       : p,
+        Err(status) : { return send_error(s, status, keep, body_wanted, ""); },
+    };
+    FileInfo info = match (file_info(&path))
+    {
+        Ok(i)  : i,
+        Err(_) : { return send_error(s, 404, keep, body_wanted, ""); },
+    };
+    match (info.kind)
+    {
+        File(_) : send_file(s, req, &path, &info, keep),
+        Dir     :
+        {
+            // A directory's address ends with `/`, or relative links in it would point one level up.
+            StringView shown = &req.target;
+            String query = String::new();
+            if (Some(q) = StringView::find(shown, "?"))
+            {
+                query = String::copy(&shown[q..$]);
+                shown = &shown[0..q];
+            }
+            if (!StringView::ends_with(shown, "/"))
+            {
+                return send_error(s, 301, keep, body_wanted, &sprintf("Location: %s/%s\r\n", shown, &query));
+            }
+            String index = path_join(&path, "index.html");
+            if (Ok(index_info) = file_info(&index))
+            {
+                if (File(_) = index_info.kind) { return send_file(s, req, &index, &index_info, keep); }
+            }
+            if (!sh.listing) { return send_error(s, 403, keep, body_wanted, ""); }
+            String decoded = match (percent_decode(shown))
+            {
+                Some(bytes) : Result::unwrap_or(String::from_utf8(bytes), String::copy(shown)),
+                None        : String::copy(shown),
+            };
+            match (listing_page(&path, &decoded))
+            {
+                Ok(page)    : send_page(s, 200, keep, body_wanted, "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\n", &page),
+                Err(status) : send_error(s, status, keep, body_wanted, ""),
+            }
+        },
+        Other   : send_error(s, 403, keep, body_wanted, ""),
+    }
+}
+
+fn log_line(ref<Shared, shared> sh, StringView peer, StringView what, ref<Served, shared> served, u64 micros)
+{
+    _ = Atomic::fetch_add(&sh.requests, 1);
+    _ = Atomic::fetch_add(&sh.bytes, served.bytes);
+    if (sh.quiet) { return; }
+    guard<u64> lines = lock(&sh.log);
+    *lines += 1;
+    String now = DateTime::to_iso_local(&DateTime::now());
+    printf("%s  %-15s  %d  %8d B  %4d.%d ms  %s\n", &now[11..19], peer, served.status, served.bytes, micros / 1000,
+        micros % 1000 / 100, what);
+    flush_stdout();
+}
+
+// One client's connection: requests answered in turn until it closes,
+// asks to close, or says nothing for IDLE_MS.
+fn connection(TcpStream s, Arc<Shared> shared)
+{
+    ref<Shared, shared> sh = Arc::get(&shared);
+    TcpStream::set_read_timeout_ms(&mut s, IDLE_MS);
+    TcpStream::set_write_timeout_ms(&mut s, 30000);
+    TcpStream::set_nodelay(&mut s, true);
+    String peer = IpAddr::text(&TcpStream::peer_addr(&s).ip);
+    while (!AtomicBool::load(&sh.stop))
+    {
+        match (read_request(&mut s))
+        {
+            Ok(Some(req)) :
+            {
+                u64 start = monotonic_ns();
+                String wish = StringView::to_ascii_lower(Option::unwrap_or(Req::find(&req, "Connection"), ""));
+                bool keep = if (req.http11) { wish != "close" } else { wish == "keep-alive" };
+                Served served = respond(&mut s, sh, &req, keep);
+                log_line(sh, &peer, &sprintf("%s %s", &req.method, &req.target), &served, (monotonic_ns() - start) / 1000);
+                if (!keep) { break; }
+            },
+            Ok(None)      : { break; },
+            Err(status)   :
+            {
+                Served served = send_error(&mut s, status, false, true, "");
+                log_line(sh, &peer, "(a request that could not be read)", &served, 0);
+                break;
+            },
+        }
+    }
+    _ = TcpStream::shutdown_write(&mut s);
+}
+
+// Accepts connections until `stop` is set, a thread for each; threads
+// that have finished are collected as the loop goes round.
+fn accept_loop(TcpListener l, Arc<Shared> shared)
+{
+    TcpListener::set_accept_timeout_ms(&mut l, 200);
+    Vec<handle<void>> threads = Vec::new();
+    while (!AtomicBool::load(&Arc::get(&shared).stop))
+    {
+        if (interrupt_requested()) { AtomicBool::store(&Arc::get(&shared).stop, true); }
+        usize i = Vec::len(&threads);
+        while (i > 0)
+        {
+            i -= 1;
+            if (is_finished(&threads[i])) { join(Vec::swap_remove(&mut threads, i)); }
+        }
+        match (TcpListener::accept(&mut l))
+        {
+            Ok(s)  :
+            {
+                if (Vec::len(&threads) >= MAX_CONNECTIONS)
+                {
+                    _ = send_error(&mut s, 503, false, true, "Retry-After: 1\r\n");
+                    continue;
+                }
+                Vec::push(&mut threads, spawn(connection, s, Arc::clone(&shared)));
+            },
+            Err(_) : {},
+        }
+    }
+    while (Some(h) = Vec::pop(&mut threads)) { join(h); }
+}
+
+fn new_shared(String root, bool listing, bool quiet) : Arc<Shared>
+{
+    Arc::new(Shared {
+        .root = root,
+        .listing = listing,
+        .quiet = quiet,
+        .stop = AtomicBool::new(false),
+        .requests = Atomic::new(0),
+        .bytes = Atomic::new(0),
+        .log = Mutex::new(0),
+    })
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("httpd [options]"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String dir = Option::unwrap_or(Args::option(&mut a, "dir", "d", "PATH", "the directory to serve (default: the current one)"), ".");
+    String port_text = Option::unwrap_or(Args::option(&mut a, "port", "p", "PORT", "the port to listen on (default 8080)"), "8080");
+    String bind = Option::unwrap_or(Args::option(&mut a, "bind", "b", "ADDR", "the address to listen on (default 127.0.0.1)"), "127.0.0.1");
+    bool no_listing = Args::flag(&mut a, "no-listing", "", "answer 403 for a directory without an index.html");
+    bool quiet = Args::flag(&mut a, "quiet", "q", "do not log requests");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) > 0)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    u16 port = match (StringView::parse<u16>(&port_text))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &port_text)); },
+    };
+    IpAddr ip = match (IpAddr::parse(&bind))
+    {
+        Ok(ip) : ip,
+        Err(_) : { return Err(sprintf("`%s` is not an IP address", &bind)); },
+    };
+    String root = match (path_canonical(&dir))
+    {
+        Ok(r)  : r,
+        Err(e) : { return Err(sprintf("%s: %s", &dir, FileError::text(&e))); },
+    };
+    TcpListener l = match (TcpListener::bind(SocketAddr::new(ip, port)))
+    {
+        Ok(l)  : l,
+        Err(e) : { return Err(sprintf("cannot listen at %s:%d: %s", &bind, port, NetError::text(&e))); },
+    };
+    printf("serving %s at http://%s/  (Ctrl-C stops)\n", &root, &SocketAddr::text(&TcpListener::local_addr(&l)));
+    flush_stdout();
+    Arc<Shared> shared = new_shared(root, !no_listing, quiet);
+    watch_interrupts();
+    u64 start = monotonic_ns();
+    accept_loop(l, Arc::clone(&shared));
+    ref<Shared, shared> sh = Arc::get(&shared);
+    printf("\nstopped: %d requests, %s sent, up %d s\n", Atomic::load(&sh.requests), &size_text(Atomic::load(&sh.bytes)),
+        (monotonic_ns() - start) / 1000000000);
+    Ok(0)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("httpd: %s\n", &e);
+            1
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "ranges"
+{
+    Range r = Option::unwrap(Result::unwrap(parse_range("bytes=0-99", 1000)));
+    assert(r.first == 0 && r.last == 99);
+    r = Option::unwrap(Result::unwrap(parse_range("bytes=900-", 1000)));
+    assert(r.first == 900 && r.last == 999);
+    r = Option::unwrap(Result::unwrap(parse_range("bytes=-10", 1000)));
+    assert(r.first == 990 && r.last == 999);
+    r = Option::unwrap(Result::unwrap(parse_range("bytes=500-5000", 1000)));
+    assert(r.first == 500 && r.last == 999);
+    r = Option::unwrap(Result::unwrap(parse_range("bytes=-5000", 1000)));
+    assert(r.first == 0 && r.last == 999);
+    assert(Result::is_err(&parse_range("bytes=1000-", 1000)));
+    assert(Result::is_err(&parse_range("bytes=-0", 1000)));
+    assert(Option::is_none(&Result::unwrap(parse_range("bytes=0-1,5-6", 1000))));
+    assert(Option::is_none(&Result::unwrap(parse_range("lines=1-2", 1000))));
+    assert(Option::is_none(&Result::unwrap(parse_range("bytes=9-2", 1000))));
+}
+
+unittest "html is escaped without breaking characters"
+{
+    assert(html_escape("a<b>&\"ü\"") == "a&lt;b&gt;&amp;&quot;ü&quot;");
+    assert(mime_type("/x/Photo.JPG") == "image/jpeg" && mime_type("Makefile") == "application/octet-stream");
+}
+
+// One raw exchange: send `request`, read until the server closes.
+fn raw(SocketAddr at, StringView request) : String
+{
+    TcpStream s = Result::unwrap(TcpStream::connect(at));
+    Result::unwrap(TcpStream::write_text(&mut s, request));
+    Vec<u8> got = Vec::new();
+    while (Ok(n) = TcpStream::read(&mut s, &mut got, 65536))
+    {
+        if (n == 0) { break; }
+    }
+    // Latin-1 would do; the test files are ASCII.
+    Result::unwrap(String::from_utf8(got))
+}
+
+unittest "the server, end to end over the loopback"
+{
+    String dir = Result::unwrap(make_temp_dir("httpd-test-"));
+    String outside = Result::unwrap(make_temp_dir("httpd-outside-"));
+    Result::unwrap(write_file(&path_join(&outside, "secret.txt"), "secret"));
+    Result::unwrap(write_file(&path_join(&dir, "hello.txt"), "0123456789abcdefghij"));
+    Result::unwrap(make_dir(&path_join(&dir, "sub dir")));
+    Result::unwrap(write_file(&path_join(&dir, "sub dir/index.html"), "<p>index</p>"));
+    Result::unwrap(make_dir(&path_join(&dir, "plain")));
+    Result::unwrap(write_file(&path_join(&dir, "plain/a<b>.txt"), "x"));
+    // A file of a few MiB, to be sure pieces are joined in order.
+    Vec<u8> big = Vec::new();
+    Rng rng = Rng::new(1);
+    foreach (i in 0..3000000) { Vec::push(&mut big, narrow_wrapping<u8>(Rng::next_u64(&mut rng))); }
+    Result::unwrap(write_bytes(&path_join(&dir, "big.bin"), &big));
+
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr at = TcpListener::local_addr(&l);
+    Arc<Shared> shared = new_shared(Result::unwrap(path_canonical(&dir)), true, true);
+    handle<void> server = spawn(accept_loop, l, Arc::clone(&shared));
+    String base = sprintf("http://%s", &SocketAddr::text(&at));
+
+    // The standard library's client is the independent judge here.
+    Response r = Result::unwrap(http_get(&sprintf("%s/hello.txt", &base)));
+    assert(r.status == 200 && Result::unwrap(Response::text(&r)) == "0123456789abcdefghij");
+    assert(Option::unwrap(Response::header(&r, "Content-Type")) == "text/plain; charset=utf-8");
+    r = Result::unwrap(http_get(&sprintf("%s/big.bin", &base)));
+    assert(r.status == 200 && Vec::eq(&r.body, &big));
+    r = Result::unwrap(http_get(&sprintf("%s/sub%%20dir", &base)));          // redirected to the directory, then its index
+    assert(r.status == 200 && Result::unwrap(Response::text(&r)) == "<p>index</p>");
+    r = Result::unwrap(http_get(&sprintf("%s/plain/", &base)));
+    String listing = Result::unwrap(Response::text(&r));
+    assert(StringView::contains(&listing, "<a href=\"a%3Cb%3E.txt\">a&lt;b&gt;.txt</a>"));
+    r = Result::unwrap(http_get(&sprintf("%s/nothing-here", &base)));
+    assert(r.status == 404);
+
+    // Ranges, conditions and refusals, with the requests written by hand.
+    String got = raw(at, "GET /hello.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=5-9\r\nConnection: close\r\n\r\n");
+    assert(StringView::starts_with(&got, "HTTP/1.1 206 ") && StringView::contains(&got, "Content-Range: bytes 5-9/20\r\n"));
+    assert(StringView::ends_with(&got, "\r\n\r\n56789"));
+    got = raw(at, "GET /hello.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=50-\r\nConnection: close\r\n\r\n");
+    assert(StringView::starts_with(&got, "HTTP/1.1 416 ") && StringView::contains(&got, "Content-Range: bytes */20\r\n"));
+    got = raw(at, "HEAD /hello.txt HTTP/1.0\r\n\r\n");
+    assert(StringView::starts_with(&got, "HTTP/1.1 200 ") && StringView::contains(&got, "Content-Length: 20\r\n"));
+    assert(StringView::ends_with(&got, "\r\n\r\n"));
+    usize tag_at = Option::unwrap(StringView::find(&got, "ETag: ")) + 6;
+    usize tag_end = tag_at + Option::unwrap(StringView::find(&got[tag_at..$], "\r\n"));
+    got = raw(at, &sprintf("GET /hello.txt HTTP/1.1\r\nHost: t\r\nIf-None-Match: %s\r\nConnection: close\r\n\r\n", &got[tag_at..tag_end]));
+    assert(StringView::starts_with(&got, "HTTP/1.1 304 "));
+    got = raw(at, "GET /hello.txt HTTP/1.1\r\nHost: t\r\nIf-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\nConnection: close\r\n\r\n");
+    assert(StringView::starts_with(&got, "HTTP/1.1 304 "));
+
+    // Three requests on one connection: two answered, the third closes it.
+    got = raw(at, "GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\nHEAD /big.bin HTTP/1.1\r\nHost: t\r\n\r\nGET /hello.txt HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert(Vec::len(&StringView::split(&got, "HTTP/1.1 200 OK")) == 4);
+
+    // Ways out of the directory, all shut.
+    Result::unwrap(write_file(&path_join(&dir, "note"), "n"));
+    assert(StringView::starts_with(&raw(at, "GET /../note HTTP/1.0\r\n\r\n"), "HTTP/1.1 403 "));
+    assert(StringView::starts_with(&raw(at, "GET /plain/../../note HTTP/1.0\r\n\r\n"), "HTTP/1.1 403 "));
+    assert(StringView::starts_with(&raw(at, "GET /%2e%2e/%2e%2e/etc/passwd HTTP/1.0\r\n\r\n"), "HTTP/1.1 403 "));
+    assert(StringView::starts_with(&raw(at, "GET /plain/../note HTTP/1.0\r\n\r\n"), "HTTP/1.1 200 "));      // stays inside: fine
+    assert(StringView::starts_with(&raw(at, "GET /hello.txt%00.html HTTP/1.0\r\n\r\n"), "HTTP/1.1 400 "));
+    assert(StringView::starts_with(&raw(at, "GET hello.txt HTTP/1.0\r\n\r\n"), "HTTP/1.1 400 "));
+    assert(StringView::starts_with(&raw(at, "POST /hello.txt HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc"), "HTTP/1.1 405 "));
+    assert(StringView::starts_with(&raw(at, "GET /hello.txt HTTP/2.0\r\n\r\n"), "HTTP/1.1 505 "));
+    assert(StringView::starts_with(&raw(at, "garbage\r\n\r\n"), "HTTP/1.1 400 "));
+    // A symbolic link that leads outside is refused; made with ln, as std has no call for it.
+    Command ln = Command::new("ln");
+    Command::arg(&mut ln, "-s");
+    Command::arg(&mut ln, &path_join(&outside, "secret.txt"));
+    Command::arg(&mut ln, &path_join(&dir, "leak.txt"));
+    if (Ok(0) = Command::status(&ln))
+    {
+        assert(StringView::starts_with(&raw(at, "GET /leak.txt HTTP/1.0\r\n\r\n"), "HTTP/1.1 403 "));
+    }
+
+    AtomicBool::store(&Arc::get(&shared).stop, true);
+    join(server);
+    assert(Atomic::load(&Arc::get(&shared).requests) >= 20);
+    Result::unwrap(remove_dir_all(&dir));
+    Result::unwrap(remove_dir_all(&outside));
+}

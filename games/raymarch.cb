@@ -1,0 +1,307 @@
+// raymarch.cb -- a small 3-D scene with shadows and reflections, drawn
+// in the terminal with no triangles and no graphics library.
+//
+// Every shape is one function: its distance from a point. A ray walks
+// forward by exactly that distance, which can never overshoot, until it
+// is close enough to call a hit. The same walk toward the lamp gives soft
+// shadows, and one more walk in the mirror direction gives reflections
+// on the floor. The camera circles a spinning ring, a bobbing ball and a
+// rounded cube on a chequered floor.
+//
+//     cobc -o raymarch raymarch.cb
+//     ./raymarch             300 frames
+//     ./raymarch 1000 20     1000 frames, 20 ms between them
+
+import std;
+
+const usize W = 110;
+const usize H = 60;
+const usize BANDS = 12;         // H / BANDS rows for each thread
+const u32 UNSET = 0xFF000000;
+
+struct V3
+{
+    f64 x;
+    f64 y;
+    f64 z;
+}
+
+fn v3(f64 x, f64 y, f64 z) : V3
+{
+    V3 { .x = x, .y = y, .z = z }
+}
+fn add(V3 a, V3 b) : V3
+{
+    v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+fn sub(V3 a, V3 b) : V3
+{
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+fn mul(V3 a, f64 k) : V3
+{
+    v3(a.x * k, a.y * k, a.z * k)
+}
+fn dot(V3 a, V3 b) : f64
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+fn length(V3 a) : f64
+{
+    sqrt(dot(a, a))
+}
+fn unit(V3 a) : V3
+{
+    mul(a, 1.0 / length(a))
+}
+fn cross(V3 a, V3 b) : V3
+{
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+fn mix(V3 a, V3 b, f64 t) : V3
+{
+    add(mul(a, 1.0 - t), mul(b, t))
+}
+fn reflect(V3 d, V3 n) : V3
+{
+    sub(d, mul(n, 2.0 * dot(d, n)))
+}
+
+// What a ray hit: how far away, and which thing (0 floor, 1 ring,
+// 2 ball, 3 cube).
+struct Hit
+{
+    f64 d;
+    u8 what;
+}
+
+fn nearer(Hit a, f64 d, u8 what) : Hit
+{
+    if (d < a.d) { Hit { .d = d, .what = what } } else { a }
+}
+
+// The scene at time t: the distance from p to the nearest surface.
+fn scene(V3 p, f64 t) : Hit
+{
+    Hit h = Hit { .d = p.y, .what = 0 };
+
+    // The ring: a torus, tumbling about two axes.
+    V3 q = sub(p, v3(0.0, 1.35, 0.0));
+    f64 a = t * 0.9;
+    f64 b = t * 0.53;
+    q = v3(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a), q.z);
+    q = v3(q.x, q.y * cos(b) - q.z * sin(b), q.y * sin(b) + q.z * cos(b));
+    f64 around = sqrt(q.x * q.x + q.z * q.z) - 0.95;
+    h = nearer(h, sqrt(around * around + q.y * q.y) - 0.27, 1);
+
+    // The ball: circling the ring and bouncing.
+    f64 bounce = abs(sin(t * 2.3)) * 0.9;
+    V3 centre = v3(cos(t * 0.7) * 2.6, 0.45 + bounce, sin(t * 0.7) * 2.6);
+    h = nearer(h, length(sub(p, centre)) - 0.45, 2);
+
+    // The cube, with rounded edges, standing opposite the ball.
+    V3 c = sub(p, v3(cos(t * 0.7 + 3.14159) * 2.6, 0.5, sin(t * 0.7 + 3.14159) * 2.6));
+    V3 e = v3(max(abs(c.x) - 0.38, 0.0), max(abs(c.y) - 0.38, 0.0), max(abs(c.z) - 0.38, 0.0));
+    h = nearer(h, length(e) - 0.12, 3);
+    h
+}
+
+struct Trace
+{
+    bool hit;
+    V3 at;
+    u8 what;
+}
+
+fn march(V3 from, V3 dir, f64 t) : Trace
+{
+    f64 gone = 0.0;
+    foreach (i in 0..90: u32)
+    {
+        V3 p = add(from, mul(dir, gone));
+        Hit h = scene(p, t);
+        if (h.d < 0.002) { return Trace { .hit = true, .at = p, .what = h.what }; }
+        gone += h.d;
+        if (gone > 40.0) { break; }
+    }
+    Trace { .hit = false, .at = from, .what = 0 }
+}
+
+// Which way the surface faces at p: the direction the distance grows.
+fn normal(V3 p, f64 t) : V3
+{
+    f64 e = 0.001;
+    unit(v3(
+        scene(v3(p.x + e, p.y, p.z), t).d - scene(v3(p.x - e, p.y, p.z), t).d,
+        scene(v3(p.x, p.y + e, p.z), t).d - scene(v3(p.x, p.y - e, p.z), t).d,
+        scene(v3(p.x, p.y, p.z + e), t).d - scene(v3(p.x, p.y, p.z - e), t).d))
+}
+
+// How much of the lamp p can see, from 0 to 1: a ray that passes close
+// to something on its way is partly shaded.
+fn shadow(V3 p, V3 to_lamp, f64 t) : f64
+{
+    f64 light = 1.0;
+    f64 gone = 0.05;
+    foreach (i in 0..40: u32)
+    {
+        f64 d = scene(add(p, mul(to_lamp, gone)), t).d;
+        if (d < 0.001) { return 0.0; }
+        light = min(light, 9.0 * d / gone);
+        gone += d;
+        if (gone > 12.0) { break; }
+    }
+    light
+}
+
+fn sky(V3 dir) : V3
+{
+    // Warm at the horizon, deep blue overhead.
+    f64 up = clamp(dir.y * 2.2, 0.0, 1.0);
+    mix(v3(0.80, 0.45, 0.28), v3(0.04, 0.09, 0.30), sqrt(up))
+}
+
+fn surface(u8 what, V3 p) : V3
+{
+    if (what == 1) { v3(0.95, 0.55, 0.12) }
+    else if (what == 2) { v3(0.85, 0.15, 0.25) }
+    else if (what == 3) { v3(0.2, 0.75, 0.6) }
+    else
+    {
+        bool dark = ((to_int<i64>(floor(p.x)) + to_int<i64>(floor(p.z))) & 1) == 0;
+        if (dark) { v3(0.05, 0.06, 0.10) } else { v3(0.55, 0.55, 0.50) }
+    }
+}
+
+fn shade(V3 from, V3 dir, f64 t, u32 bounces) : V3
+{
+    Trace tr = march(from, dir, t);
+    if (!tr.hit) { return sky(dir); }
+    V3 n = normal(tr.at, t);
+    V3 lamp = unit(v3(0.55, 0.8, -0.35));
+    V3 base = surface(tr.what, tr.at);
+    V3 lifted = add(tr.at, mul(n, 0.01));
+    f64 lit = max(dot(n, lamp), 0.0) * shadow(lifted, lamp, t);
+    f64 shine = pow(max(dot(reflect(dir, n), lamp), 0.0), 24) * lit;
+    V3 col = add(mul(base, 0.10 + 0.90 * lit), mul(v3(1.0, 0.95, 0.85), shine * 0.6));
+    if (bounces > 0)
+    {
+        // The floor is a dull mirror, the shapes a little glossy.
+        f64 mirror = if (tr.what == 0) { 0.32 } else { 0.14 };
+        col = mix(col, shade(lifted, reflect(dir, n), t, bounces - 1), mirror);
+    }
+    // Far things fade into the horizon.
+    f64 far = length(sub(tr.at, from));
+    mix(col, sky(dir), 1.0 - exp(-far * far * 0.0016))
+}
+
+fn channel(f64 x) : u32
+{
+    // The square root is a cheap gamma curve: it keeps the shadows visible.
+    to_int<u32>(sqrt(clamp(x, 0.0, 1.0)) * 255.0)
+}
+
+// Traces the rays of one band of rows, starting at row `first`.
+fn render_band(slice<u32, exclusive> band, usize first, f64 t)
+{
+    f64 swing = t * 0.25;
+    V3 eye = v3(cos(swing) * 4.9, 2.2 + sin(t * 0.4) * 0.7, sin(swing) * 4.9);
+    V3 forward = unit(sub(v3(0.0, 0.8, 0.0), eye));
+    V3 right = unit(cross(forward, v3(0.0, 1.0, 0.0)));
+    V3 up = cross(right, forward);
+    usize rows = slice_len(band) / W;
+    foreach (row in 0..rows)
+    {
+        foreach (x in 0..W)
+        {
+            f64 u = (to_float<f64>(x) + 0.5) / to_float<f64>(W) * 2.0 - 1.0;
+            f64 v = 1.0 - (to_float<f64>(first + row) + 0.5) / to_float<f64>(H) * 2.0;
+            // The picture is W by H square pixels, so u is stretched by W/H.
+            V3 dir = unit(add(mul(forward, 1.5), add(mul(right, u * to_float<f64>(W) / to_float<f64>(H)), mul(up, v))));
+            V3 c = shade(eye, dir, t, 1);
+            band[row * W + x] = (channel(c.x) << 16) | (channel(c.y) << 8) | channel(c.z);
+        }
+    }
+}
+
+// The picture is cut into bands and each is traced by a thread of its own.
+fn render(ref<Vec<u32>, exclusive> px, f64 t)
+{
+    Vec<slice<u32, exclusive>> bands = slice_parts(px, BANDS);
+    Vec<handle<void>> threads = Vec::new();
+    usize first = 0;
+    while (Vec::len(&bands) > 0)
+    {
+        slice<u32, exclusive> band = Vec::remove(&mut bands, 0);
+        usize rows = slice_len(band) / W;
+        Vec::push(&mut threads, spawn(render_band, band, first, t));
+        first += rows;
+    }
+    foreach (th in threads)
+    {
+        join(th);
+    }
+}
+
+fn present(ref<Vec<u32>, shared> px, ref<String, exclusive> out)
+{
+    String::clear(out);
+    String::append(out, "\u{1b}[H");
+    usize y = 0;
+    while (y + 1 < H)
+    {
+        u32 last_top = UNSET;
+        u32 last_bottom = UNSET;
+        foreach (x in 0..W)
+        {
+            u32 top = px[y * W + x];
+            u32 bottom = px[(y + 1) * W + x];
+            if (top != last_top)
+            {
+                String::appendf(out, "\u{1b}[38;2;%d;%d;%dm", (top >> 16) & 255, (top >> 8) & 255, top & 255);
+                last_top = top;
+            }
+            if (bottom != last_bottom)
+            {
+                String::appendf(out, "\u{1b}[48;2;%d;%d;%dm", (bottom >> 16) & 255, (bottom >> 8) & 255, bottom & 255);
+                last_bottom = bottom;
+            }
+            String::append(out, "▀");
+        }
+        String::append(out, "\u{1b}[0m\n");
+        y += 2;
+    }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    u64 frames = arg_number(0, 300);
+    u64 delay = arg_number(1, 15);
+    Vec<u32> px = Vec::filled(W * H, 0: u32);
+    String out = String::new();
+    u64 began = monotonic_ns();
+    printf("\u{1b}[2J\u{1b}[?25l");
+    foreach (f in 0..frames)
+    {
+        u64 t0 = monotonic_ns();
+        render(&mut px, to_float<f64>(f) * 0.05);
+        u64 ms = (monotonic_ns() - t0) / 1000000;
+        present(&px, &mut out);
+        printf("%s frame %d/%d   %d ms to trace %d rays   \n", &out, f + 1, frames, ms, W * H);
+        flush_stdout();
+        if (delay > 0) { sleep_ms(delay); }
+    }
+    printf("\u{1b}[?25h %d frames in %d ms.\n", frames, (monotonic_ns() - began) / 1000000);
+}

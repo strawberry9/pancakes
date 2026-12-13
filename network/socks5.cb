@@ -1,0 +1,626 @@
+// socks5.cb -- a SOCKS5 proxy server (RFC 1928).
+//
+// A client connects, says which methods of authentication it can use,
+// logs in if a login is required (RFC 1929), and names where it wants
+// to go: an IPv4 address, an IPv6 address, or a host name for the proxy
+// to look up. The proxy connects there, reports how that went, and from
+// then on carries bytes both ways until either side is done.
+//
+// Each direction of a connection is a thread that reads one socket and
+// writes the other; when its side ends it closes the other's sending
+// half, so a half-closed connection (a request sent, the reply still
+// coming) keeps working as TCP means it to.
+//
+//     cobc -o socks5 socks5.cb
+//     ./socks5                              at 127.0.0.1:1080, no login
+//     ./socks5 -p 1081 -u alice:secret      require a user name and password
+//     ./socks5 -b 0.0.0.0 -u alice:secret   reachable from other machines (needs -u, or --open)
+//     curl --socks5-hostname 127.0.0.1:1080 https://example.com/
+//     cobc --unittest --run socks5.cb
+
+import std;
+
+const u8 REP_OK = 0;
+const u8 REP_FAILURE = 1;
+const u8 REP_NET_UNREACHABLE = 3;
+const u8 REP_HOST_UNREACHABLE = 4;
+const u8 REP_REFUSED = 5;
+const u8 REP_COMMAND = 7;
+const u8 REP_ADDRESS_TYPE = 8;
+
+const u64 IDLE_MS = 300000;
+
+struct Config
+{
+    String login;               // "user:password", or empty for none
+    bool quiet;
+    AtomicBool stop;
+    Atomic<u64> served;
+    Atomic<u64> up;             // bytes from clients to targets
+    Atomic<u64> down;
+    mutex<u64> log;
+}
+
+enum Target
+{
+    Address(SocketAddr),
+    Name { String host; u16 port; },
+}
+
+fn Target::text(ref<Target, shared> t) : String
+{
+    match (t)
+    {
+        Address(a)                  : SocketAddr::text(a),
+        Target::Name { host, port } : sprintf("%s:%d", host, *port),
+    }
+}
+
+fn take(ref<TcpStream, exclusive> s, usize n) : Result<Vec<u8>, u8>
+{
+    Vec<u8> buf = Vec::new();
+    match (TcpStream::read_exact(s, &mut buf, n))
+    {
+        Ok(_)  : Ok(buf),
+        Err(_) : Err(REP_FAILURE),
+    }
+}
+
+// Compares every byte whatever the outcome, so the time taken says
+// nothing about where two logins first differ.
+fn same_secret(slice<u8, shared> a, slice<u8, shared> b) : bool
+{
+    u8 diff = if (slice_len(a) == slice_len(b)) { 0 } else { 1 };
+    foreach (i in 0..slice_len(a))
+    {
+        diff |= a[i] ^ (if (slice_len(b) > 0) { b[i % slice_len(b)] } else { 0 });
+    }
+    diff == 0
+}
+
+// The method negotiation and, when a login is set, the login.
+// `Err(())` when the client is turned away; it has been told why.
+fn greet(ref<TcpStream, exclusive> s, StringView login) : Result<void, void>
+{
+    Vec<u8> head = match (take(s, 2))
+    {
+        Ok(h)  : h,
+        Err(_) : { return Err(()); },
+    };
+    if (head[0] != 5) { return Err(()); }           // not SOCKS5: nothing sensible to answer
+    Vec<u8> methods = match (take(s, widen<usize>(head[1])))
+    {
+        Ok(m)  : m,
+        Err(_) : { return Err(()); },
+    };
+    u8 wanted = if (StringView::len(login) > 0) { 2 } else { 0 };
+    if (!Vec::contains(&methods, wanted))
+    {
+        _ = TcpStream::write(s, &[5: u8, 0xff]);    // no method both sides accept
+        return Err(());
+    }
+    if (Err(_) = TcpStream::write(s, &[5: u8, wanted])) { return Err(()); }
+    if (wanted == 0) { return Ok(()); }
+
+    // RFC 1929: version 1, a name and a password, each with its length before it.
+    Vec<u8> given = Vec::new();
+    Vec<u8> ver = match (take(s, 2))
+    {
+        Ok(v)  : v,
+        Err(_) : { return Err(()); },
+    };
+    if (ver[0] != 1) { return Err(()); }
+    match (take(s, widen<usize>(ver[1])))
+    {
+        Ok(name) : Vec::append(&mut given, name),
+        Err(_)   : { return Err(()); },
+    }
+    Vec::push(&mut given, b':');
+    usize pass_len = match (take(s, 1))
+    {
+        Ok(n)  : widen<usize>(n[0]),
+        Err(_) : { return Err(()); },
+    };
+    match (take(s, pass_len))
+    {
+        Ok(pass) : Vec::append(&mut given, pass),
+        Err(_)   : { return Err(()); },
+    }
+    bool ok = same_secret(&given, StringView::as_bytes(login));
+    _ = TcpStream::write(s, &[1: u8, if (ok) { 0 } else { 1 }]);
+    if (ok) { Ok(()) } else { Err(()) }
+}
+
+// The request: where to. `Err(code)` is the reply to refuse it with.
+fn read_request(ref<TcpStream, exclusive> s) : Result<Target, u8>
+{
+    Vec<u8> head = take(s, 4)?;
+    if (head[0] != 5) { return Err(REP_FAILURE); }
+    u8 kind = head[3];
+    Target target = if (kind == 1)
+    {
+        Vec<u8> a = take(s, 6)?;
+        Address(SocketAddr::new(V4([a[0], a[1], a[2], a[3]]), read_be<u16>(&a, 4)))
+    }
+    else if (kind == 4)
+    {
+        Vec<u8> a = take(s, 18)?;
+        array<u8, 16> ip = [0; 16];
+        foreach (i in 0..16) { ip[i] = a[i]; }
+        Address(SocketAddr::new(V6(ip), read_be<u16>(&a, 16)))
+    }
+    else if (kind == 3)
+    {
+        usize len = widen<usize>(take(s, 1)?[0]);
+        Vec<u8> a = take(s, len + 2)?;
+        u16 port = read_be<u16>(&a, len);
+        Vec::truncate(&mut a, len);
+        match (String::from_utf8(a))
+        {
+            Ok(host) : Target::Name { .host = host, .port = port },
+            Err(_)   : { return Err(REP_ADDRESS_TYPE); },
+        }
+    }
+    else
+    {
+        return Err(REP_ADDRESS_TYPE);
+    };
+    // Only CONNECT is offered; BIND and UDP ASSOCIATE are refused by name.
+    if (head[1] != 1) { return Err(REP_COMMAND); }
+    Ok(target)
+}
+
+fn reply_code(ref<NetError, shared> e) : u8
+{
+    match (e)
+    {
+        Refused     : REP_REFUSED,
+        Unreachable : REP_NET_UNREACHABLE,
+        TimedOut    : REP_HOST_UNREACHABLE,
+        UnknownHost : REP_HOST_UNREACHABLE,
+        _           : REP_FAILURE,
+    }
+}
+
+fn reply_text(u8 code) : str
+{
+    match (code)
+    {
+        0 : "connected",
+        3 : "network unreachable",
+        4 : "host unreachable",
+        5 : "connection refused",
+        7 : "command not supported",
+        8 : "address type not supported",
+        _ : "failed",
+    }
+}
+
+// The reply: the code, and the address the proxy's own end of the
+// outbound connection has (all zeros when there is none).
+fn send_reply(ref<TcpStream, exclusive> s, u8 code, Option<SocketAddr> bound) : bool
+{
+    Vec<u8> r = Vec::from_slice(&[5: u8, code, 0]);
+    SocketAddr at = Option::unwrap_or(bound, SocketAddr::new(IpAddr::unspecified_v4(), 0));
+    match (at.ip)
+    {
+        V4(b) :
+        {
+            Vec::push(&mut r, 1);
+            Vec::extend_from(&mut r, &b);
+        },
+        V6(b) :
+        {
+            Vec::push(&mut r, 4);
+            Vec::extend_from(&mut r, &b);
+        },
+    }
+    Vec::push_be(&mut r, at.port);
+    Result::is_ok(&TcpStream::write(s, &r))
+}
+
+fn dial(ref<Target, shared> target) : Result<TcpStream, u8>
+{
+    Vec<SocketAddr> addrs = match (target)
+    {
+        Address(a)                  : Vec::from_slice(&[*a]),
+        Target::Name { host, port } :
+        {
+            match (resolve(host, *port))
+            {
+                Ok(v)  : v,
+                Err(e) : { return Err(reply_code(&e)); },
+            }
+        },
+    };
+    u8 why = REP_HOST_UNREACHABLE;
+    foreach (a in &addrs)
+    {
+        match (TcpStream::connect_timeout(*a, 10000))
+        {
+            Ok(s)  : { return Ok(s); },
+            Err(e) : why = reply_code(&e),
+        }
+    }
+    Err(why)
+}
+
+// One direction: everything `from` sends goes to `to`. At the end of
+// the input the output's sending half is closed, passing the end on.
+fn pump(TcpStream from, TcpStream to) : u64
+{
+    TcpStream::set_read_timeout_ms(&mut from, IDLE_MS);
+    Vec<u8> buf = Vec::new();
+    u64 total = 0;
+    while (true)
+    {
+        Vec::clear(&mut buf);
+        match (TcpStream::read(&mut from, &mut buf, 65536))
+        {
+            Ok(n)  :
+            {
+                if (n == 0) { break; }
+                if (Err(_) = TcpStream::write(&mut to, &buf)) { break; }
+                total += widen<u64>(n);
+            },
+            Err(_) : { break; },
+        }
+    }
+    _ = TcpStream::shutdown_write(&mut to);
+    total
+}
+
+fn log_line(ref<Config, shared> cfg, StringView line)
+{
+    if (cfg.quiet) { return; }
+    guard<u64> lines = lock(&cfg.log);
+    *lines += 1;
+    String now = DateTime::to_iso_local(&DateTime::now());
+    printf("%s  %s\n", &now[11..19], line);
+    flush_stdout();
+}
+
+fn session(TcpStream client, Arc<Config> shared)
+{
+    ref<Config, shared> cfg = Arc::get(&shared);
+    String peer = SocketAddr::text(&TcpStream::peer_addr(&client));
+    TcpStream::set_read_timeout_ms(&mut client, 15000);       // for the handshake; pump sets its own
+    if (Err(_) = greet(&mut client, &cfg.login))
+    {
+        log_line(cfg, &sprintf("%-21s turned away at the handshake", &peer));
+        return;
+    }
+    Target target = match (read_request(&mut client))
+    {
+        Ok(t)     : t,
+        Err(code) :
+        {
+            _ = send_reply(&mut client, code, None);
+            log_line(cfg, &sprintf("%-21s request refused: %s", &peer, reply_text(code)));
+            return;
+        },
+    };
+    u64 start = monotonic_ns();
+    TcpStream remote = match (dial(&target))
+    {
+        Ok(r)     : r,
+        Err(code) :
+        {
+            _ = send_reply(&mut client, code, None);
+            log_line(cfg, &sprintf("%-21s -> %s: %s", &peer, &Target::text(&target), reply_text(code)));
+            return;
+        },
+    };
+    TcpStream::set_nodelay(&mut remote, true);
+    TcpStream::set_nodelay(&mut client, true);
+    if (!send_reply(&mut client, REP_OK, Some(TcpStream::local_addr(&remote)))) { return; }
+    // Two more handles, so each direction owns the two ends it uses.
+    TcpStream client_out = match (TcpStream::try_clone(&client))
+    {
+        Ok(c)  : c,
+        Err(_) : { return; },
+    };
+    TcpStream remote_out = match (TcpStream::try_clone(&remote))
+    {
+        Ok(c)  : c,
+        Err(_) : { return; },
+    };
+    handle<u64> upward = spawn(pump, client, remote_out);
+    u64 down = pump(remote, client_out);
+    u64 up = join(upward);
+    _ = Atomic::fetch_add(&cfg.served, 1);
+    _ = Atomic::fetch_add(&cfg.up, up);
+    _ = Atomic::fetch_add(&cfg.down, down);
+    log_line(cfg, &sprintf("%-21s -> %s: %d bytes up, %d down, %d.%d s", &peer, &Target::text(&target), up, down,
+        (monotonic_ns() - start) / 1000000000, (monotonic_ns() - start) / 100000000 % 10));
+}
+
+fn accept_loop(TcpListener l, Arc<Config> shared)
+{
+    TcpListener::set_accept_timeout_ms(&mut l, 200);
+    Vec<handle<void>> threads = Vec::new();
+    while (!AtomicBool::load(&Arc::get(&shared).stop))
+    {
+        if (interrupt_requested()) { AtomicBool::store(&Arc::get(&shared).stop, true); }
+        usize i = Vec::len(&threads);
+        while (i > 0)
+        {
+            i -= 1;
+            if (is_finished(&threads[i])) { join(Vec::swap_remove(&mut threads, i)); }
+        }
+        if (Ok(s) = TcpListener::accept(&mut l))
+        {
+            if (Vec::len(&threads) >= 512) { continue; }
+            Vec::push(&mut threads, spawn(session, s, Arc::clone(&shared)));
+        }
+    }
+    while (Some(h) = Vec::pop(&mut threads)) { join(h); }
+}
+
+fn new_config(StringView login, bool quiet) : Arc<Config>
+{
+    Arc::new(Config {
+        .login = String::copy(login),
+        .quiet = quiet,
+        .stop = AtomicBool::new(false),
+        .served = Atomic::new(0),
+        .up = Atomic::new(0),
+        .down = Atomic::new(0),
+        .log = Mutex::new(0),
+    })
+}
+
+fn is_loopback(ref<IpAddr, shared> ip) : bool
+{
+    match (ip)
+    {
+        V4(b) : b[0] == 127,
+        V6(_) : *ip == IpAddr::localhost_v6(),
+    }
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("socks5 [options]"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String port_text = Option::unwrap_or(Args::option(&mut a, "port", "p", "PORT", "the port to listen on (default 1080)"), "1080");
+    String bind = Option::unwrap_or(Args::option(&mut a, "bind", "b", "ADDR", "the address to listen on (default 127.0.0.1)"), "127.0.0.1");
+    String login = Option::unwrap_or(Args::option(&mut a, "user", "u", "NAME:PASSWORD", "require this login of every client"), "");
+    bool open = Args::flag(&mut a, "open", "", "allow listening beyond this machine without a login");
+    bool quiet = Args::flag(&mut a, "quiet", "q", "do not log connections");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) > 0)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    u16 port = match (StringView::parse<u16>(&port_text))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &port_text)); },
+    };
+    IpAddr ip = match (IpAddr::parse(&bind))
+    {
+        Ok(ip) : ip,
+        Err(_) : { return Err(sprintf("`%s` is not an IP address", &bind)); },
+    };
+    if (StringView::len(&login) > 0)
+    {
+        usize colon = match (StringView::find(&login, ":"))
+        {
+            Some(c) : c,
+            None    : { return Err("a login is written NAME:PASSWORD"); },
+        };
+        if (colon == 0 || colon > 255 || StringView::len(&login) - colon - 1 > 255 || colon + 1 == StringView::len(&login))
+        {
+            return Err("a login's name and password are each 1 to 255 bytes");
+        }
+    }
+    // An open proxy on a public address is a gift to strangers.
+    if (!is_loopback(&ip) && StringView::len(&login) == 0 && !open)
+    {
+        return Err(sprintf("listening at %s would let anyone who can reach it use this proxy: set a login with -u, or say --open", &bind));
+    }
+    TcpListener l = match (TcpListener::bind(SocketAddr::new(ip, port)))
+    {
+        Ok(l)  : l,
+        Err(e) : { return Err(sprintf("cannot listen at %s:%d: %s", &bind, port, NetError::text(&e))); },
+    };
+    printf("SOCKS5 proxy at %s, %s  (Ctrl-C stops)\n", &SocketAddr::text(&TcpListener::local_addr(&l)),
+        if (StringView::len(&login) > 0) { "login required" } else { "no login" });
+    flush_stdout();
+    Arc<Config> shared = new_config(&login, quiet);
+    watch_interrupts();
+    accept_loop(l, Arc::clone(&shared));
+    ref<Config, shared> cfg = Arc::get(&shared);
+    printf("\nstopped: %d connections carried, %d bytes up, %d bytes down\n", Atomic::load(&cfg.served), Atomic::load(&cfg.up),
+        Atomic::load(&cfg.down));
+    Ok(0)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("socks5: %s\n", &e);
+            1
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+// The client's side of SOCKS5, for the tests: connects through `proxy`
+// to `target`, with a login when one is given. `Err(code)` carries the
+// proxy's reply code, or 0xff when it hung up or refused the method.
+fn through(SocketAddr proxy, ref<Target, shared> target, StringView login) : Result<TcpStream, u8>
+{
+    TcpStream s = Result::unwrap(TcpStream::connect(proxy));
+    TcpStream::set_read_timeout_ms(&mut s, 5000);
+    bool with_login = StringView::len(login) > 0;
+    Result::unwrap(TcpStream::write(&mut s, &[5: u8, 1, if (with_login) { 2 } else { 0 }]));
+    Vec<u8> choice = Vec::new();
+    if (Err(_) = TcpStream::read_exact(&mut s, &mut choice, 2)) { return Err(0xff); }
+    if (choice[1] == 0xff) { return Err(0xff); }
+    if (with_login)
+    {
+        usize colon = Option::unwrap(StringView::find(login, ":"));
+        Vec<u8> auth = Vec::from_slice(&[1: u8, narrow<u8>(colon)]);
+        Vec::extend_from(&mut auth, StringView::as_bytes(&login[0..colon]));
+        Vec::push(&mut auth, narrow<u8>(StringView::len(login) - colon - 1));
+        Vec::extend_from(&mut auth, StringView::as_bytes(&login[colon + 1..$]));
+        Result::unwrap(TcpStream::write(&mut s, &auth));
+        Vec<u8> verdict = Vec::new();
+        if (Err(_) = TcpStream::read_exact(&mut s, &mut verdict, 2)) { return Err(0xff); }
+        if (verdict[1] != 0) { return Err(0xff); }
+    }
+    Vec<u8> req = Vec::from_slice(&[5: u8, 1, 0]);
+    match (target)
+    {
+        Address(a)                  :
+        {
+            match (a.ip)
+            {
+                V4(b) :
+                {
+                    Vec::push(&mut req, 1);
+                    Vec::extend_from(&mut req, &b);
+                },
+                V6(b) :
+                {
+                    Vec::push(&mut req, 4);
+                    Vec::extend_from(&mut req, &b);
+                },
+            }
+            Vec::push_be(&mut req, a.port);
+        },
+        Target::Name { host, port } :
+        {
+            Vec::push(&mut req, 3);
+            Vec::push(&mut req, narrow<u8>(StringView::len(host)));
+            Vec::extend_from(&mut req, StringView::as_bytes(host));
+            Vec::push_be(&mut req, *port);
+        },
+    }
+    Result::unwrap(TcpStream::write(&mut s, &req));
+    Vec<u8> rep = Vec::new();
+    if (Err(_) = TcpStream::read_exact(&mut s, &mut rep, 4)) { return Err(0xff); }
+    if (rep[1] != 0) { return Err(rep[1]); }
+    usize more = if (rep[3] == 1) { 6 } else { 18 };
+    if (Err(_) = TcpStream::read_exact(&mut s, &mut rep, more)) { return Err(0xff); }
+    Ok(s)
+}
+
+// The code a connection was refused with; 0 when it was not refused.
+fn refusal(Result<TcpStream, u8> r) : u8
+{
+    match (r)
+    {
+        Ok(_)     : 0,
+        Err(code) : code,
+    }
+}
+
+// An echo server that shouts: what it reads comes back in upper case,
+// and it only answers once the client has finished sending. That makes
+// it a test of half-closed connections too.
+fn shouter(TcpListener l, usize connections)
+{
+    foreach (k in 0..connections)
+    {
+        if (Ok(s) = TcpListener::accept(&mut l))
+        {
+            Vec<u8> all = Vec::new();
+            while (Ok(n) = TcpStream::read(&mut s, &mut all, 65536))
+            {
+                if (n == 0) { break; }
+            }
+            foreach (i in 0..Vec::len(&all)) { all[i] = ascii_to_upper(all[i]); }
+            _ = TcpStream::write(&mut s, &all);
+        }
+    }
+}
+
+fn round_trip(TcpStream s, slice<u8, shared> data) : Vec<u8>
+{
+    Result::unwrap(TcpStream::write(&mut s, data));
+    Result::unwrap(TcpStream::shutdown_write(&mut s));
+    Vec<u8> back = Vec::new();
+    while (Ok(n) = TcpStream::read(&mut s, &mut back, 65536))
+    {
+        if (n == 0) { break; }
+    }
+    back
+}
+
+unittest "connections are carried by address and by name, whole and in order"
+{
+    TcpListener target = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr target_at = TcpListener::local_addr(&target);
+    handle<void> echo = spawn(shouter, target, 3);
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr proxy = TcpListener::local_addr(&l);
+    Arc<Config> cfg = new_config("", true);
+    handle<void> server = spawn(accept_loop, l, Arc::clone(&cfg));
+
+    Target by_addr = Address(target_at);
+    assert(Vec::eq(&round_trip(Result::unwrap(through(proxy, &by_addr, "")), b"hello through the proxy"), &Vec::from_slice(b"HELLO THROUGH THE PROXY")));
+    Target by_name = Target::Name { .host = "localhost", .port = target_at.port };
+    assert(Vec::eq(&round_trip(Result::unwrap(through(proxy, &by_name, "")), b"by name"), &Vec::from_slice(b"BY NAME")));
+    // A megabyte each way: nothing lost, nothing out of order.
+    Vec<u8> big = Vec::new();
+    Vec<u8> want = Vec::new();
+    foreach (i in 0..1000000)
+    {
+        Vec::push(&mut big, b'a' + narrow<u8>(i % 23));
+        Vec::push(&mut want, b'A' + narrow<u8>(i % 23));
+    }
+    assert(Vec::eq(&round_trip(Result::unwrap(through(proxy, &by_addr, "")), &big), &want));
+    join(echo);
+
+    // Nothing listens there any more: the proxy says so with code 5.
+    assert(refusal(through(proxy, &by_addr, "")) == REP_REFUSED);
+    Target nowhere = Target::Name { .host = "no-such-host.invalid", .port = 80 };
+    assert(refusal(through(proxy, &nowhere, "")) == REP_HOST_UNREACHABLE);
+    // BIND is refused by name, and a login is not accepted where none is set.
+    TcpStream s = Result::unwrap(TcpStream::connect(proxy));
+    Result::unwrap(TcpStream::write(&mut s, &[5: u8, 1, 0, 5, 2, 0, 1, 127, 0, 0, 1, 0, 80]));
+    Vec<u8> rep = Vec::new();
+    Result::unwrap(TcpStream::read_exact(&mut s, &mut rep, 4));
+    assert(rep[0] == 5 && rep[1] == 0 && rep[2] == 5 && rep[3] == REP_COMMAND);
+    assert(refusal(through(proxy, &by_addr, "a:b")) == 0xff);
+
+    AtomicBool::store(&Arc::get(&cfg).stop, true);
+    join(server);
+    assert(Atomic::load(&Arc::get(&cfg).served) == 3);
+    assert(Atomic::load(&Arc::get(&cfg).up) == 1000030 && Atomic::load(&Arc::get(&cfg).down) == 1000030);
+}
+
+unittest "a login, when set, is required and checked"
+{
+    TcpListener target = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    Target to = Address(TcpListener::local_addr(&target));
+    handle<void> echo = spawn(shouter, target, 1);
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr proxy = TcpListener::local_addr(&l);
+    Arc<Config> cfg = new_config("alice:open sesame", true);
+    handle<void> server = spawn(accept_loop, l, Arc::clone(&cfg));
+
+    assert(refusal(through(proxy, &to, "")) == 0xff);                       // no login offered
+    assert(refusal(through(proxy, &to, "alice:wrong")) == 0xff);
+    assert(refusal(through(proxy, &to, "alice:open sesame!")) == 0xff);
+    assert(refusal(through(proxy, &to, "alic:open sesame")) == 0xff);
+    assert(Vec::eq(&round_trip(Result::unwrap(through(proxy, &to, "alice:open sesame")), b"in"), &Vec::from_slice(b"IN")));
+    join(echo);
+    AtomicBool::store(&Arc::get(&cfg).stop, true);
+    join(server);
+
+    assert(same_secret(b"a:b", b"a:b") && !same_secret(b"a:b", b"a:c") && !same_secret(b"a:b", b"a:bb") && !same_secret(b"a:bb", b"a:b"));
+}

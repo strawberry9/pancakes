@@ -1,0 +1,768 @@
+// regex.cb -- a regular expression engine that cannot be made to hang.
+//
+// A pattern is parsed into a tree, the tree is compiled to a small
+// program for a virtual machine, and the machine runs every possible
+// match at once, one input byte at a time (Pike's algorithm). The time
+// is at most pattern length times text length, whatever the pattern:
+// there is no backtracking to blow up. Groups are captured, and the
+// match found is the one a backtracking engine would find first, so
+// greedy and lazy repetition mean what they do in Perl. (One corner
+// differs: a group in a loop keeps its last non-empty pass, as in RE2.)
+//
+// Supported:  a  .  [a-z]  [^a-z]  \d \w \s \D \W \S  \n \t  \b
+//             ^  $  (group)  (?:group)  a|b  *  +  ?  {m}  {m,}  {m,n}
+//             and a ? after any repetition to make it lazy.
+//
+//     cobc -o regex regex.cb
+//     ./regex                    the demonstration, with every result checked
+//     ./regex PATTERN FILE       print the lines of FILE that match (- for standard input)
+//     cobc --unittest --run regex.cb
+
+import std;
+
+const u32 NO_LIMIT = 0xFFFFFFFF;
+const usize NONE = 0xFFFFFFFFFFFFFFFF;
+
+// A set of bytes.
+struct Set
+{
+    array<u64, 4> bits;
+}
+
+fn Set::empty() : Set
+{
+    Set { .bits = [0; 4] }
+}
+
+fn Set::add(ref<Set, exclusive> s, u8 b)
+{
+    s.bits[widen<usize>(b >> 6)] |= 1: u64 << widen<u32>(b & 63);
+}
+
+fn Set::add_range(ref<Set, exclusive> s, u8 lo, u8 hi)
+{
+    foreach (b in widen<u32>(lo)..=widen<u32>(hi))
+    {
+        Set::add(s, narrow<u8>(b));
+    }
+}
+
+fn Set::has(ref<Set, shared> s, u8 b) : bool
+{
+    ((s.bits[widen<usize>(b >> 6)] >> widen<u32>(b & 63)) & 1) == 1
+}
+
+fn Set::invert(ref<Set, exclusive> s)
+{
+    foreach (i in 0..4: usize) { s.bits[i] = ~s.bits[i]; }
+}
+
+fn Set::add_set(ref<Set, exclusive> s, Set other)
+{
+    foreach (i in 0..4: usize) { s.bits[i] |= other.bits[i]; }
+}
+
+// The sets \d, \w and \s name; an upper-case letter means the opposite.
+fn named_set(u8 letter) : Option<Set>
+{
+    Set s = Set::empty();
+    u8 lower = ascii_to_lower(letter);
+    if (lower == b'd') { Set::add_range(&mut s, b'0', b'9'); }
+    else if (lower == b'w')
+    {
+        Set::add_range(&mut s, b'a', b'z');
+        Set::add_range(&mut s, b'A', b'Z');
+        Set::add_range(&mut s, b'0', b'9');
+        Set::add(&mut s, b'_');
+    }
+    else if (lower == b's')
+    {
+        Set::add(&mut s, b' ');
+        Set::add_range(&mut s, 9, 13);
+    }
+    else { return None; }
+    if (letter != lower) { Set::invert(&mut s); }
+    Some(s)
+}
+
+fn is_word(u8 b) : bool
+{
+    ascii_is_alnum(b) || b == b'_'
+}
+
+// The pattern as a tree.
+enum Node
+{
+    Nothing,
+    Byte(u8),
+    Any,
+    OneOf(Set),
+    Start,
+    End,
+    WordEdge,
+    Group { Box<Node> inner; usize number; },
+    Then { Box<Node> first; Box<Node> second; },
+    Either { Box<Node> first; Box<Node> second; },
+    Repeat { Box<Node> inner; u32 least; u32 most; bool greedy; },
+}
+
+struct Parser
+{
+    Vec<u8> src;
+    usize at;
+    usize groups;
+}
+
+fn Parser::more(ref<Parser, shared> p) : bool
+{
+    p.at < Vec::len(&p.src)
+}
+
+fn Parser::peek(ref<Parser, shared> p) : u8
+{
+    if (p.at < Vec::len(&p.src)) { p.src[p.at] } else { 0 }
+}
+
+fn Parser::eat(ref<Parser, exclusive> p, u8 b) : bool
+{
+    if (Parser::more(p) && p.src[p.at] == b)
+    {
+        p.at += 1;
+        return true;
+    }
+    false
+}
+
+fn Parser::fail(ref<Parser, shared> p, str what) : String
+{
+    sprintf("%s at position %d", what, p.at)
+}
+
+fn Parser::number(ref<Parser, exclusive> p) : Option<u32>
+{
+    if (!ascii_is_digit(Parser::peek(p))) { return None; }
+    u32 n = 0;
+    while (ascii_is_digit(Parser::peek(p)))
+    {
+        n = min(n * 10 + widen<u32>(Parser::peek(p) - b'0'), 100000);
+        p.at += 1;
+    }
+    Some(n)
+}
+
+// a|b|c
+fn Parser::alternatives(ref<Parser, exclusive> p) : Result<Node, String>
+{
+    Node left = Parser::sequence(p)?;
+    while (Parser::eat(p, b'|'))
+    {
+        Node right = Parser::sequence(p)?;
+        left = Node::Either { .first = Box::new(left), .second = Box::new(right) };
+    }
+    Ok(left)
+}
+
+// abc
+fn Parser::sequence(ref<Parser, exclusive> p) : Result<Node, String>
+{
+    Node all = Node::Nothing;
+    bool first = true;
+    while (Parser::more(p) && Parser::peek(p) != b'|' && Parser::peek(p) != b')')
+    {
+        Node piece = Parser::repeated(p)?;
+        if (first) { all = piece; }
+        else { all = Node::Then { .first = Box::new(all), .second = Box::new(piece) }; }
+        first = false;
+    }
+    Ok(all)
+}
+
+// a*  a+?  a{2,5}
+fn Parser::repeated(ref<Parser, exclusive> p) : Result<Node, String>
+{
+    Node atom = Parser::atom(p)?;
+    while (true)
+    {
+        u32 least = 0;
+        u32 most = NO_LIMIT;
+        if (Parser::eat(p, b'*')) {}
+        else if (Parser::eat(p, b'+')) { least = 1; }
+        else if (Parser::eat(p, b'?')) { most = 1; }
+        else if (Parser::peek(p) == b'{')
+        {
+            p.at += 1;
+            if (Some(n) = Parser::number(p)) { least = n; }
+            else { return Err(Parser::fail(p, "a count is expected after `{`")); }
+            most = least;
+            if (Parser::eat(p, b','))
+            {
+                most = Option::unwrap_or(Parser::number(p), NO_LIMIT);
+            }
+            if (!Parser::eat(p, b'}')) { return Err(Parser::fail(p, "`}` is expected")); }
+            if (most < least) { return Err(Parser::fail(p, "the counts are the wrong way round")); }
+            if (least > 1000 || (most != NO_LIMIT && most > 1000)) { return Err(Parser::fail(p, "a count over 1000")); }
+        }
+        else { break; }
+        bool greedy = !Parser::eat(p, b'?');
+        atom = Node::Repeat { .inner = Box::new(atom), .least = least, .most = most, .greedy = greedy };
+    }
+    Ok(atom)
+}
+
+fn Parser::atom(ref<Parser, exclusive> p) : Result<Node, String>
+{
+    if (!Parser::more(p)) { return Err(Parser::fail(p, "the pattern ends too soon")); }
+    u8 c = p.src[p.at];
+    p.at += 1;
+    if (c == b'(')
+    {
+        usize number = 0;
+        if (Parser::peek(p) == b'?')
+        {
+            p.at += 1;
+            if (!Parser::eat(p, b':')) { return Err(Parser::fail(p, "only `(?:` is supported after `(?`")); }
+        }
+        else
+        {
+            p.groups += 1;
+            number = p.groups;
+        }
+        Node inner = Parser::alternatives(p)?;
+        if (!Parser::eat(p, b')')) { return Err(Parser::fail(p, "`)` is expected")); }
+        if (number == 0) { return Ok(inner); }
+        return Ok(Node::Group { .inner = Box::new(inner), .number = number });
+    }
+    if (c == b'[') { return Parser::class(p); }
+    if (c == b'.') { return Ok(Node::Any); }
+    if (c == b'^') { return Ok(Node::Start); }
+    if (c == b'$') { return Ok(Node::End); }
+    if (c == b'*' || c == b'+' || c == b'?' || c == b'{')
+    {
+        p.at -= 1;
+        return Err(Parser::fail(p, "nothing to repeat"));
+    }
+    if (c == b'\\')
+    {
+        if (!Parser::more(p)) { return Err(Parser::fail(p, "the pattern ends after `\\`")); }
+        u8 e = p.src[p.at];
+        p.at += 1;
+        if (e == b'b') { return Ok(Node::WordEdge); }
+        if (e == b'n') { return Ok(Node::Byte(10)); }
+        if (e == b't') { return Ok(Node::Byte(9)); }
+        if (e == b'r') { return Ok(Node::Byte(13)); }
+        if (Some(s) = named_set(e)) { return Ok(Node::OneOf(s)); }
+        if (ascii_is_alnum(e)) { return Err(Parser::fail(p, "an unknown escape")); }
+        return Ok(Node::Byte(e));
+    }
+    Ok(Node::Byte(c))
+}
+
+// [abc]  [^a-z\d]  ; the `[` is already read
+fn Parser::class(ref<Parser, exclusive> p) : Result<Node, String>
+{
+    Set s = Set::empty();
+    bool negated = Parser::eat(p, b'^');
+    bool first = true;
+    while (true)
+    {
+        if (!Parser::more(p)) { return Err(Parser::fail(p, "`]` is expected")); }
+        u8 c = p.src[p.at];
+        p.at += 1;
+        if (c == b']' && !first) { break; }
+        first = false;
+        if (c == b'\\')
+        {
+            if (!Parser::more(p)) { return Err(Parser::fail(p, "the pattern ends after `\\`")); }
+            c = p.src[p.at];
+            p.at += 1;
+            if (Some(named) = named_set(c))
+            {
+                Set::add_set(&mut s, named);
+                continue;
+            }
+            if (c == b'n') { c = 10; }
+            else if (c == b't') { c = 9; }
+            else if (c == b'r') { c = 13; }
+        }
+        // a-z, unless the `-` is the last thing in the class
+        if (Parser::peek(p) == b'-' && p.at + 1 < Vec::len(&p.src) && p.src[p.at + 1] != b']')
+        {
+            u8 hi = p.src[p.at + 1];
+            p.at += 2;
+            if (hi < c) { return Err(Parser::fail(p, "a range that runs backwards")); }
+            Set::add_range(&mut s, c, hi);
+        }
+        else { Set::add(&mut s, c); }
+    }
+    if (negated) { Set::invert(&mut s); }
+    Ok(Node::OneOf(s))
+}
+
+// One instruction of the matching machine.
+enum Inst
+{
+    Byte(u8),               // the next byte is this one
+    Any,                    // any byte but a newline
+    OneOf(usize),           // the next byte is in set number n
+    Split { usize first; usize second; },   // try `first`, and `second` with lower priority
+    Jump(usize),
+    Save(usize),            // remember the position in slot n
+    AtStart,
+    AtEnd,
+    AtWordEdge,
+    Matched,
+}
+
+struct Regex
+{
+    Vec<Inst> prog;
+    Vec<Set> sets;
+    usize slots;            // two per group, and two for the whole match
+}
+
+fn emit(ref<Regex, exclusive> r, ref<Node, shared> node)
+{
+    match (node)
+    {
+        Node::Nothing  : {},
+        Node::Byte(b)  : Vec::push(&mut r.prog, Inst::Byte(*b)),
+        Node::Any      : Vec::push(&mut r.prog, Inst::Any),
+        Node::OneOf(s) : {
+            Vec::push(&mut r.prog, Inst::OneOf(Vec::len(&r.sets)));
+            Vec::push(&mut r.sets, *s);
+        },
+        Node::Start    : Vec::push(&mut r.prog, Inst::AtStart),
+        Node::End      : Vec::push(&mut r.prog, Inst::AtEnd),
+        Node::WordEdge : Vec::push(&mut r.prog, Inst::AtWordEdge),
+        Node::Group { inner, number } : {
+            Vec::push(&mut r.prog, Inst::Save(*number * 2));
+            emit(r, Box::get(inner));
+            Vec::push(&mut r.prog, Inst::Save(*number * 2 + 1));
+        },
+        Node::Then { first, second } : {
+            emit(r, Box::get(first));
+            emit(r, Box::get(second));
+        },
+        Node::Either { first, second } : {
+            usize split = Vec::len(&r.prog);
+            Vec::push(&mut r.prog, Inst::Jump(0));
+            emit(r, Box::get(first));
+            usize jump = Vec::len(&r.prog);
+            Vec::push(&mut r.prog, Inst::Jump(0));
+            r.prog[split] = Inst::Split { .first = split + 1, .second = jump + 1 };
+            emit(r, Box::get(second));
+            r.prog[jump] = Inst::Jump(Vec::len(&r.prog));
+        },
+        Node::Repeat { inner, least, most, greedy } : {
+            // The part that must be there, then the part that may be.
+            foreach (i in 0..*least) { emit(r, Box::get(inner)); }
+            if (*most == NO_LIMIT)
+            {
+                usize split = Vec::len(&r.prog);
+                Vec::push(&mut r.prog, Inst::Jump(0));
+                emit(r, Box::get(inner));
+                Vec::push(&mut r.prog, Inst::Jump(split));
+                usize after = Vec::len(&r.prog);
+                r.prog[split] = if (*greedy) { Inst::Split { .first = split + 1, .second = after } }
+                                else { Inst::Split { .first = after, .second = split + 1 } };
+            }
+            else
+            {
+                // x{0,3} is (x(x(x)?)?)?: each split may leave for the end.
+                Vec<usize> splits = Vec::new();
+                foreach (i in *least..*most)
+                {
+                    Vec::push(&mut splits, Vec::len(&r.prog));
+                    Vec::push(&mut r.prog, Inst::Jump(0));
+                    emit(r, Box::get(inner));
+                }
+                usize after = Vec::len(&r.prog);
+                foreach (at in &splits)
+                {
+                    r.prog[*at] = if (*greedy) { Inst::Split { .first = *at + 1, .second = after } }
+                                  else { Inst::Split { .first = after, .second = *at + 1 } };
+                }
+            }
+        },
+    }
+}
+
+fn Regex::compile(StringView pattern) : Result<Regex, String>
+{
+    Parser p = Parser { .src = Vec::from_slice(StringView::as_bytes(pattern)), .at = 0, .groups = 0 };
+    Node tree = Parser::alternatives(&mut p)?;
+    if (Parser::more(&p)) { return Err(Parser::fail(&p, "an unmatched `)`")); }
+    Regex r = Regex { .prog = Vec::new(), .sets = Vec::new(), .slots = (p.groups + 1) * 2 };
+    Vec::push(&mut r.prog, Inst::Save(0));
+    emit(&mut r, &tree);
+    Vec::push(&mut r.prog, Inst::Save(1));
+    Vec::push(&mut r.prog, Inst::Matched);
+    Ok(r)
+}
+
+// The machine's threads at one position in the text: for each, where it
+// is in the program and what it has captured. `stamp` makes sure a place
+// in the program is entered at most once per position, which is what
+// keeps the time linear and makes loops over nothing harmless.
+struct Threads
+{
+    Vec<usize> pc;
+    Vec<usize> caps;        // `slots` entries per thread
+    Vec<u64> stamp;
+}
+
+struct Run
+{
+    Vec<Threads> lists;     // two: the threads here, and those at the next position
+    usize here;             // which of the two is "here"
+    Vec<usize> scratch;     // the captures of the thread being followed
+    u64 step;
+    u64 work;               // instructions followed, for the curious
+}
+
+// Follows jumps, splits, saves and assertions from `pc` until
+// instructions that consume a byte, and lists those.
+fn follow(ref<Regex, shared> r, ref<Threads, exclusive> list, ref<Vec<usize>, exclusive> caps, ref<u64, exclusive> work,
+          u64 step, usize pc, slice<u8, shared> text, usize at)
+{
+    if (list.stamp[pc] == step) { return; }
+    list.stamp[pc] = step;
+    *work += 1;
+    match (r.prog[pc])
+    {
+        Inst::Jump(to) : follow(r, list, caps, work, step, to, text, at),
+        Inst::Split { first, second } : {
+            follow(r, list, caps, work, step, first, text, at);
+            follow(r, list, caps, work, step, second, text, at);
+        },
+        Inst::Save(slot) : {
+            usize old = caps[slot];
+            caps[slot] = at;
+            follow(r, list, caps, work, step, pc + 1, text, at);
+            caps[slot] = old;
+        },
+        Inst::AtStart : {
+            if (at == 0) { follow(r, list, caps, work, step, pc + 1, text, at); }
+        },
+        Inst::AtEnd : {
+            if (at == slice_len(text)) { follow(r, list, caps, work, step, pc + 1, text, at); }
+        },
+        Inst::AtWordEdge : {
+            bool before = at > 0 && is_word(text[at - 1]);
+            bool after = at < slice_len(text) && is_word(text[at]);
+            if (before != after) { follow(r, list, caps, work, step, pc + 1, text, at); }
+        },
+        _ : {
+            Vec::push(&mut list.pc, pc);
+            Vec::extend_from(&mut list.caps, caps);
+        },
+    }
+}
+
+fn Run::new(ref<Regex, shared> r) : Run
+{
+    usize n = Vec::len(&r.prog);
+    Run {
+        .lists = Vec::from_fn(2, [n](usize i) : Threads
+        {
+            Threads { .pc = Vec::new(), .caps = Vec::new(), .stamp = Vec::filled(n, 0: u64) }
+        }),
+        .here = 0,
+        .scratch = Vec::filled(r.slots, NONE),
+        .step = 0,
+        .work = 0,
+    }
+}
+
+// The first match at or after `from`: the positions of the whole match in
+// slots 0 and 1, and of group n in slots 2n and 2n + 1 (NONE if unused).
+fn Regex::find_with(ref<Regex, shared> r, ref<Run, exclusive> run, slice<u8, shared> text, usize from) : Option<Vec<usize>>
+{
+    Vec<usize> best = Vec::new();
+    bool found = false;
+    usize here = run.here;
+    Vec::clear(&mut run.lists[here].pc);
+    Vec::clear(&mut run.lists[here].caps);
+    run.step += 1;
+    usize at = from;
+    while (true)
+    {
+        if (!found)
+        {
+            // A new attempt starts here, behind every attempt already running.
+            foreach (k in 0..r.slots) { run.scratch[k] = NONE; }
+            follow(r, &mut run.lists[here], &mut run.scratch, &mut run.work, run.step, 0, text, at);
+        }
+        usize threads = Vec::len(&run.lists[here].pc);
+        if (threads == 0)
+        {
+            // Nothing is running: stop if a match is in hand or the text
+            // is used up, else try from the next position.
+            if (found || at == slice_len(text)) { break; }
+            run.step += 1;
+            at += 1;
+            continue;
+        }
+        usize there = 1 - here;
+        run.step += 1;
+        Vec::clear(&mut run.lists[there].pc);
+        Vec::clear(&mut run.lists[there].caps);
+        foreach (t in 0..threads)
+        {
+            usize pc = run.lists[here].pc[t];
+            bool advance = false;
+            match (r.prog[pc])
+            {
+                Inst::Byte(b)  : { advance = at < slice_len(text) && text[at] == b; },
+                Inst::Any      : { advance = at < slice_len(text) && text[at] != 10; },
+                Inst::OneOf(s) : { advance = at < slice_len(text) && Set::has(&r.sets[s], text[at]); },
+                Inst::Matched : {
+                    // This thread wins over every thread after it.
+                    Vec::clear(&mut best);
+                    foreach (k in 0..r.slots) { Vec::push(&mut best, run.lists[here].caps[t * r.slots + k]); }
+                    found = true;
+                    break;
+                },
+                _              : {},
+            }
+            if (advance)
+            {
+                foreach (k in 0..r.slots) { run.scratch[k] = run.lists[here].caps[t * r.slots + k]; }
+                follow(r, &mut run.lists[there], &mut run.scratch, &mut run.work, run.step, pc + 1, text, at + 1);
+            }
+        }
+        here = there;
+        if (at == slice_len(text)) { break; }
+        at += 1;
+    }
+    run.here = here;
+    if (found) { Some(best) } else { None }
+}
+
+fn Regex::find(ref<Regex, shared> r, StringView text) : Option<Vec<usize>>
+{
+    Run run = Run::new(r);
+    Regex::find_with(r, &mut run, StringView::as_bytes(text), 0)
+}
+
+fn Regex::is_match(ref<Regex, shared> r, StringView text) : bool
+{
+    Option::is_some(&Regex::find(r, text))
+}
+
+// Every match in `text`, left to right, none overlapping: its start and end.
+fn Regex::find_all(ref<Regex, shared> r, StringView text) : Vec<usize>
+{
+    Vec<usize> all = Vec::new();
+    Run run = Run::new(r);
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    usize from = 0;
+    while (from <= slice_len(bytes))
+    {
+        if (Some(m) = Regex::find_with(r, &mut run, bytes, from))
+        {
+            Vec::push(&mut all, m[0]);
+            Vec::push(&mut all, m[1]);
+            // An empty match must not be found again in the same place.
+            from = if (m[1] == m[0]) { m[1] + 1 } else { m[1] };
+        }
+        else { break; }
+    }
+    all
+}
+
+// What group `n` of the match `m` captured, or None if it took no part.
+fn group(StringView text, ref<Vec<usize>, shared> m, usize n) : Option<StringView> from text
+{
+    if (n * 2 + 1 >= Vec::len(m) || m[n * 2] == NONE || m[n * 2 + 1] == NONE) { return None; }
+    Some(&text[m[n * 2]..m[n * 2 + 1]])
+}
+
+// The match of `pattern` in `text` as "whole|group 1|group 2", with `-`
+// for a group that took no part, or "no match".
+fn show(StringView pattern, StringView text) : String
+{
+    Regex r = match (Regex::compile(pattern))
+    {
+        Ok(r)  : r,
+        Err(e) : { return sprintf("error: %s", &e); },
+    };
+    String out = String::new();
+    if (Some(m) = Regex::find(&r, text))
+    {
+        foreach (n in 0..r.slots / 2)
+        {
+            if (n > 0) { String::append(&mut out, "|"); }
+            if (Some(part) = group(text, &m, n)) { String::append(&mut out, part); }
+            else { String::append(&mut out, "-"); }
+        }
+    }
+    else { String::append(&mut out, "no match"); }
+    out
+}
+
+struct Case
+{
+    str pattern;
+    str text;
+    str expect;
+}
+
+fn cases() : Vec<Case>
+{
+    Vec::from_slice(&[
+        Case { .pattern = "a+b", .text = "xaaab", .expect = "aaab" },
+        Case { .pattern = "colou?r", .text = "the colour red", .expect = "colour" },
+        Case { .pattern = "(\\w+)@(\\w+)\\.com", .text = "mail bob@example.com now", .expect = "bob@example.com|bob|example" },
+        Case { .pattern = "^\\d{3}-\\d{4}$", .text = "555-1234", .expect = "555-1234" },
+        Case { .pattern = "^\\d{3}-\\d{4}$", .text = "5555-1234", .expect = "no match" },
+        Case { .pattern = "<.+>", .text = "<a><b>", .expect = "<a><b>" },
+        Case { .pattern = "<.+?>", .text = "<a><b>", .expect = "<a>" },
+        Case { .pattern = "(a|ab)(c|bcd)(d*)", .text = "abcd", .expect = "abcd|a|bcd|" },
+        Case { .pattern = "[^aeiou\\s]+", .text = "rhythm and blues", .expect = "rhythm" },
+        Case { .pattern = "\\bcat\\b", .text = "concat cat", .expect = "cat" },
+        Case { .pattern = "(a*)*b", .text = "aaab", .expect = "aaab|aaa" },
+        Case { .pattern = "x*", .text = "abc", .expect = "" },
+        Case { .pattern = "(\\d+)-(\\d+)?", .text = "12-", .expect = "12-|12|-" },
+        Case { .pattern = "a{2,3}", .text = "aaaa", .expect = "aaa" },
+        Case { .pattern = "a{2,3}?", .text = "aaaa", .expect = "aa" },
+        Case { .pattern = "(?:ab)+c", .text = "xababc", .expect = "ababc" },
+        Case { .pattern = "(\\d{4})-(\\d\\d)-(\\d\\d)", .text = "due 2026-12-13.", .expect = "2026-12-13|2026|12|13" },
+        Case { .pattern = "[a-c-]+", .text = "x-a-b-z", .expect = "-a-b-" },
+        Case { .pattern = "a|b|", .text = "c", .expect = "" },
+        Case { .pattern = "(x+x+)+y", .text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", .expect = "no match" },
+        Case { .pattern = "a(b", .text = "", .expect = "error: `)` is expected at position 3" },
+        Case { .pattern = "*a", .text = "", .expect = "error: nothing to repeat at position 0" },
+    ])
+}
+
+unittest "every case gives the expected match"
+{
+    foreach (c in cases())
+    {
+        String got = show(c.pattern, c.text);
+        assert(&got == c.expect, "%s on %s gave %s", c.pattern, c.text, &got);
+    }
+}
+
+unittest "find_all finds each match once, and empty matches move on"
+{
+    Regex words = Result::unwrap(Regex::compile("\\w+"));
+    assert(Vec::len(&Regex::find_all(&words, "one two  three")) == 6);
+    Regex nothing = Result::unwrap(Regex::compile("x*"));
+    // An empty match before each of a, b, c and one at the end.
+    assert(Vec::len(&Regex::find_all(&nothing, "abc")) == 8);
+}
+
+fn demonstration() : bool
+{
+    bool all = true;
+    printf("  %-28s %-26s %s\n", "pattern", "text", "match | groups");
+    foreach (c in cases())
+    {
+        String got = show(c.pattern, c.text);
+        bool ok = &got == c.expect;
+        all = all && ok;
+        String text = if (str_len(c.text) > 24) { sprintf("%.21s...", c.text) } else { String::copy(c.text) };
+        printf("  %-28s %-26s %s  %s\n", c.pattern, &text, &got, if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗ WRONG\u{1b}[0m" });
+    }
+
+    // The pattern that hangs backtracking engines: a?a?...a?aa...a against
+    // aa...a. A backtracker tries 2^n ways before it finds the one that works.
+    printf("\n  The pattern (a?){n}a{n} against n letters a, which takes a backtracking engine 2^n steps:\n");
+    foreach (n in [10: usize, 20, 40, 80, 160])
+    {
+        String pattern = String::new();
+        String text = String::new();
+        foreach (i in 0..n) { String::append(&mut pattern, "a?"); }
+        foreach (i in 0..n)
+        {
+            String::append(&mut pattern, "a");
+            String::append(&mut text, "a");
+        }
+        Regex r = Result::unwrap(Regex::compile(&pattern));
+        Run run = Run::new(&r);
+        u64 t0 = monotonic_ns();
+        Option<Vec<usize>> m = Regex::find_with(&r, &mut run, StringView::as_bytes(&text), 0);
+        u64 micros = (monotonic_ns() - t0) / 1000;
+        bool ok = false;
+        if (Some(found) = m) { ok = found[0] == 0 && found[1] == n; }
+        all = all && ok;
+        printf("    n = %3d   %s in %6d microseconds, %8d machine steps\n", n, if (ok) { "matched" } else { "FAILED " }, micros, run.work);
+    }
+
+    printf("\n  Every number in a sentence, with find_all:\n    ");
+    str sentence = "In 1969, 2 people walked 384400 km from home; 53 years later, 0 have gone back.";
+    Regex number = Result::unwrap(Regex::compile("\\d+"));
+    Vec<usize> spans = Regex::find_all(&number, sentence);
+    StringView view = sentence;
+    usize shown = 0;
+    usize k = 0;
+    while (k < Vec::len(&spans))
+    {
+        printf("%s\u{1b}[1;33m%s\u{1b}[0m", &view[shown..spans[k]], &view[spans[k]..spans[k + 1]]);
+        shown = spans[k + 1];
+        k += 2;
+    }
+    printf("%s\n", &view[shown..StringView::len(view)]);
+    all = all && Vec::len(&spans) == 10;
+    all
+}
+
+fn grep(StringView pattern, StringView path) : u8
+{
+    Regex r = match (Regex::compile(pattern))
+    {
+        Ok(r) : r,
+        Err(e) : {
+            eprintf("regex: %s\n", &e);
+            return 2;
+        },
+    };
+    String text = match (if (path == "-") { read_all() } else { read_file(path) })
+    {
+        Ok(t) : t,
+        Err(e) : {
+            eprintf("regex: %s: %s\n", path, FileError::text(&e));
+            return 2;
+        },
+    };
+    Run run = Run::new(&r);
+    usize matching = 0;
+    foreach (number, line in StringView::lines(&text))
+    {
+        if (Some(m) = Regex::find_with(&r, &mut run, StringView::as_bytes(line), 0))
+        {
+            matching += 1;
+            printf("\u{1b}[32m%d\u{1b}[0m:%s\u{1b}[1;31m%s\u{1b}[0m%s\n", number + 1, &line[0..m[0]], &line[m[0]..m[1]],
+                   &line[m[1]..StringView::len(line)]);
+        }
+    }
+    if (matching == 0) { 1 } else { 0 }
+}
+
+fn main() : u8
+{
+    if (arg_count() == 2)
+    {
+        String pattern = Result::unwrap_or(arg(0), String::new());
+        String path = Result::unwrap_or(arg(1), String::new());
+        return grep(&pattern, &path);
+    }
+    if (arg_count() != 0)
+    {
+        eprintf("usage: regex [PATTERN FILE]\n");
+        return 2;
+    }
+    printf("A regular expression engine: parser, compiler, and a machine that runs every match at once.\n\n");
+    if (demonstration())
+    {
+        printf("\n  Every result is the expected one.\n");
+        0
+    }
+    else
+    {
+        printf("\n  SOMETHING IS WRONG.\n");
+        1
+    }
+}

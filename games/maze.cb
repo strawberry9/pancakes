@@ -1,0 +1,265 @@
+// maze.cb -- grows a perfectly fair maze, floods it, and walks the way out.
+//
+// The maze is made with Wilson's algorithm: start a random walk from a
+// cell that is not yet in the maze, erase every loop the walk makes, and
+// when it bumps into the maze, keep what is left of it. That sounds
+// arbitrary, and gives something exact: every possible maze is equally
+// likely. Then a flood spreads from the entrance, colouring each cell by
+// how far it is, and the shortest way out is read backwards from the exit.
+//
+//     cobc -o maze maze.cb
+//     ./maze                 a new maze each time
+//     ./maze 12 5            12 ms between frames (0: only the result), seed 5
+
+import std;
+
+const usize CW = 54;                // cells across
+const usize CH = 29;                // cells down
+const usize W = CW * 2 + 1;         // pixels: a cell, a wall, a cell, ...
+const usize H = CH * 2 + 2;         // one spare row to make H even
+const u32 UNSET = 0xFF000000;
+const u32 ROCK = 0x14141E;
+const u32 FLOOR = 0xDCDCD2;
+const u32 WALKER = 0xFF8C28;
+const u32 TRAIL = 0xFFFFFF;
+
+const array<i32, 4> DX = [0, 1, 0, -1];
+const array<i32, 4> DY = [-1, 0, 1, 0];
+const u8 NO_WAY = 4;
+
+struct Maze
+{
+    Vec<bool> inside;       // is the cell part of the maze yet
+    Vec<u8> exit;           // while walking: the way the walk last left the cell
+    Vec<u8> open;           // passages out of the cell, one bit per direction
+    Vec<u32> px;
+    String out;
+    u64 delay;
+    u64 frames;
+}
+
+// The neighbour of cell c in direction d, if there is one.
+fn step(usize c, usize d) : Option<usize>
+{
+    i32 x = narrow<i32>(c % CW) + DX[d];
+    i32 y = narrow<i32>(c / CW) + DY[d];
+    if (x < 0 || y < 0 || x >= narrow<i32>(CW) || y >= narrow<i32>(CH)) { return None; }
+    Some(narrow<usize>(y) * CW + narrow<usize>(x))
+}
+
+fn cell_pixel(usize c) : usize
+{
+    (c / CW * 2 + 1) * W + c % CW * 2 + 1
+}
+
+// The pixel of the wall between cell c and its neighbour in direction d.
+fn door_pixel(usize c, usize d) : usize
+{
+    narrow<usize>(narrow<i32>(cell_pixel(c)) + DX[d] + DY[d] * narrow<i32>(W))
+}
+
+fn present(ref<Maze, exclusive> m, str caption)
+{
+    m.frames += 1;
+    if (m.delay == 0) { return; }
+    String::clear(&mut m.out);
+    String::append(&mut m.out, "\u{1b}[H");
+    usize y = 0;
+    while (y + 1 < H)
+    {
+        u32 last_top = UNSET;
+        u32 last_bottom = UNSET;
+        foreach (x in 0..W)
+        {
+            u32 top = m.px[y * W + x];
+            u32 bottom = m.px[(y + 1) * W + x];
+            if (top != last_top)
+            {
+                String::appendf(&mut m.out, "\u{1b}[38;2;%d;%d;%dm", (top >> 16) & 255, (top >> 8) & 255, top & 255);
+                last_top = top;
+            }
+            if (bottom != last_bottom)
+            {
+                String::appendf(&mut m.out, "\u{1b}[48;2;%d;%d;%dm", (bottom >> 16) & 255, (bottom >> 8) & 255, bottom & 255);
+                last_bottom = bottom;
+            }
+            String::append(&mut m.out, "▀");
+        }
+        String::append(&mut m.out, "\u{1b}[0m\n");
+        y += 2;
+    }
+    printf("%s %s\u{1b}[K\n", &m.out, caption);
+    flush_stdout();
+    sleep_ms(m.delay);
+}
+
+// Paints the walk that starts at `from` and follows the exits to `to`.
+fn paint_walk(ref<Maze, exclusive> m, usize from, usize to, u32 colour)
+{
+    usize c = from;
+    while (c != to)
+    {
+        usize d = widen<usize>(m.exit[c]);
+        m.px[cell_pixel(c)] = colour;
+        m.px[door_pixel(c, d)] = colour;
+        c = Option::unwrap(step(c, d));
+    }
+    if (!m.inside[to]) { m.px[cell_pixel(to)] = colour; }
+}
+
+fn generate(ref<Maze, exclusive> m, ref<Rng, exclusive> rng) : u64
+{
+    u64 steps = 0;
+    Vec<usize> order = Vec::from_fn(CW * CH, [](usize i) : usize { i });
+    Rng::shuffle(rng, &mut order);
+    // The first cell is the whole maze to begin with.
+    usize seed = order[0];
+    m.inside[seed] = true;
+    m.px[cell_pixel(seed)] = FLOOR;
+    usize joined = 1;
+    foreach (k in 1..CW * CH)
+    {
+        usize start = order[k];
+        if (m.inside[start]) { continue; }
+        // Walk until the maze is reached. Recording only the way each
+        // cell was last left erases the loops by itself.
+        usize c = start;
+        u64 since = 0;
+        while (!m.inside[c])
+        {
+            usize d = narrow<usize>(Rng::below(rng, 4));
+            if (Some(next) = step(c, d))
+            {
+                m.exit[c] = narrow<u8>(d);
+                c = next;
+                steps += 1;
+                since += 1;
+                // Early walks are long, so they are shown less often.
+                u64 every = if (joined < 40) { 400 } else if (joined < 300) { 60 } else { 25 };
+                if (m.delay > 0 && since % every == 0)
+                {
+                    paint_walk(m, start, c, WALKER);
+                    present(m, "Wilson's algorithm: a random walk looks for the maze, forgetting its loops");
+                    paint_walk(m, start, c, ROCK);
+                }
+            }
+        }
+        // Keep the walk: carve it into the maze.
+        usize at = start;
+        while (at != c)
+        {
+            usize d = widen<usize>(m.exit[at]);
+            usize next = Option::unwrap(step(at, d));
+            m.inside[at] = true;
+            m.open[at] |= 1: u8 << narrow<u32>(d);
+            m.open[next] |= 1: u8 << narrow<u32>((d + 2) % 4);
+            m.px[cell_pixel(at)] = FLOOR;
+            m.px[door_pixel(at, d)] = FLOOR;
+            at = next;
+            joined += 1;
+        }
+        present(m, "Wilson's algorithm: a random walk looks for the maze, forgetting its loops");
+    }
+    steps
+}
+
+fn rainbow(f64 t) : u32
+{
+    f64 r = 0.5 + 0.5 * cos(6.2831853 * (t + 0.00));
+    f64 g = 0.5 + 0.5 * cos(6.2831853 * (t + 0.33));
+    f64 b = 0.5 + 0.5 * cos(6.2831853 * (t + 0.67));
+    (to_int<u32>(r * 200.0 + 30.0) << 16) | (to_int<u32>(g * 200.0 + 30.0) << 8) | to_int<u32>(b * 200.0 + 30.0)
+}
+
+struct Solution
+{
+    usize length;       // cells on the shortest way from corner to corner
+    usize farthest;     // the greatest distance of any cell from the entrance
+    usize dead_ends;
+}
+
+// Breadth-first search from the entrance; `m.exit` is reused to remember
+// the way back toward it.
+fn solve(ref<Maze, exclusive> m) : Solution
+{
+    usize goal = CW * CH - 1;
+    Vec<u32> dist = Vec::filled(CW * CH, max_value<u32>());
+    Vec<usize> queue = Vec::new();
+    Vec::push(&mut queue, 0);
+    dist[0] = 0;
+    m.exit[0] = NO_WAY;
+    m.px[cell_pixel(0)] = rainbow(0.0);
+    usize head = 0;
+    usize dead_ends = 0;
+    while (head < Vec::len(&queue))
+    {
+        usize c = queue[head];
+        head += 1;
+        if (count_ones(m.open[c]) == 1) { dead_ends += 1; }
+        foreach (d in 0..4: usize)
+        {
+            if ((m.open[c] & (1: u8 << narrow<u32>(d))) == 0) { continue; }
+            usize n = Option::unwrap(step(c, d));
+            if (dist[n] != max_value<u32>()) { continue; }
+            dist[n] = dist[c] + 1;
+            m.exit[n] = narrow<u8>((d + 2) % 4);
+            u32 colour = rainbow(to_float<f64>(dist[n]) / 260.0);
+            m.px[cell_pixel(n)] = colour;
+            m.px[door_pixel(c, d)] = colour;
+            Vec::push(&mut queue, n);
+        }
+        if (head % 14 == 0) { present(m, "Flooding from the top left: the colour is the distance walked"); }
+    }
+    usize farthest = widen<usize>(dist[queue[Vec::len(&queue) - 1]]);
+    // Walk back from the exit along the remembered ways.
+    usize c = goal;
+    usize length = 1;
+    while (m.exit[c] != NO_WAY)
+    {
+        usize d = widen<usize>(m.exit[c]);
+        m.px[cell_pixel(c)] = TRAIL;
+        m.px[door_pixel(c, d)] = TRAIL;
+        c = Option::unwrap(step(c, d));
+        length += 1;
+        if (length % 3 == 0) { present(m, "The shortest way, read backwards from the exit"); }
+    }
+    m.px[cell_pixel(c)] = TRAIL;
+    Solution { .length = length, .farthest = farthest, .dead_ends = dead_ends }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    u64 delay = arg_number(0, 12);
+    u64 seed = arg_number(1, os_random_u64() % 1000000);
+    Rng rng = Rng::new(seed);
+    Maze m = Maze {
+        .inside = Vec::filled(CW * CH, false),
+        .exit = Vec::filled(CW * CH, NO_WAY),
+        .open = Vec::filled(CW * CH, 0: u8),
+        .px = Vec::filled(W * H, ROCK),
+        .out = String::new(),
+        .delay = delay,
+        .frames = 0,
+    };
+    if (delay > 0) { printf("\u{1b}[2J\u{1b}[?25l"); }
+    u64 steps = generate(&mut m, &mut rng);
+    Solution s = solve(&mut m);
+    // The result is always shown, even when nothing was animated.
+    m.delay = max(delay, 1);
+    if (delay == 0) { printf("\u{1b}[2J"); }
+    present(&mut m, "Done.");
+    printf("\u{1b}[?25h Maze %d: %d cells, grown by a walk of %d steps. The way out is %d cells long;\n", seed, CW * CH, steps, s.length);
+    printf(" the deepest cell is %d steps in, and there are %d dead ends. (%d frames)\n", s.farthest, s.dead_ends, m.frames);
+}

@@ -1,0 +1,1633 @@
+// galaxies.cb -- two spiral galaxies fall together, in an SDL2 window.
+// Nothing to do but watch: 120,000 stars in two turning discs swing
+// past each other, are drawn out into long bridges and tails, fall
+// back, and settle into one. Then two new galaxies begin.
+//
+// It is a simulation, not a film. Each galaxy is a heavy centre with a
+// disc of stars in orbit about it. The two centres pull on each other
+// and on every star; a star pulls on nothing, which is the method
+// Toomre and Toomre used in 1972 to show that the tails seen on real
+// galaxies are what such an encounter leaves. Each step every star is
+// moved by the pull of both centres (a leapfrog step, the same sum for
+// all of them), and the centres, which in nature are slowed by the
+// stars they stir up, are slowed by a drag that stands for that, so
+// they spiral in and merge. In the units used, one step is about a
+// million years.
+//
+// The picture is made as a photograph is: every star adds its light to
+// the pixels it falls on, the sums are blurred a little for glow, and a
+// curve like film's turns light into brightness. The camera circles
+// slowly and moves in as the galaxies close.
+//
+// As in swarm.cb, SDL2 is reached through `unsafe extern fn`
+// declarations alone, and the simulation knows nothing of it.
+//
+//     cobc -o galaxies galaxies.cb           (needs SDL2's library)
+//     ./galaxies                 watch
+//     ./galaxies 7               the encounter that seed 7 gives
+//     ./galaxies 7 900 a.ppm     seed 7 for 900 frames, save the picture
+//     ./galaxies tell 7          no window: what happens, in lines
+//
+//     space              the next pair
+//     p                  pause
+//     esc, q             leave
+
+import std;
+
+// SDL2's library, by the path Debian and Ubuntu give it: that file is
+// there whenever SDL2 is installed at all. With the development package
+// (libsdl2-dev) this line can be `extern "SDL2";` and work anywhere.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_InitSubSystem(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_SetHint(rawptr<u8> name, rawptr<u8> value) : i32;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_CreateRenderer(rawptr<u8> window, i32 index, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyRenderer(rawptr<u8> renderer);
+unsafe extern fn SDL_CreateTexture(rawptr<u8> renderer, u32 format, i32 access, i32 w, i32 h) : rawptr<u8>;
+unsafe extern fn SDL_DestroyTexture(rawptr<u8> texture);
+unsafe extern fn SDL_UpdateTexture(rawptr<u8> texture, rawptr<u8> rect, rawptr<u8> pixels, i32 pitch) : i32;
+unsafe extern fn SDL_RenderClear(rawptr<u8> renderer) : i32;
+unsafe extern fn SDL_RenderCopy(rawptr<u8> renderer, rawptr<u8> texture, rawptr<u8> src, rawptr<u8> dst) : i32;
+unsafe extern fn SDL_RenderPresent(rawptr<u8> renderer);
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_OpenAudioDevice(rawptr<u8> device, i32 capture, rawptr<u8> wanted, rawptr<u8> got, i32 changes) : u32;
+unsafe extern fn SDL_CloseAudioDevice(u32 device);
+unsafe extern fn SDL_PauseAudioDevice(u32 device, i32 paused);
+unsafe extern fn SDL_QueueAudio(u32 device, rawptr<u8> data, u32 bytes) : i32;
+unsafe extern fn SDL_GetQueuedAudioSize(u32 device) : u32;
+
+const u32 SDL_INIT_AUDIO = 0x10;
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_RENDERER_PRESENTVSYNC = 4;
+const u32 SDL_PIXELFORMAT_ARGB8888 = 0x16362004;
+const i32 SDL_TEXTUREACCESS_STREAMING = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_KEYUP = 0x301;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+// SDL's code for a key that types a character is the character.
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_A = 97;
+const i32 KEY_D = 100;
+const i32 KEY_M = 109;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+const i32 KEY_RIGHT = 0x4000004F;
+const i32 KEY_LEFT = 0x40000050;
+const i32 KEY_UP = 0x40000052;
+
+// The picture; the window is twice the size, and SDL smooths the
+// stretch.
+const usize LW = 640;
+const usize LH = 400;
+const i32 WIDE = 640;
+const i32 HIGH = 400;
+const i32 ZOOM = 2;
+
+const f64 PI = 3.141592653589793;
+const usize STARS = 120000;
+const f64 DT = 0.02;            // one step, in the simulation's time
+const f64 MYR = 47.0;           // million years to one of its time units
+const f64 HALO = 0.2;           // how spread out a centre's pull on a star is
+const f64 APART = 8.0;          // how far apart the two begin
+const u64 STEP_NS = 16666667;   // sixty steps a second
+
+// xorshift64: all the chance in the game comes from one seed.
+struct Rng
+{
+    u64 s;
+}
+
+fn Rng::new(u64 seed) : Rng
+{
+    // Any state but zero will do, and no two seeds give the same one.
+    u64 s = seed ^ 0x9E3779B97F4A7C15;
+    Rng { .s = if (s == 0) { 1 } else { s } }
+}
+
+fn Rng::next(ref<Rng, exclusive> r) : u64
+{
+    u64 x = r.s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    r.s = x;
+    x
+}
+
+fn Rng::below(ref<Rng, exclusive> r, u32 n) : u32
+{
+    narrow<u32>((Rng::next(r) >> 16) % widen<u64>(n))
+}
+
+// A scrambling of n, the same every time: where the stars and the lumps
+// of the rocks are.
+fn scramble(u32 n) : u32
+{
+    u32 x = n;
+    x ^= x >> 16;
+    x = wrapping_mul(x, 0x7FEB352D: u32);
+    x ^= x >> 15;
+    x = wrapping_mul(x, 0x846CA68B: u32);
+    x ^ (x >> 16)
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Canvas
+{
+    Vec<u32> px;
+}
+
+fn Canvas::new() : Canvas
+{
+    Canvas { .px = Vec::filled(LW * LH, 0xFF000000: u32) }
+}
+
+fn plot(ref<Canvas, exclusive> c, i32 x, i32 y, u32 colour)
+{
+    if (x >= 0 && y >= 0 && x < WIDE && y < HIGH)
+    {
+        c.px[narrow<usize>(y) * LW + narrow<usize>(x)] = 0xFF000000 | colour;
+    }
+}
+
+fn fill(ref<Canvas, exclusive> c, i32 x, i32 y, i32 w, i32 h, u32 colour)
+{
+    foreach (py in max(y, 0)..min(y + h, HIGH))
+    {
+        foreach (px in max(x, 0)..min(x + w, WIDE))
+        {
+            c.px[narrow<usize>(py) * LW + narrow<usize>(px)] = 0xFF000000 | colour;
+        }
+    }
+}
+
+// A letter three pixels wide and five high: five digits, one a row, each
+// the row's three pixels as a number from 0 to 7.
+fn glyph(u8 ch) : str
+{
+    match (ch)
+    {
+        b'A' : "25755", b'B' : "65656", b'C' : "34443", b'D' : "65556", b'E' : "74647",
+        b'F' : "74644", b'G' : "34553", b'H' : "55755", b'I' : "72227", b'J' : "11156",
+        b'K' : "55655", b'L' : "44447", b'M' : "57555", b'N' : "65555", b'O' : "25552",
+        b'P' : "65644", b'Q' : "25563", b'R' : "65655", b'S' : "34216", b'T' : "72222",
+        b'U' : "55557", b'V' : "55552", b'W' : "55575", b'X' : "55255", b'Y' : "55222",
+        b'Z' : "71247", b'0' : "75557", b'1' : "26227", b'2' : "61247", b'3' : "61216",
+        b'4' : "55711", b'5' : "74616", b'6' : "34757", b'7' : "71222", b'8' : "75757",
+        b'9' : "75716", b':' : "02020", b'-' : "00700", b'!' : "22202", b'.' : "00002",
+        _    : "00000",
+    }
+}
+
+fn text_width(StringView s, i32 size) : i32
+{
+    narrow<i32>(StringView::len(s)) * 4 * size - size
+}
+
+fn text(ref<Canvas, exclusive> c, i32 x, i32 y, StringView s, i32 size, u32 colour)
+{
+    slice<u8, shared> letters = StringView::as_bytes(s);
+    foreach (i in 0..slice_len(letters))
+    {
+        slice<u8, shared> rows = StringView::as_bytes(glyph(letters[i]));
+        foreach (r in 0..5: usize)
+        {
+            u8 bits = rows[r] - b'0';
+            foreach (k in 0..3: i32)
+            {
+                if (((bits >> narrow<u32>(2 - k)) & 1) == 1)
+                {
+                    fill(c, x + (narrow<i32>(i) * 4 + k) * size, y + narrow<i32>(r) * size, size, size, colour);
+                }
+            }
+        }
+    }
+}
+
+fn centred(ref<Canvas, exclusive> c, i32 y, StringView s, i32 size, u32 colour)
+{
+    text(c, (WIDE - text_width(s, size)) / 2, y, s, size, colour);
+}
+
+// A colour between a and b, t parts of 256 of the way.
+fn blend(u32 a, u32 b, u32 t) : u32
+{
+    u32 r = (((a >> 16) & 255) * (256 - t) + ((b >> 16) & 255) * t) >> 8;
+    u32 g = (((a >> 8) & 255) * (256 - t) + ((b >> 8) & 255) * t) >> 8;
+    u32 bl = ((a & 255) * (256 - t) + (b & 255) * t) >> 8;
+    (r << 16) | (g << 8) | bl
+}
+
+// A number from 0 up to but not 1.
+fn unit(ref<Rng, exclusive> r) : f64
+{
+    to_float<f64>(Rng::next(r) >> 11) / 9007199254740992.0
+}
+
+// A galaxy's centre.
+struct Core
+{
+    f64 x;
+    f64 y;
+    f64 z;
+    f64 vx;
+    f64 vy;
+    f64 vz;
+    f64 mass;
+}
+
+struct Sim
+{
+    u64 seed;
+    f64 time;
+    Core a;
+    Core b;
+    f64 soft;           // how spread out the centres' pull on each other is
+    f64 drag;           // how strongly they are slowed when close
+    f64 merged_at;      // when they became one, or -1
+    Vec<f64> x;
+    Vec<f64> y;
+    Vec<f64> z;
+    Vec<f64> vx;
+    Vec<f64> vy;
+    Vec<f64> vz;
+    Vec<u32> tint;      // each star's colour, as bright as the star is
+    usize of_a;         // the first so many stars began in galaxy a
+}
+
+// The speed of a circular orbit r from a centre of mass m.
+fn round_speed(f64 m, f64 r) : f64
+{
+    f64 d2 = r * r + HALO * HALO;
+    sqrt(m * r * r / (d2 * sqrt(d2)))
+}
+
+fn separation(ref<Sim, shared> s) : f64
+{
+    f64 dx = s.b.x - s.a.x;
+    f64 dy = s.b.y - s.a.y;
+    f64 dz = s.b.z - s.a.z;
+    sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+// The energy of the two centres' motion about each other.
+fn energy(ref<Sim, shared> s) : f64
+{
+    f64 r = separation(s);
+    f64 ka = 0.5 * s.a.mass * (s.a.vx * s.a.vx + s.a.vy * s.a.vy + s.a.vz * s.a.vz);
+    f64 kb = 0.5 * s.b.mass * (s.b.vx * s.b.vx + s.b.vy * s.b.vy + s.b.vz * s.b.vz);
+    ka + kb - s.a.mass * s.b.mass / sqrt(r * r + s.soft * s.soft)
+}
+
+// A colour between two, with its brightness scaled by `bright`.
+fn star_tint(u32 from, u32 to, f64 t, f64 bright) : u32
+{
+    u32 c = blend(from, to, narrow<u32>(clamp(to_int<i32>(t * 256.0), 0, 256)));
+    u32 r = narrow<u32>(min(to_int<i32>(to_float<f64>((c >> 16) & 255) * bright), 255));
+    u32 g = narrow<u32>(min(to_int<i32>(to_float<f64>((c >> 8) & 255) * bright), 255));
+    u32 b = narrow<u32>(min(to_int<i32>(to_float<f64>(c & 255) * bright), 255));
+    (r << 16) | (g << 8) | b
+}
+
+// `count` stars about `c`: one in eight in a round bulge, the rest in a
+// thin disc with two spiral arms, each on a circular orbit. The disc is
+// tipped by `tilt` about its own x axis and then turned by `turn`.
+fn add_galaxy(ref<Sim, exclusive> s, ref<Rng, exclusive> rng, Core c, usize count, f64 tilt, f64 turn, u32 inner, u32 outer)
+{
+    f64 radius = 1.05 * sqrt(c.mass);
+    f64 ct = cos(tilt);
+    f64 st = sin(tilt);
+    f64 cn = cos(turn);
+    f64 sn = sin(turn);
+    foreach (k in 0..count)
+    {
+        f64 lx = 0.0;
+        f64 ly = 0.0;
+        f64 lz = 0.0;
+        f64 lvx = 0.0;
+        f64 lvy = 0.0;
+        f64 lvz = 0.0;
+        u32 tint = 0;
+        if (k % 8 == 0)
+        {
+            // The bulge: old yellow stars every way up.
+            f64 u = unit(rng);
+            f64 r = 0.03 + 0.3 * u * u;
+            f64 up = 2.0 * unit(rng) - 1.0;
+            f64 round = 2.0 * PI * unit(rng);
+            f64 flat = sqrt(1.0 - up * up);
+            lx = r * flat * cos(round);
+            ly = r * flat * sin(round);
+            lz = r * up * 0.7;
+            f64 v = round_speed(c.mass, sqrt(lx * lx + ly * ly + lz * lz));
+            lvx = -v * sin(round);
+            lvy = v * cos(round);
+            tint = star_tint(0xFFD890, 0xFFB060, u, 0.5 + 0.5 * unit(rng));
+        }
+        else
+        {
+            // The disc: denser toward the middle and along two arms.
+            f64 r = 0.0;
+            f64 round = 0.0;
+            f64 on_arm = 0.0;
+            while (true)
+            {
+                f64 u = unit(rng);
+                r = 0.05 + radius * u * u;
+                round = 2.0 * PI * unit(rng);
+                f64 swing = cos(round - 6.0 * sqrt(r));
+                on_arm = swing * swing;
+                if (unit(rng) < 0.25 + 0.75 * on_arm) { break; }
+            }
+            lx = r * cos(round);
+            ly = r * sin(round);
+            lz = (unit(rng) + unit(rng) - 1.0) * 0.04;
+            f64 v = round_speed(c.mass, r) * (0.97 + 0.06 * unit(rng));
+            lvx = -v * sin(round);
+            lvy = v * cos(round);
+            lvz = (unit(rng) - 0.5) * 0.04;
+            // Young blue stars out in the arms, and a few pink clouds.
+            f64 bright = 0.35 + 0.65 * unit(rng) * (0.5 + on_arm);
+            tint = if (on_arm > 0.8 && unit(rng) < 0.07) { star_tint(0xFF3C78, 0xFF3C78, 0.0, 1.0) }
+                   else { star_tint(inner, outer, r / radius + 0.3 * on_arm, bright) };
+        }
+        // Tip, then turn, the place and the motion alike.
+        f64 ty = ly * ct - lz * st;
+        f64 tz = ly * st + lz * ct;
+        f64 tvy = lvy * ct - lvz * st;
+        f64 tvz = lvy * st + lvz * ct;
+        Vec::push(&mut s.x, c.x + lx * cn - ty * sn);
+        Vec::push(&mut s.y, c.y + lx * sn + ty * cn);
+        Vec::push(&mut s.z, c.z + tz);
+        Vec::push(&mut s.vx, c.vx + lvx * cn - tvy * sn);
+        Vec::push(&mut s.vy, c.vy + lvx * sn + tvy * cn);
+        Vec::push(&mut s.vz, c.vz + tvz);
+        Vec::push(&mut s.tint, tint);
+    }
+}
+
+// Two centres on their way to a near miss: masses `ma` and `mb`,
+// `APART` apart, falling from rest far away (so with just the speed to
+// part again for ever, were nothing to slow them), on a path whose
+// nearest point would be `nearest` were they points. No stars yet.
+fn Sim::bare(f64 ma, f64 mb, f64 nearest, f64 from) : Sim
+{
+    f64 soft = 0.3;
+    f64 total = ma + mb;
+    f64 speed2 = 2.0 * total / sqrt(APART * APART + soft * soft);
+    f64 across = sqrt(2.0 * total * nearest) / APART;
+    f64 inward = sqrt(max(speed2 - across * across, 0.0));
+    f64 cf = cos(from);
+    f64 sf = sin(from);
+    // b from a: APART along `from`, moving inward and to the left.
+    f64 rx = APART * cf;
+    f64 ry = APART * sf;
+    f64 wx = -inward * cf - across * sf;
+    f64 wy = -inward * sf + across * cf;
+    Core a = Core { .x = -rx * mb / total, .y = -ry * mb / total, .z = 0.0, .vx = -wx * mb / total, .vy = -wy * mb / total,
+                    .vz = 0.0, .mass = ma };
+    Core b = Core { .x = rx * ma / total, .y = ry * ma / total, .z = 0.0, .vx = wx * ma / total, .vy = wy * ma / total, .vz = 0.0,
+                    .mass = mb };
+    Sim { .seed = 0, .time = 0.0, .a = a, .b = b, .soft = soft, .drag = 0.14, .merged_at = -1.0, .x = Vec::new(), .y = Vec::new(),
+          .z = Vec::new(), .vx = Vec::new(), .vy = Vec::new(), .vz = Vec::new(), .tint = Vec::new(), .of_a = 0 }
+}
+
+// The encounter that `seed` gives, with `stars` stars shared between
+// the two by mass.
+fn Sim::new(u64 seed, usize stars) : Sim
+{
+    Rng rng = Rng::new(seed);
+    // Seeds next to each other begin alike: the first few numbers are let go.
+    foreach (k in 0..16) { _ = Rng::next(&mut rng); }
+    f64 mb = 0.5 + 0.5 * unit(&mut rng);
+    f64 nearest = 1.3 + 0.6 * unit(&mut rng);
+    Sim s = Sim::bare(1.0, mb, nearest, 2.0 * PI * unit(&mut rng));
+    s.seed = seed;
+    s.of_a = to_int<usize>(to_float<f64>(stars) / (1.0 + mb));
+    // The first turns the way the two pass, which draws the longest
+    // tails; the second is tipped any way at all.
+    f64 tilt_a = 0.7 * unit(&mut rng);
+    f64 turn_a = 2.0 * PI * unit(&mut rng);
+    f64 tilt_b = 2.2 * unit(&mut rng);
+    f64 turn_b = 2.0 * PI * unit(&mut rng);
+    Core a = s.a;
+    Core b = s.b;
+    usize of_a = s.of_a;
+    add_galaxy(&mut s, &mut rng, a, of_a, tilt_a, turn_a, 0xFFC878, 0x5A84FF);
+    add_galaxy(&mut s, &mut rng, b, stars - of_a, tilt_b, turn_b, 0xFFDCA8, 0x40C8F0);
+    settle(&mut s);
+    s
+}
+
+const usize THREADS = 4;
+
+// A share of the stars moved one step: each one's speed changed by the
+// pull of both centres for DT, and then its place by its speed.
+fn push_stars(slice<f64, exclusive> x, slice<f64, exclusive> y, slice<f64, exclusive> z, slice<f64, exclusive> vx,
+              slice<f64, exclusive> vy, slice<f64, exclusive> vz, Core a, Core b)
+{
+    f64 h2 = HALO * HALO;
+    foreach (i in 0..slice_len(x))
+    {
+        f64 ax = x[i] - a.x;
+        f64 ay = y[i] - a.y;
+        f64 az = z[i] - a.z;
+        f64 da = ax * ax + ay * ay + az * az + h2;
+        f64 pa = DT * a.mass / (da * sqrt(da));
+        f64 bx = x[i] - b.x;
+        f64 by = y[i] - b.y;
+        f64 bz = z[i] - b.z;
+        f64 db = bx * bx + by * by + bz * bz + h2;
+        f64 pb = DT * b.mass / (db * sqrt(db));
+        vx[i] -= ax * pa + bx * pb;
+        vy[i] -= ay * pa + by * pb;
+        vz[i] -= az * pa + bz * pb;
+        x[i] += vx[i] * DT;
+        y[i] += vy[i] * DT;
+        z[i] += vz[i] * DT;
+    }
+}
+
+// The stars' speeds put half a step behind their places, which is where
+// the leapfrog step wants them: each is pulled backward for half of DT.
+fn settle(ref<Sim, exclusive> s)
+{
+    Core a = s.a;
+    Core b = s.b;
+    f64 h2 = HALO * HALO;
+    foreach (i in 0..Vec::len(&s.x))
+    {
+        f64 ax = s.x[i] - a.x;
+        f64 ay = s.y[i] - a.y;
+        f64 az = s.z[i] - a.z;
+        f64 da = ax * ax + ay * ay + az * az + h2;
+        f64 pa = 0.5 * DT * a.mass / (da * sqrt(da));
+        f64 bx = s.x[i] - b.x;
+        f64 by = s.y[i] - b.y;
+        f64 bz = s.z[i] - b.z;
+        f64 db = bx * bx + by * by + bz * bz + h2;
+        f64 pb = 0.5 * DT * b.mass / (db * sqrt(db));
+        s.vx[i] += ax * pa + bx * pb;
+        s.vy[i] += ay * pa + by * pb;
+        s.vz[i] += az * pa + bz * pb;
+    }
+}
+
+// The centres' speeds changed by their pull on each other for time `h`.
+fn kick_cores(ref<Sim, exclusive> s, f64 h)
+{
+    f64 dx = s.b.x - s.a.x;
+    f64 dy = s.b.y - s.a.y;
+    f64 dz = s.b.z - s.a.z;
+    f64 d2 = dx * dx + dy * dy + dz * dz + s.soft * s.soft;
+    f64 p = h / (d2 * sqrt(d2));
+    s.a.vx += dx * p * s.b.mass;
+    s.a.vy += dy * p * s.b.mass;
+    s.a.vz += dz * p * s.b.mass;
+    s.b.vx -= dx * p * s.a.mass;
+    s.b.vy -= dy * p * s.a.mass;
+    s.b.vz -= dz * p * s.a.mass;
+}
+
+// One step of DT. The stars, a quarter to a thread, are pulled and moved (a leapfrog step:
+// their speeds are half a step out of time with their places). The
+// centres are pulled for half the step, moved, and pulled again; then
+// the drag.
+fn Sim::step(ref<Sim, exclusive> s)
+{
+    Core a = s.a;
+    Core b = s.b;
+    {
+        // A quarter of the stars to each of four threads. Each part is
+        // given a name before it is lent: see the notes on speed.
+        Vec<slice<f64, exclusive>> xs = slice_parts(&mut s.x, THREADS);
+        Vec<slice<f64, exclusive>> ys = slice_parts(&mut s.y, THREADS);
+        Vec<slice<f64, exclusive>> zs = slice_parts(&mut s.z, THREADS);
+        Vec<slice<f64, exclusive>> vxs = slice_parts(&mut s.vx, THREADS);
+        Vec<slice<f64, exclusive>> vys = slice_parts(&mut s.vy, THREADS);
+        Vec<slice<f64, exclusive>> vzs = slice_parts(&mut s.vz, THREADS);
+        Vec<handle<void>> threads = Vec::new();
+        while (Vec::len(&xs) > 0)
+        {
+            slice<f64, exclusive> px = Vec::remove(&mut xs, 0);
+            slice<f64, exclusive> py = Vec::remove(&mut ys, 0);
+            slice<f64, exclusive> pz = Vec::remove(&mut zs, 0);
+            slice<f64, exclusive> pvx = Vec::remove(&mut vxs, 0);
+            slice<f64, exclusive> pvy = Vec::remove(&mut vys, 0);
+            slice<f64, exclusive> pvz = Vec::remove(&mut vzs, 0);
+            Vec::push(&mut threads, spawn(push_stars, px, py, pz, pvx, pvy, pvz, a, b));
+        }
+        foreach (t in threads) { join(t); }
+    }
+    kick_cores(s, DT / 2.0);
+    s.a.x += s.a.vx * DT;
+    s.a.y += s.a.vy * DT;
+    s.a.z += s.a.vz * DT;
+    s.b.x += s.b.vx * DT;
+    s.b.y += s.b.vy * DT;
+    s.b.z += s.b.vz * DT;
+    kick_cores(s, DT / 2.0);
+
+    // Close together, each ploughs through the other's stars and is
+    // slowed: their speed past each other is cut, shared by mass so
+    // that the pair as a whole keeps its motion.
+    f64 r = separation(s);
+    f64 q = r / 1.5;
+    f64 cut = min(s.drag * DT / (1.0 + q * q * q * q), 0.5);
+    f64 total = s.a.mass + s.b.mass;
+    f64 wx = s.b.vx - s.a.vx;
+    f64 wy = s.b.vy - s.a.vy;
+    f64 wz = s.b.vz - s.a.vz;
+    s.a.vx += wx * cut * s.b.mass / total;
+    s.a.vy += wy * cut * s.b.mass / total;
+    s.a.vz += wz * cut * s.b.mass / total;
+    s.b.vx -= wx * cut * s.a.mass / total;
+    s.b.vy -= wy * cut * s.a.mass / total;
+    s.b.vz -= wz * cut * s.a.mass / total;
+    s.time += DT;
+    if (s.merged_at < 0.0 && r < 0.2 && sqrt(wx * wx + wy * wy + wz * wz) < 1.2) { s.merged_at = s.time; }
+}
+
+// How many stars are more than `far` from both centres.
+fn flung(ref<Sim, shared> s, f64 far) : usize
+{
+    slice<f64, shared> x = &s.x;
+    slice<f64, shared> y = &s.y;
+    slice<f64, shared> z = &s.z;
+    usize n = 0;
+    foreach (i in 0..slice_len(x))
+    {
+        f64 ax = x[i] - s.a.x;
+        f64 ay = y[i] - s.a.y;
+        f64 az = z[i] - s.a.z;
+        f64 bx = x[i] - s.b.x;
+        f64 by = y[i] - s.b.y;
+        f64 bz = z[i] - s.b.z;
+        if (ax * ax + ay * ay + az * az > far * far && bx * bx + by * by + bz * bz > far * far) { n += 1; }
+    }
+    n
+}
+
+// Where the camera is: how far round, how far tipped from looking
+// straight down on the centres' plane, and half the width it takes in.
+struct View
+{
+    f64 round;
+    f64 tip;
+    f64 half;
+}
+
+const f64 CAMERA = 16.0;        // how far the camera is from the middle
+
+// Where a point is in the picture: across, down, and how far off.
+fn project(View v, f64 x, f64 y, f64 z) : array<f64, 3>
+{
+    f64 x1 = x * cos(v.round) - y * sin(v.round);
+    f64 y1 = x * sin(v.round) + y * cos(v.round);
+    f64 y2 = y1 * cos(v.tip) - z * sin(v.tip);
+    f64 z2 = y1 * sin(v.tip) + z * cos(v.tip);
+    f64 off = CAMERA - z2;
+    f64 scale = to_float<f64>(WIDE / 2) * CAMERA / v.half;
+    [to_float<f64>(WIDE / 2) + scale * x1 / off, to_float<f64>(HIGH / 2) - scale * y2 / off, off]
+}
+
+// The light gathered for one picture, and what turns it into one.
+struct Plate
+{
+    Vec<u64> light;     // a pixel's red, green and blue, 21 bits each
+    Vec<u32> glow;      // the same summed over squares of four by four, then blurred
+    Vec<u8> lit;        // which squares any light fell in
+    Vec<u32> spare;
+    Vec<u32> above;     // two rows of the glow stretched to the picture's width
+    Vec<u32> below;
+    Vec<u32> curve;     // light to brightness, 0 to 255
+    Vec<u32> share;     // that brightness over the light, times 65,536
+}
+
+const usize GW = 160;
+const usize GH = 100;
+const usize CURVE = 8192;
+const u64 FIELD = 0x1FFFFF;
+// The top three bits of each colour: a pixel with any of them set is
+// far past white, and is given no more.
+const u64 FULL = 0x1C0000 | (0x1C0000 << 21) | (0x1C0000 << 42);
+
+fn Plate::new() : Plate
+{
+    Vec<u32> curve = Vec::new();
+    // Like film: brightness rises fast at first and never quite reaches
+    // white. One star at its brightest, alone on a pixel, is 127 steps
+    // along.
+    foreach (i in 0..CURVE) { Vec::push(&mut curve, to_int<u32>(255.99 * (1.0 - exp(-to_float<f64>(i) / 180.0)))); }
+    Vec<u32> share = Vec::new();
+    foreach (i in 0..CURVE) { Vec::push(&mut share, if (i == 0) { 0 } else { ((curve[i] << 16) + narrow<u32>(i) - 1) / narrow<u32>(i) }); }
+    Plate { .light = Vec::filled(LW * LH, 0: u64), .glow = Vec::filled(GW * GH * 3, 0: u32), .lit = Vec::filled(GW * GH, 0: u8),
+            .spare = Vec::filled(GW * GH * 3, 0: u32), .above = Vec::filled(LW * 3, 0: u32), .below = Vec::filled(LW * 3, 0: u32),
+            .curve = curve, .share = share }
+}
+
+// A number from 0 to a million or so, rounded to a whole one, by way of
+// its bits: adding 2 to the 52nd leaves the whole number in the low
+// bits. (`to_int` checks its argument, and costs ten times as much.)
+fn whole(f64 x) : u64
+{
+    reinterpret<u64>(x + 4503599627370496.0) & 0xFFFFF
+}
+
+// Light of colour `tint` and strength `gain` added at (fx, fy), shared
+// among the four pixels round it by how near each is, in quarters. The
+// three colours go into one number, so that a pixel is one sum and not
+// three; and the square of four by four it fell in is marked.
+fn expose(slice<u64, exclusive> light, slice<u8, exclusive> lit, f64 fx, f64 fy, u32 tint, u32 gain)
+{
+    if (!(fx >= 0.0 && fy >= 0.0 && fx < to_float<f64>(WIDE - 2) && fy < to_float<f64>(HIGH - 2))) { return; }
+    u64 qx = whole(fx * 4.0);
+    u64 qy = whole(fy * 4.0);
+    usize ix = narrow<usize>(qx >> 2);
+    usize iy = narrow<usize>(qy >> 2);
+    u64 wx = qx & 3;
+    u64 wy = qy & 3;
+    // `gain` is in 256ths.
+    u32 r = (((tint >> 16) & 255) * gain) >> 15;
+    u32 g = (((tint >> 8) & 255) * gain) >> 15;
+    u32 b = ((tint & 255) * gain) >> 15;
+    lit[(iy >> 2) * GW + (ix >> 2)] = 1;
+    u64 all = (widen<u64>(r) << 42) | (widen<u64>(g) << 21) | widen<u64>(b);
+    usize at = iy * LW + ix;
+    if ((light[at] & FULL) != 0) { return; }
+    light[at] += all * ((4 - wx) * (4 - wy));
+    light[at + 1] += all * (wx * (4 - wy));
+    light[at + LW] += all * ((4 - wx) * wy);
+    light[at + LW + 1] += all * (wx * wy);
+}
+
+// The sky: 700 stars so far off that they turn with the camera and
+// never come nearer.
+fn light_sky(slice<u64, exclusive> light, slice<u8, exclusive> lit, View v, u32 fade)
+{
+    f64 cr = cos(v.round);
+    f64 sr = sin(v.round);
+    f64 ct = cos(v.tip);
+    f64 st = sin(v.tip);
+    foreach (k in 0..700: u32)
+    {
+        f64 up = to_float<f64>(scramble(k * 3) % 20001) / 10000.0 - 1.0;
+        f64 about = to_float<f64>(scramble(k * 3 + 1) % 62832) / 10000.0;
+        f64 flat = sqrt(1.0 - up * up);
+        f64 x = flat * cos(about);
+        f64 y = flat * sin(about);
+        f64 x1 = x * cr - y * sr;
+        f64 y1 = x * sr + y * cr;
+        f64 y2 = y1 * ct - up * st;
+        f64 z2 = y1 * st + up * ct;
+        if (z2 > -0.15) { continue; }
+        u32 shade = 60 + scramble(k * 3 + 2) % 150;
+        u32 tint = blend(0x9AB0FF, 0xFFE0C0, scramble(k + 9000) % 256);
+        expose(light, lit, to_float<f64>(WIDE / 2) + 540.0 * x1 / -z2, to_float<f64>(HIGH / 2) - 540.0 * y2 / -z2, tint,
+               shade * fade / 8);
+    }
+}
+
+// Every star's light, each where `project` puts it.
+fn light_stars(slice<u64, exclusive> light, slice<u8, exclusive> lit, slice<f64, shared> x, slice<f64, shared> y, slice<f64, shared> z, slice<u32, shared> tint, View v, u32 gain)
+{
+    f64 cr = cos(v.round);
+    f64 sr = sin(v.round);
+    f64 ct = cos(v.tip);
+    f64 st = sin(v.tip);
+    f64 mid_x = to_float<f64>(WIDE / 2);
+    f64 mid_y = to_float<f64>(HIGH / 2);
+    f64 scale = mid_x * CAMERA / v.half;
+    foreach (i in 0..slice_len(x))
+    {
+        f64 x1 = x[i] * cr - y[i] * sr;
+        f64 y1 = x[i] * sr + y[i] * cr;
+        f64 y2 = y1 * ct - z[i] * st;
+        f64 off = CAMERA - (y1 * st + z[i] * ct);
+        if (off < 1.0) { continue; }
+        f64 near = scale / off;
+        expose(light, lit, mid_x + x1 * near, mid_y - y2 * near, tint[i], gain);
+    }
+}
+
+// A running mean of five along a line of `n` squares of the glow, from
+// `from` to `to`: the line starts at `first`, and its squares are
+// `stride` apart.
+fn smooth_line(slice<u32, shared> from, slice<u32, exclusive> to, usize first, usize stride, usize n)
+{
+    foreach (ch in 0..3: usize)
+    {
+        // The sum of the five about square 0, the edge standing in for what is past it.
+        u32 sum = from[first + ch] * 3 + from[first + stride + ch] + from[first + 2 * stride + ch];
+        foreach (k in 0..n)
+        {
+            to[first + k * stride + ch] = sum / 5;
+            usize leaving = if (k >= 2) { k - 2 } else { 0 };
+            usize coming = min(k + 3, n - 1);
+            sum = sum + from[first + coming * stride + ch] - from[first + leaving * stride + ch];
+        }
+    }
+}
+
+// The glow: in every square that light fell in, its sixteen pixels'
+// light summed; then three passes of the running mean each way, which is
+// close to a soft round blur.
+fn gather(slice<u64, shared> light, slice<u8, shared> lit, slice<u32, exclusive> glow)
+{
+    foreach (square in 0..GW * GH)
+    {
+        if (lit[square] == 0) { continue; }
+        usize first = (square / GW) * 4 * LW + (square % GW) * 4;
+        u32 r = 0;
+        u32 g = 0;
+        u32 b = 0;
+        foreach (dy in 0..4: usize)
+        {
+            foreach (dx in 0..4: usize)
+            {
+                u64 all = light[first + dy * LW + dx];
+                r += narrow<u32>(all >> 42);
+                g += narrow<u32>((all >> 21) & FIELD);
+                b += narrow<u32>(all & FIELD);
+            }
+        }
+        glow[square * 3] = r;
+        glow[square * 3 + 1] = g;
+        glow[square * 3 + 2] = b;
+    }
+}
+
+// Which squares have anything to show: light of their own, or enough
+// glow to change a pixel.
+fn mark_busy(slice<u8, exclusive> lit, slice<u32, shared> glow)
+{
+    foreach (square in 0..GW * GH)
+    {
+        if ((glow[square * 3] | glow[square * 3 + 1] | glow[square * 3 + 2]) >= 16) { lit[square] = 1; }
+    }
+}
+
+fn make_glow(ref<Plate, exclusive> p)
+{
+    gather(&p.light, &p.lit, &mut p.glow);
+    foreach (pass in 0..3)
+    {
+        foreach (gy in 0..GH) { smooth_line(&p.glow, &mut p.spare, gy * GW * 3, 3, GW); }
+        foreach (gx in 0..GW) { smooth_line(&p.spare, &mut p.glow, gx * 3, GW * 3, GH); }
+    }
+    mark_busy(&mut p.lit, &p.glow);
+}
+
+// Row `gy` of the glow stretched to the picture's width: each pixel's
+// value read between the two squares it lies between, times four.
+fn stretch_row(slice<u32, shared> glow, slice<u32, exclusive> out, usize gy)
+{
+    foreach (x in 0..LW)
+    {
+        // The squares are centred two pixels in.
+        usize sx = if (x >= 2) { x - 2 } else { 0 };
+        usize gx = min(sx >> 2, GW - 2);
+        u32 fx = narrow<u32>(min(sx - gx * 4, 4));
+        usize g0 = (gy * GW + gx) * 3;
+        out[x * 3] = glow[g0] * (4 - fx) + glow[g0 + 3] * fx;
+        out[x * 3 + 1] = glow[g0 + 1] * (4 - fx) + glow[g0 + 4] * fx;
+        out[x * 3 + 2] = glow[g0 + 2] * (4 - fx) + glow[g0 + 5] * fx;
+    }
+}
+
+// The picture: for each pixel its own light, and as much again of the
+// glow about it, turned to brightness by the curve; and the light
+// wiped for the next picture. A square with nothing to show is four
+// black pixels and no sums.
+fn develop_rows(slice<u32, exclusive> px, slice<u64, exclusive> light, slice<u8, shared> busy, slice<u32, shared> glow,
+                slice<u32, exclusive> above, slice<u32, exclusive> below, slice<u32, shared> shares)
+{
+    usize have = GH;        // the glow row `above` holds, or none yet
+    foreach (y in 0..LH)
+    {
+        usize sy = if (y >= 2) { y - 2 } else { 0 };
+        usize gy = min(sy >> 2, GH - 2);
+        u32 fy = narrow<u32>(min(sy - gy * 4, 4));
+        if (gy != have)
+        {
+            stretch_row(glow, above, gy);
+            stretch_row(glow, below, gy + 1);
+            have = gy;
+        }
+        usize row = y * LW;
+        usize squares = (y >> 2) * GW;
+        foreach (bx in 0..GW)
+        {
+            usize first = row + bx * 4;
+            if (busy[squares + bx] == 0)
+            {
+                px[first] = 0xFF000000;
+                px[first + 1] = 0xFF000000;
+                px[first + 2] = 0xFF000000;
+                px[first + 3] = 0xFF000000;
+                continue;
+            }
+            foreach (dx in 0..4: usize)
+            {
+                u64 all = light[first + dx];
+                light[first + dx] = 0;
+                usize k = (bx * 4 + dx) * 3;
+                // A square is sixteen pixels' light, and the stretched
+                // rows are times four and here times four again: so
+                // over 256 for a pixel's worth, and 8 for the curve's
+                // step.
+                u32 r = narrow<u32>((all >> 42) >> 3) + ((above[k] * (4 - fy) + below[k] * fy) >> 11);
+                u32 g = narrow<u32>(((all >> 21) & FIELD) >> 3) + ((above[k + 1] * (4 - fy) + below[k + 1] * fy) >> 11);
+                u32 b = narrow<u32>((all & FIELD) >> 3) + ((above[k + 2] * (4 - fy) + below[k + 2] * fy) >> 11);
+                u32 most = max(r, max(g, b));
+                if (most == 0)
+                {
+                    px[first + dx] = 0xFF000000;
+                    continue;
+                }
+                // Far past white the colour washes out, as it does on film.
+                if (most > 1024)
+                {
+                    u32 wash = min((most - 1024) >> 4, 256);
+                    r += ((most - r) >> 8) * wash;
+                    g += ((most - g) >> 8) * wash;
+                    b += ((most - b) >> 8) * wash;
+                }
+                // The brightest of the three goes through the curve, and
+                // the other two keep their share of it: the colour stays.
+                // (The division is looked up, but for the few pixels far past white.)
+                u64 share = if (most < 8192) { widen<u64>(shares[narrow<usize>(most)]) } else { widen<u64>(((255 << 16) + most - 1) / most) };
+                // (Rounded up, so that white is quite white.)
+                px[first + dx] = 0xFF000000 | (narrow<u32>(min((widen<u64>(r) * share) >> 16, 255)) << 16)
+                                 | (narrow<u32>(min((widen<u64>(g) * share) >> 16, 255)) << 8)
+                                 | narrow<u32>(min((widen<u64>(b) * share) >> 16, 255));
+            }
+        }
+    }
+}
+
+// The plate developed into the canvas, and wiped.
+fn develop(ref<Plate, exclusive> p, ref<Canvas, exclusive> c)
+{
+    make_glow(p);
+    develop_rows(&mut c.px, &mut p.light, &p.lit, &p.glow, &mut p.above, &mut p.below, &p.share);
+    slice<u32, exclusive> glow = &mut p.glow;
+    foreach (i in 0..slice_len(glow)) { glow[i] = 0; }
+    slice<u8, exclusive> lit = &mut p.lit;
+    foreach (i in 0..slice_len(lit)) { lit[i] = 0; }
+}
+
+// The show: the simulation, the camera, and where in its course it is.
+struct Show
+{
+    Sim sim;
+    View view;
+    u64 frames;
+    i32 closing;        // frames of fading out left, or -1
+    bool finished;
+}
+
+fn Show::new(u64 seed) : Show
+{
+    Show::with(seed, STARS)
+}
+
+fn Show::with(u64 seed, usize stars) : Show
+{
+    Sim sim = Sim::new(seed, stars);
+    f64 round = to_float<f64>(seed % 628) / 100.0;
+    Show { .sim = sim, .view = View { .round = round, .tip = 0.9, .half = 6.8 }, .frames = 0, .closing = -1, .finished = false }
+}
+
+// One frame: a step of the simulation, and the camera a little on.
+fn Show::frame(ref<Show, exclusive> s)
+{
+    Sim::step(&mut s.sim);
+    s.frames += 1;
+    s.view.round += 0.0016;
+    s.view.tip = 0.85 + 0.3 * sin(to_float<f64>(s.frames) * 0.0023);
+    // Wide enough for both, and never so near that the tails are lost.
+    f64 want = max(0.55 * separation(&s.sim) + 2.4, 3.9);
+    s.view.half += (want - s.view.half) * 0.012;
+    if (s.closing < 0)
+    {
+        bool settled = s.sim.merged_at >= 0.0 && s.sim.time > s.sim.merged_at + 9.0;
+        if (settled || s.sim.time > 110.0) { s.closing = 120; }
+    }
+    else if (s.closing > 0) { s.closing -= 1; }
+    else { s.finished = true; }
+}
+
+// How bright the picture is just now, in 256ths: it fades in at the
+// start and out at the end.
+fn Show::fade(ref<Show, shared> s) : u32
+{
+    u32 f = narrow<u32>(min(s.frames * 2, 256));
+    if (s.closing >= 0) { f = min(f, narrow<u32>(s.closing) * 256 / 120); }
+    f
+}
+
+// The picture: far stars fixed in the sky, every star of the two
+// galaxies, the glow, and a line of words.
+fn draw(ref<Show, shared> s, ref<Plate, exclusive> p, ref<Canvas, exclusive> c)
+{
+    View v = s.view;
+    u32 fade = Show::fade(s);
+    light_sky(&mut p.light, &mut p.lit, v, fade);
+    // Moving in spreads the same stars over more pixels, so each is
+    // made brighter, though by less than as much: the picture is
+    // allowed to thin a little as it grows.
+    f64 wide = 6.8 / v.half;
+    u32 gain = narrow<u32>(to_int<i32>(8.0 * powf(wide, 1.3) * to_float<f64>(fade)));
+    light_stars(&mut p.light, &mut p.lit, &s.sim.x, &s.sim.y, &s.sim.z, &s.sim.tint, v, gain);
+    develop(p, c);
+
+    String words = String::new();
+    String::appendf(&mut words, "%d MILLION YEARS", to_int<u64>(s.sim.time * MYR));
+    u32 ink = blend(0x000000, 0x8494BC, fade);
+    text(c, 12, HIGH - 20, &words, 2, ink);
+    text(c, 12, HIGH - 32, "TWO GALAXIES   120000 STARS", 1, blend(0x000000, 0x5A6890, fade));
+    if (s.frames < 300)
+    {
+        u32 lit = narrow<u32>(min(min(s.frames, 300 - s.frames) * 4, 256));
+        centred(c, 30, "WHEN GALAXIES MEET", 3, blend(c.px[0] & 0xFFFFFF, 0xC8D4FF, lit));
+    }
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ----------------------------------------------------------------- window
+
+// The window and what is drawn in it: C's objects, destroyed in the
+// reverse of the order they were made when the Screen goes.
+resource struct Screen
+{
+    rawptr<u8> window;
+    rawptr<u8> renderer;
+    rawptr<u8> texture;
+}
+
+fn Screen::drop(ref<Screen, exclusive> self)
+{
+    unsafe
+    {
+        SDL_DestroyTexture(self.texture);
+        SDL_DestroyRenderer(self.renderer);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+fn Screen::open() : Result<Screen, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        // Stretch the picture smoothly.
+        SDL_SetHint(str_ptr("SDL_RENDER_SCALE_QUALITY"), str_ptr("1"));
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Galaxies"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIDE * ZOOM,
+                                             HIGH * ZOOM, 0);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
+        if (is_null(renderer)) { renderer = SDL_CreateRenderer(window, -1, 0); }
+        if (is_null(renderer))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, WIDE, HIGH);
+        if (is_null(texture))
+        {
+            String e = sdl_error();
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        Ok(Screen { .window = window, .renderer = renderer, .texture = texture })
+    }
+}
+
+// Puts the picture in the window. SDL copies the pixels before it
+// returns, so nothing of ours is kept.
+fn Screen::show(ref<Screen, shared> s, ref<Canvas, shared> c)
+{
+    unsafe
+    {
+        SDL_UpdateTexture(s.texture, null_rawptr<u8>(), reinterpret_ptr<u8>(rawptr_of(&c.px[0])), WIDE * 4);
+        SDL_RenderClear(s.renderer);
+        SDL_RenderCopy(s.renderer, s.texture, null_rawptr<u8>(), null_rawptr<u8>());
+        SDL_RenderPresent(s.renderer);
+    }
+}
+
+enum Input
+{
+    Leave,
+    Down(i32),
+    Up(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four, and for a
+// key its code at byte 20 (SDL_KeyboardEvent.keysym.sym).
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN) { return Input::Down(read_le<i32>(e, 20)); }
+    if (kind == SDL_KEYUP) { return Input::Up(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// `galaxies tell SEED`: the encounter with no window, a line every 250
+// steps.
+fn tell(u64 seed)
+{
+    Sim s = Sim::new(seed, STARS);
+    printf("seed %d: masses 1 and %f, %d and %d stars\n", seed, s.b.mass, s.of_a, STARS - s.of_a);
+    f64 closest = separation(&s);
+    foreach (n in 0..6001: u32)
+    {
+        if (n % narrow<u32>(arg_number(2, 250)) == 0)
+        {
+            printf("%5d million years: centres %6.2f apart, %5d stars flung beyond 3, %5d beyond 8\n", to_int<u64>(s.time * MYR),
+                   separation(&s), flung(&s, 3.0), flung(&s, 8.0));
+        }
+        Sim::step(&mut s);
+        closest = min(closest, separation(&s));
+        if (s.merged_at >= 0.0 && s.time > s.merged_at + 16.0) { break; }
+    }
+    printf("centres closest %f; merged at %d million years\n", closest, to_int<i64>(s.merged_at * MYR));
+}
+
+fn main()
+{
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "tell")
+            {
+                tell(arg_number(1, 1));
+                return;
+            }
+        }
+    }
+    u64 seed = arg_number(0, os_random_u64() % 100000);
+    u64 frames_wanted = arg_number(1, 0);
+    Option<String> save_to = None;
+    if (arg_count() > 2)
+    {
+        if (Ok(path) = arg(2)) { save_to = Some(path); }
+    }
+
+    // A fourth argument N saves a picture every N frames as well, as
+    // a.ppm.N.ppm: for looking through a whole encounter afterwards.
+    u64 every = arg_number(3, 0);
+
+    Screen screen = match (Screen::open())
+    {
+        Ok(s) : s,
+        Err(e) : {
+            eprintf("galaxies: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Show show = Show::new(seed);
+    Plate plate = Plate::new();
+    Canvas canvas = Canvas::new();
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 owed = 0;
+    u64 frames = 0;
+    u64 began = monotonic_ns();
+
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave   : { leaving = true; },
+                Input::Down(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_SPACE) { show.finished = true; }
+                },
+                Input::Up(key) : {},
+                Input::Other   : {},
+            }
+        }
+        if (show.finished)
+        {
+            seed = (seed + 1) % 100000;
+            show = Show::new(seed);
+        }
+
+        u64 now = monotonic_ns();
+        owed += now - last;
+        last = now;
+        // With a count of frames, one step a picture. Otherwise the
+        // clock says how many steps are due, two at most: a machine
+        // that cannot draw sixty pictures a second draws thirty and
+        // the story keeps its pace.
+        u64 due = if (frames_wanted > 0) { 1 } else { min(owed / STEP_NS, 2) };
+        if (frames_wanted > 0 || owed > STEP_NS * 4) { owed = 0; }
+        else { owed -= due * STEP_NS; }
+        if (paused) { due = 0; }
+        foreach (k in 0..due)
+        {
+            if (!show.finished) { Show::frame(&mut show); }
+            frames += 1;
+        }
+        if (frames_wanted > 0 && frames >= frames_wanted) { leaving = true; }
+
+        draw(&show, &mut plate, &mut canvas);
+        Screen::show(&screen, &canvas);
+        if (every > 0 && frames % every == 0 && due > 0)
+        {
+            if (Some(path) = &save_to)
+            {
+                String name = String::new();
+                String::appendf(&mut name, "%s.%d.ppm", path, frames);
+                _ = save(&name, &canvas.px, LW);
+            }
+        }
+        if (due == 0) { sleep_ms(1); }
+    }
+
+    if (Some(path) = save_to)
+    {
+        if (Err(e) = save(&path, &canvas.px, LW))
+        {
+            eprintf("galaxies: %s: %s\n", &path, FileError::text(&e));
+            exit(1);
+        }
+    }
+    if (frames_wanted > 0)
+    {
+        printf("seed %d: %d frames in %d ms, %d million years, centres %f apart\n", seed, frames, (monotonic_ns() - began) / 1000000,
+               to_int<u64>(show.sim.time * MYR), separation(&show.sim));
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+// The separation at the first near pass: the least before it grows again.
+fn first_pass(ref<Sim, exclusive> s) : f64
+{
+    f64 least = separation(s);
+    foreach (n in 0..4000)
+    {
+        Sim::step(s);
+        f64 now = separation(s);
+        if (now > least + 0.01) { return least; }
+        least = min(least, now);
+    }
+    least
+}
+
+unittest "two centres alone keep their energy, their turning and their middle, and pass as near as the sums say"
+{
+    Sim s = Sim::bare(1.0, 0.5, 1.5, 0.3);
+    s.drag = 0.0;
+    // Falling from rest far away: no energy to spare.
+    assert(abs(energy(&s)) < 1.0e-12 && separation(&s) == APART);
+    f64 turning = (s.b.x - s.a.x) * (s.b.vy - s.a.vy) - (s.b.y - s.a.y) * (s.b.vx - s.a.vx);
+    // Square root of 2 (m1 + m2) q, for q = 1.5.
+    assert(abs(turning - sqrt(2.0 * 1.5 * 1.5)) < 1.0e-9, "turning %f", turning);
+    f64 least = APART;
+    foreach (n in 0..1500)
+    {
+        Sim::step(&mut s);
+        least = min(least, separation(&s));
+        assert(abs(energy(&s)) < 2.0e-4, "energy %f at step %d", energy(&s), n);
+        f64 now = (s.b.x - s.a.x) * (s.b.vy - s.a.vy) - (s.b.y - s.a.y) * (s.b.vx - s.a.vx);
+        assert(abs(now - turning) < 1.0e-9);
+        // The pair's middle and its motion stay where they were: nowhere.
+        assert(abs(s.a.mass * s.a.x + s.b.mass * s.b.x) < 1.0e-9 && abs(s.a.mass * s.a.vy + s.b.mass * s.b.vy) < 1.0e-9);
+    }
+    // Where the inward speed is nothing, r * r = q * sqrt(r * r + soft * soft):
+    // for q = 1.5 and soft = 0.3, r = 1.5286.
+    assert(abs(least - 1.5286) < 0.003, "nearest %f", least);
+    // And having passed, with nothing to slow them they part for good.
+    assert(separation(&s) > 8.0 && s.merged_at < 0.0);
+}
+
+unittest "with the drag, every pair swings past, comes back and merges"
+{
+    foreach (seed in 1..25: u64)
+    {
+        Sim s = Sim::new(seed, 0);
+        assert(s.b.mass >= 0.5 && s.b.mass < 1.0 && s.a.mass == 1.0);
+        f64 pass = first_pass(&mut s);
+        assert(pass > 1.2 && pass < 2.0, "seed %d passes at %f", seed, pass);
+        f64 widest = 0.0;
+        while (s.merged_at < 0.0)
+        {
+            Sim::step(&mut s);
+            widest = max(widest, separation(&s));
+            assert(s.time < 110.0, "seed %d has not merged", seed);
+            assert(abs(s.a.mass * s.a.x + s.b.mass * s.b.x) < 1.0e-9);
+        }
+        // They part again before they merge, and it takes a while.
+        assert(widest > 2.0 && widest < APART && s.merged_at > 20.0, "seed %d: out to %f, merged at %f", seed, widest, s.merged_at);
+        foreach (n in 0..500) { Sim::step(&mut s); }
+        assert(separation(&s) < 0.3);
+    }
+}
+
+unittest "a star on a circle about a centre stays on it and comes round on time"
+{
+    foreach (which in 0..3: usize)
+    {
+        f64 r = if (which == 0) { 0.15 } else if (which == 1) { 0.5 } else { 1.2 };
+        // The second centre is a speck, far off.
+        Sim s = Sim::bare(1.0, 1.0e-12, 1.5, 0.0);
+        s.drag = 0.0;
+        f64 v = round_speed(1.0, r);
+        Vec::push(&mut s.x, s.a.x + r);
+        Vec::push(&mut s.y, s.a.y);
+        Vec::push(&mut s.z, s.a.z);
+        Vec::push(&mut s.vx, s.a.vx);
+        Vec::push(&mut s.vy, s.a.vy + v);
+        Vec::push(&mut s.vz, 0.0);
+        Vec::push(&mut s.tint, 0xFFFFFF);
+        settle(&mut s);
+        usize steps = to_int<usize>(2.0 * PI * r / v / DT + 0.5);
+        foreach (n in 0..steps)
+        {
+            Sim::step(&mut s);
+            f64 now = sqrt((s.x[0] - s.a.x) * (s.x[0] - s.a.x) + (s.y[0] - s.a.y) * (s.y[0] - s.a.y));
+            assert(abs(now - r) < 0.02 * r + 0.002, "radius %f became %f", r, now);
+        }
+        // Once round: back where it began, to within a step or two's travel.
+        assert(abs(s.x[0] - s.a.x - r) < 0.05 * r + 0.01 && abs(s.y[0] - s.a.y) < 3.0 * v * DT, "after a turn at %f", r);
+        assert(s.z[0] == 0.0);
+    }
+    // At the middle the pull is spread out; far off it is a point's.
+    assert(abs(round_speed(1.0, 100.0) - 0.1) < 1.0e-5 && round_speed(1.0, 0.01) < 0.12 && round_speed(4.0, 1.0) == 2.0 * round_speed(1.0, 1.0));
+}
+
+unittest "a galaxy is a turning disc about its centre, and the same seed is the same pair"
+{
+    Sim s = Sim::new(5, 8000);
+    assert(Vec::len(&s.x) == 8000 && Vec::len(&s.vz) == 8000 && Vec::len(&s.tint) == 8000);
+    // Shared by mass.
+    assert(abs(to_float<f64>(s.of_a) - 8000.0 / (1.0 + s.b.mass)) < 1.0);
+    foreach (half in 0..2: usize)
+    {
+        Core c = if (half == 0) { s.a } else { s.b };
+        usize from = if (half == 0) { 0 } else { s.of_a };
+        usize to = if (half == 0) { s.of_a } else { 8000 };
+        f64 reach = 1.05 * sqrt(c.mass) + 0.06;
+        // The turning of all the stars together, about the centre.
+        f64 lx = 0.0;
+        f64 ly = 0.0;
+        f64 lz = 0.0;
+        foreach (i in from..to)
+        {
+            f64 x = s.x[i] - c.x;
+            f64 y = s.y[i] - c.y;
+            f64 z = s.z[i] - c.z;
+            f64 vx = s.vx[i] - c.vx;
+            f64 vy = s.vy[i] - c.vy;
+            f64 vz = s.vz[i] - c.vz;
+            f64 r = sqrt(x * x + y * y + z * z);
+            assert(r > 0.02 && r <= reach, "a star %f from its centre", r);
+            // Bound to its centre everywhere, and away from the very
+            // middle (where the disc is as thick as it is wide) moving
+            // at the circular speed there, to a tenth.
+            f64 speed = sqrt(vx * vx + vy * vy + vz * vz);
+            assert(0.5 * speed * speed < c.mass / sqrt(r * r + HALO * HALO));
+            if (r > 0.15) { assert(abs(speed - round_speed(c.mass, r)) < 0.1 * round_speed(c.mass, r) + 0.03); }
+            assert(s.tint[i] != 0);
+            lx += y * vz - z * vy;
+            ly += z * vx - x * vz;
+            lz += x * vy - y * vx;
+        }
+        // Seven in eight turn one way about one axis: the sum is nearly
+        // as long as if all did.
+        f64 total = sqrt(lx * lx + ly * ly + lz * lz) / to_float<f64>(to - from);
+        assert(total > 0.25, "a galaxy's turning is %f a star", total);
+    }
+    Sim again = Sim::new(5, 8000);
+    Sim other = Sim::new(6, 8000);
+    foreach (n in 0..50)
+    {
+        Sim::step(&mut s);
+        Sim::step(&mut again);
+    }
+    bool differs = other.b.mass != s.b.mass;
+    foreach (i in 0..8000) { assert(s.x[i] == again.x[i] && s.vy[i] == again.vy[i]); }
+    assert(differs && s.time == again.time && abs(s.time - 1.0) < 1.0e-9);
+}
+
+unittest "the near pass draws stars out into tails, and not before"
+{
+    Sim s = Sim::new(3, 20000);
+    foreach (n in 0..350) { Sim::step(&mut s); }
+    assert(flung(&s, 3.0) == 0 && separation(&s) < 4.0);
+    foreach (n in 0..650) { Sim::step(&mut s); }
+    // A billion years on, some hundreds are more than 3 from either centre.
+    usize out = flung(&s, 3.0);
+    assert(out > 200 && out < 6000, "%d stars flung", out);
+    // Nothing has gone off to a silly distance or become not a number.
+    foreach (i in 0..20000) { assert(abs(s.x[i]) < 200.0 && abs(s.y[i]) < 200.0 && abs(s.z[i]) < 200.0); }
+}
+
+unittest "a point is put in the picture where the camera's place says"
+{
+    View v = View { .round = 0.0, .tip = 0.0, .half = 8.0 };
+    array<f64, 3> at = project(v, 0.0, 0.0, 0.0);
+    assert(at[0] == 320.0 && at[1] == 200.0 && at[2] == CAMERA);
+    // Looking straight down: 8 across is the picture's edge, and y is up.
+    at = project(v, 8.0, 0.0, 0.0);
+    assert(abs(at[0] - 640.0) < 1.0e-9 && at[1] == 200.0);
+    at = project(v, 0.0, 4.0, 0.0);
+    assert(at[0] == 320.0 && abs(at[1] - 40.0) < 1.0e-9);
+    // Nearer the camera is larger.
+    at = project(v, 4.0, 0.0, 8.0);
+    assert(abs(at[0] - 640.0) < 1.0e-9 && at[2] == 8.0);
+    // A quarter turn of the camera takes the x axis to up the picture.
+    v.round = PI / 2.0;
+    at = project(v, 4.0, 0.0, 0.0);
+    assert(abs(at[0] - 320.0) < 1.0e-9 && abs(at[1] - 40.0) < 1.0e-9);
+    // Tipped right over, the z axis is down the picture and y points away.
+    v.round = 0.0;
+    v.tip = PI / 2.0;
+    at = project(v, 0.0, 0.0, 4.0);
+    assert(abs(at[1] - 360.0) < 1.0e-9 && abs(at[2] - CAMERA) < 1.0e-9);
+    at = project(v, 0.0, 4.0, 0.0);
+    assert(abs(at[1] - 200.0) < 1.0e-9 && abs(at[2] - 12.0) < 1.0e-9);
+
+    // The drawing agrees: a star added to an empty sky changes the
+    // picture most where `project` puts it.
+    Show s = Show::with(4, 0);
+    s.frames = 400;
+    Plate p = Plate::new();
+    Canvas empty = Canvas::new();
+    draw(&s, &mut p, &mut empty);
+    Vec::push(&mut s.sim.x, 1.7);
+    Vec::push(&mut s.sim.y, -2.2);
+    Vec::push(&mut s.sim.z, 0.6);
+    Vec::push(&mut s.sim.vx, 0.0);
+    Vec::push(&mut s.sim.vy, 0.0);
+    Vec::push(&mut s.sim.vz, 0.0);
+    Vec::push(&mut s.sim.tint, 0xFFFFFF);
+    Canvas c = Canvas::new();
+    draw(&s, &mut p, &mut c);
+    at = project(s.view, 1.7, -2.2, 0.6);
+    usize best = 0;
+    u32 most = 0;
+    foreach (i in 0..LW * (LH - 40))
+    {
+        u32 more = (c.px[i] & 0xFF) - min(empty.px[i] & 0xFF, c.px[i] & 0xFF);
+        if (more > most)
+        {
+            most = more;
+            best = i;
+        }
+    }
+    assert(most > 20);
+    assert(abs(to_float<f64>(best % LW) - at[0]) <= 1.0 && abs(to_float<f64>(best / LW) - at[1]) <= 1.0, "at %d, %d", best % LW, best / LW);
+}
+
+unittest "light is shared among four pixels and none is lost; the curve keeps colour and never goes back"
+{
+    assert(whole(0.0) == 0 && whole(5.4) == 5 && whole(5.6) == 6 && whole(2559.0) == 2559);
+    Plate p = Plate::new();
+    // A quarter of a pixel across and half a pixel down from (10, 20).
+    expose(&mut p.light, &mut p.lit, 10.25, 20.5, 0xFF8040, 256 * 128);
+    usize at = 20 * LW + 10;
+    // 255, 128 and 64, in sixteenths: 6 and 2 above, 6 and 2 below.
+    assert((p.light[at] >> 42) == 255 * 6 && ((p.light[at] >> 21) & FIELD) == 128 * 6 && (p.light[at] & FIELD) == 64 * 6);
+    assert((p.light[at + 1] >> 42) == 255 * 2 && (p.light[at + LW] >> 42) == 255 * 6 && (p.light[at + LW + 1] & FIELD) == 64 * 2);
+    assert(p.lit[5 * GW + 2] == 1 && p.light[at - 1] == 0 && p.light[at + 2] == 0);
+    // Off the picture, nothing; on a pixel far past white, nothing more.
+    expose(&mut p.light, &mut p.lit, -0.5, 20.0, 0xFFFFFF, 256 * 128);
+    expose(&mut p.light, &mut p.lit, 639.0, 20.0, 0xFFFFFF, 256 * 128);
+    expose(&mut p.light, &mut p.lit, 50.0, 399.0, 0xFFFFFF, 256 * 128);
+    usize lit = 0;
+    foreach (i in 0..LW * LH)
+    {
+        if (p.light[i] != 0) { lit += 1; }
+    }
+    assert(lit == 4);
+    foreach (n in 0..3000) { expose(&mut p.light, &mut p.lit, 100.0, 100.0, 0xFFFFFF, 256 * 128); }
+    u64 full = p.light[100 * LW + 100];
+    assert((full >> 42) < 0x1FFFFF && (full & FIELD) >= 0x40000 && (full & FIELD) < 0x80000);
+
+    // The curve: nothing for nothing, rising, never past 255.
+    assert(p.curve[0] == 0 && p.curve[CURVE - 1] == 255 && p.curve[127] > 110 && p.curve[127] < 140);
+    foreach (i in 1..CURVE) { assert(p.curve[i] >= p.curve[i - 1] && p.curve[i] <= 255); }
+
+    Canvas c = Canvas::new();
+    develop(&mut p, &mut c);
+    // Wiped for the next picture.
+    foreach (i in 0..LW * LH) { assert(p.light[i] == 0 && (c.px[i] >> 24) == 0xFF); }
+    foreach (i in 0..GW * GH) { assert(p.lit[i] == 0 && p.glow[i * 3] == 0); }
+    // The orange light is still orange: red most, then green, then blue.
+    u32 px = c.px[at + LW];
+    assert(((px >> 16) & 255) > ((px >> 8) & 255) && ((px >> 8) & 255) > (px & 255) && (px & 255) > 0, "%x", px);
+    // The heap of white is white, and glows: pixels beside it that had no light are lit.
+    assert((c.px[100 * LW + 100] & 0xFFFFFF) == 0xFFFFFF && (c.px[100 * LW + 106] & 0xFF) > 20 && (c.px[100 * LW + 140] & 0xFFFFFF) == 0);
+    // Far from any light, black.
+    assert((c.px[300 * LW + 400] & 0xFFFFFF) == 0);
+    // Nothing at all develops to nothing at all.
+    develop(&mut p, &mut c);
+    foreach (i in 0..LW * LH) { assert(c.px[i] == 0xFF000000); }
+}
+
+unittest "the show fades in, runs to the merger, fades out and says it is finished"
+{
+    Show s = Show::with(2, 1500);
+    assert(Show::fade(&s) == 0 && !s.finished && s.closing < 0);
+    Plate p = Plate::new();
+    Canvas c = Canvas::new();
+    draw(&s, &mut p, &mut c);
+    foreach (i in 0..LW * (LH - 40)) { assert(c.px[i] == 0xFF000000); }
+    foreach (n in 0..128) { Show::frame(&mut s); }
+    assert(Show::fade(&s) == 256 && abs(s.sim.time - 128.0 * DT) < 1.0e-9);
+    draw(&s, &mut p, &mut c);
+    u64 frames = 128;
+    u32 lowest = 256;
+    while (!s.finished)
+    {
+        Show::frame(&mut s);
+        frames += 1;
+        if (frames % 400 == 0) { draw(&s, &mut p, &mut c); }
+        // The camera stays above the plane and takes in between 3.9 and 7.
+        assert(s.view.tip > 0.5 && s.view.tip < 1.2 && s.view.half > 3.8 && s.view.half < 7.0);
+        if (s.closing >= 0) { lowest = min(lowest, Show::fade(&s)); }
+        assert(frames < 6000);
+    }
+    // Nine time units after the merger, then two seconds of fading.
+    assert(s.sim.merged_at > 0.0 && s.sim.time > s.sim.merged_at + 9.0 && s.sim.time < s.sim.merged_at + 9.0 + 125.0 * DT);
+    assert(lowest == 0 && frames > 1500, "%d frames", frames);
+    draw(&s, &mut p, &mut c);
+    foreach (px in &c.px) { assert((*px >> 24) == 0xFF); }
+}
+
+unittest "a key event's bytes are read where SDL2 puts them"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 1;           // SDL_QUIT, 0x100
+    assert(match (decode(&e)) { Input::Leave : true, _ : false });
+    e[1] = 3;           // SDL_KEYDOWN, 0x300; space is 32
+    e[20] = 32;
+    assert(match (decode(&e)) { Input::Down(k) : k == KEY_SPACE, _ : false });
+    e[0] = 1;           // SDL_KEYUP, 0x301
+    assert(match (decode(&e)) { Input::Up(k) : k == KEY_SPACE, _ : false });
+    e[1] = 4;           // a mouse movement, 0x400, is nothing here
+    assert(match (decode(&e)) { Input::Other : true, _ : false });
+}
+
+// ------------------------------------------------- notes on speed
+//
+// What was measured while making this program fast enough, on a
+// machine with 4 processors, built with plain `cobc -o` (which is
+// `-O 2`). The first version took 54 ms a picture; this one takes
+// about 15.
+//
+// 1. Converting a float to an integer with `to_int` costs about 9.5 ns,
+//    because it checks that the value fits. That is nothing in ordinary
+//    code, and it was 9 ms a picture here, with four of them for each
+//    of 150,000 stars. `whole` above takes the integer from the float's
+//    bits in about 1 ns. It is right only for small numbers not below
+//    zero, it rounds where `to_int` drops the fraction, and it checks
+//    nothing: use it in a loop like `light_stars` and nowhere else.
+//
+// 2. Indexing a `Vec` and indexing a slice of it cost the same: about
+//    0.7 ns going along it, about 4.4 ns at scattered places in four
+//    megabytes. The loops here take slices only because one function
+//    then serves any vector.
+//
+// 3. Scattered writes are what a star costs, so there are few of them:
+//    a pixel's red, green and blue are one 64-bit number (21 bits
+//    each), which makes four writes a star where there were twelve.
+//    Arithmetic is checked, and the check found the first packing
+//    wrong: in a galaxy's middle one colour's sum carried into the
+//    next. `FULL` is the cure.
+//
+// 4. Work that is not there is the quickest. Most of the picture is
+//    black, so `expose` marks the square of four by four it lights and
+//    `develop_rows` does its sums only in marked squares.
+//
+// 5. A division for every pixel was replaced by a table (`share`); the
+//    gain was small. `-O 3` and `--lto` changed nothing measurable.
+//
+// 6. Fewer pixels: at 960 by 600 the developing alone was 15 ms. At
+//    640 by 400, stretched smoothly by SDL, it is under half that and
+//    the picture is, if anything, softer and better.
+//
+// 7. Threads, and the trap this program fell into. `cobc`
+//    normally settles before the run which reference may touch what,
+//    and the program then keeps no record of references at all:
+//    `cobc -v` says "lowered pathless and decided". Where it cannot
+//    settle that, it says "kept paths: ... lowered with holders". The
+//    cost is then not confined to the function at fault. An ordinary
+//    reference in a function `cobc` did settle still costs nothing
+//    (D-0292), but every element access (`v[i]`) and every slice is
+//    recorded and checked as the program runs, in every function: and
+//    those are all that the loops of a program like this are made of.
+//    An element written then costs 170 to 370 ns where it cost 1 to 4,
+//    and this program drew a picture in 211 ms where it now takes 15.
+//
+//    What tipped it over was one line. This keeps paths ("a thread is
+//    lent a reference no fact describes"):
+//
+//        spawn(push_stars, Vec::remove(&mut xs, 0), ...)
+//
+//    and this, which `Sim::step` now has, does not:
+//
+//        slice<f64, exclusive> px = Vec::remove(&mut xs, 0);
+//        spawn(push_stars, px, ...)
+//
+//    A part that is lent to a thread must first be a named local.
+//    Lending a range written in place, `spawn(f, &mut v[a .. b])`,
+//    keeps paths too ("an access that only values decide").
+//
+//    So: build with `cobc -v` and read that line every time threads,
+//    slices kept in data or `fn` values are added. `cobc
+//    --report-tracking FILE.cb` lists every source line that still
+//    calls the tracking, loops first.
+//
+//    With that right, four threads move the stars in a little over
+//    half the time one takes (the whole encounter with no window: 6.1
+//    seconds against 10.8). It is not four times, because the loop is
+//    as much waiting for memory as working. The rest of a picture is
+//    still made on one thread.

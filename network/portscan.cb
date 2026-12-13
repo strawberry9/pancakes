@@ -1,0 +1,370 @@
+// portscan.cb -- a parallel TCP connect scanner with banner grabbing.
+//
+// A pool of threads shares one list of ports and one atomic counter:
+// each thread takes the next port by adding one to the counter, tries to
+// connect, and keeps what it found. No lock is needed, and no port is
+// tried twice. A port is open when the connection is made, closed when
+// it is refused, and filtered when nothing comes back in time.
+//
+// With --banner, an open port is asked to introduce itself: the scanner
+// waits a moment for a greeting (SSH, SMTP, FTP send one), and if none
+// comes sends a small HTTP request to see what answers.
+//
+// Scan only machines you are allowed to scan.
+//
+//     cobc -o portscan portscan.cb
+//     ./portscan localhost                    the 100 or so usual ports
+//     ./portscan -p 1-1024,8080 --banner 192.168.1.1
+//     ./portscan -p all -j 256 -t 300 host    every port, 256 at a time, 300 ms each
+//     cobc --unittest --run portscan.cb
+
+import std;
+
+enum State { Open, Closed, Filtered, Failed }
+
+struct Finding
+{
+    u16 port;
+    State state;
+    u64 micros;         // how long the connection took
+    String banner;
+}
+
+struct Job
+{
+    IpAddr ip;
+    Vec<u16> ports;
+    Atomic<usize> next;
+    u64 timeout_ms;
+    bool banner;
+}
+
+fn state_text(ref<State, shared> s) : str
+{
+    match (*s)
+    {
+        Open     : "open",
+        Closed   : "closed",
+        Filtered : "filtered",
+        Failed   : "failed",
+    }
+}
+
+fn service(u16 port) : str
+{
+    match (port)
+    {
+        20   : "ftp-data", 21 : "ftp", 22 : "ssh", 23 : "telnet", 25 : "smtp", 53 : "dns", 67 : "dhcp", 69 : "tftp",
+        80   : "http", 88 : "kerberos", 110 : "pop3", 111 : "rpcbind", 119 : "nntp", 123 : "ntp", 135 : "msrpc",
+        139  : "netbios", 143 : "imap", 161 : "snmp", 179 : "bgp", 389 : "ldap", 443 : "https", 445 : "smb",
+        465  : "smtps", 514 : "syslog", 515 : "printer", 587 : "submission", 631 : "ipp", 636 : "ldaps",
+        873  : "rsync", 993 : "imaps", 995 : "pop3s", 1080 : "socks", 1433 : "mssql", 1521 : "oracle",
+        1723 : "pptp", 1883 : "mqtt", 2049 : "nfs", 2181 : "zookeeper", 2375 : "docker", 2376 : "docker-tls",
+        3000 : "dev-http", 3128 : "squid", 3306 : "mysql", 3389 : "rdp", 4369 : "epmd", 5000 : "upnp",
+        5060 : "sip", 5222 : "xmpp", 5432 : "postgres", 5672 : "amqp", 5900 : "vnc", 5984 : "couchdb",
+        6379 : "redis", 6443 : "kubernetes", 6667 : "irc", 7000 : "cassandra", 8000 : "http-alt",
+        8008 : "http-alt", 8080 : "http-proxy", 8081 : "http-alt", 8443 : "https-alt", 8888 : "http-alt",
+        9000 : "http-alt", 9090 : "prometheus", 9092 : "kafka", 9100 : "jetdirect", 9200 : "elasticsearch",
+        9418 : "git", 11211 : "memcached", 15672 : "rabbitmq", 27017 : "mongodb",
+        _    : "",
+    }
+}
+
+fn usual_ports() : Vec<u16>
+{
+    Vec::from_slice(&[20: u16, 21, 22, 23, 25, 53, 80, 88, 110, 111, 119, 135, 139, 143, 179, 389, 443, 445, 465, 514,
+        515, 587, 631, 636, 873, 993, 995, 1080, 1433, 1521, 1723, 1883, 2049, 2181, 2375, 2376, 3000, 3128, 3306,
+        3389, 4369, 5000, 5060, 5222, 5432, 5672, 5900, 5984, 6379, 6443, 6667, 7000, 8000, 8008, 8080, 8081, 8443,
+        8888, 9000, 9090, 9092, 9100, 9200, 9418, 11211, 15672, 27017])
+}
+
+// "22,80,8000-8100", "all" or "usual": the ports in order, each once.
+fn parse_ports(StringView spec) : Result<Vec<u16>, String>
+{
+    if (spec == "usual") { return Ok(usual_ports()); }
+    Vec<bool> wanted = Vec::filled(65536, false);
+    foreach (part in StringView::split(spec, ","))
+    {
+        StringView p = StringView::trim(part);
+        if (p == "all") { p = "1-65535"; }
+        StringView lo_text = p;
+        StringView hi_text = p;
+        if (Some(dash) = StringView::find(p, "-"))
+        {
+            lo_text = &p[0..dash];
+            hi_text = &p[dash + 1..$];
+        }
+        match (StringView::parse<u16>(lo_text))
+        {
+            Ok(lo) :
+            {
+                match (StringView::parse<u16>(hi_text))
+                {
+                    Ok(hi) :
+                    {
+                        if (lo == 0 || hi < lo) { return Err(sprintf("`%s` is not a range of ports", p)); }
+                        foreach (port in widen<usize>(lo)..=widen<usize>(hi)) { wanted[port] = true; }
+                    },
+                    Err(_) : { return Err(sprintf("`%s` is not a port", hi_text)); },
+                }
+            },
+            Err(_) : { return Err(sprintf("`%s` is not a port", lo_text)); },
+        }
+    }
+    Vec<u16> out = Vec::new();
+    foreach (port, on in &wanted)
+    {
+        if (*on) { Vec::push(&mut out, narrow<u16>(port)); }
+    }
+    Ok(out)
+}
+
+// The first line of what a service said, with anything unprintable
+// shown as a dot, so a binary protocol cannot scramble the terminal.
+fn tidy(slice<u8, shared> bytes) : String
+{
+    String out = String::new();
+    foreach (b in bytes)
+    {
+        if (*b == b'\n' || *b == b'\r')
+        {
+            if (StringView::len(&out) > 0) { break; }
+            continue;
+        }
+        String::push_ascii(&mut out, if (*b >= 0x20 && *b < 0x7f) { *b } else { b'.' });
+        if (StringView::len(&out) >= 72) { break; }
+    }
+    out
+}
+
+// From an HTTP reply, the status line and the Server header if any.
+fn http_summary(slice<u8, shared> bytes) : String
+{
+    String out = tidy(bytes);
+    if (Ok(text) = StringView::from_utf8(bytes))
+    {
+        foreach (line in StringView::lines(text))
+        {
+            if (StringView::starts_with(&StringView::to_ascii_lower(line), "server:"))
+            {
+                String::appendf(&mut out, "  [%s]", StringView::trim(&line[7..$]));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn grab_banner(ref<TcpStream, exclusive> s, u64 timeout_ms) : String
+{
+    Vec<u8> got = Vec::new();
+    TcpStream::set_read_timeout_ms(s, min(timeout_ms, 600));
+    if (Ok(n) = TcpStream::read(s, &mut got, 512))
+    {
+        if (n > 0) { return tidy(&got); }
+    }
+    // Quiet so far: perhaps it waits for a request.
+    TcpStream::set_read_timeout_ms(s, timeout_ms);
+    if (Err(_) = TcpStream::write_text(s, "HEAD / HTTP/1.0\r\n\r\n")) { return String::new(); }
+    _ = TcpStream::read(s, &mut got, 1024);
+    http_summary(&got)
+}
+
+fn probe(ref<Job, shared> job, u16 port) : Finding
+{
+    u64 start = monotonic_ns();
+    auto attempt = TcpStream::connect_timeout(SocketAddr::new(job.ip, port), job.timeout_ms);
+    u64 micros = (monotonic_ns() - start) / 1000;
+    match (attempt)
+    {
+        Ok(s)         :
+        {
+            String banner = if (job.banner) { grab_banner(&mut s, job.timeout_ms) } else { String::new() };
+            Finding { .port = port, .state = Open, .micros = micros, .banner = banner }
+        },
+        Err(Refused)  : Finding { .port = port, .state = Closed, .micros = micros, .banner = String::new() },
+        Err(TimedOut) : Finding { .port = port, .state = Filtered, .micros = micros, .banner = String::new() },
+        Err(e)        : Finding { .port = port, .state = Failed, .micros = micros, .banner = String::copy(NetError::text(&e)) },
+    }
+}
+
+// One thread of the pool: ports are claimed with one atomic add each.
+fn worker(ref<Job, shared> job) : Vec<Finding>
+{
+    Vec<Finding> found = Vec::new();
+    while (true)
+    {
+        usize i = Atomic::fetch_add(&job.next, 1);
+        if (i >= Vec::len(&job.ports)) { break; }
+        Vec::push(&mut found, probe(job, job.ports[i]));
+    }
+    found
+}
+
+fn by_port(ref<Finding, shared> a, ref<Finding, shared> b) : bool
+{
+    a.port < b.port
+}
+
+fn scan(IpAddr ip, Vec<u16> ports, usize threads, u64 timeout_ms, bool banner) : Vec<Finding>
+{
+    usize pool = max(1, min(threads, Vec::len(&ports)));
+    Job job = Job { .ip = ip, .ports = ports, .next = Atomic::new(0), .timeout_ms = timeout_ms, .banner = banner };
+    Vec<handle<Vec<Finding>>> workers = Vec::new();
+    foreach (i in 0..pool) { Vec::push(&mut workers, spawn(worker, &job)); }
+    Vec<Finding> all = Vec::new();
+    while (Some(h) = Vec::pop(&mut workers)) { Vec::append(&mut all, join(h)); }
+    Vec::sort_by(&mut all, by_port);
+    all
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("portscan [options] HOST"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String spec = Option::unwrap_or(Args::option(&mut a, "ports", "p", "LIST", "ports: 22,80,8000-8100, `all`, or `usual` (default)"), "usual");
+    String jobs = Option::unwrap_or(Args::option(&mut a, "jobs", "j", "N", "connections tried at once (default 64)"), "64");
+    String wait = Option::unwrap_or(Args::option(&mut a, "timeout", "t", "MS", "how long to wait for each port (default 800)"), "800");
+    bool banner = Args::flag(&mut a, "banner", "b", "ask each open port what it is");
+    bool every = Args::flag(&mut a, "all-states", "a", "list closed and filtered ports too");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) != 1)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    Vec<u16> ports = parse_ports(&spec)?;
+    usize threads = match (StringView::parse<usize>(&jobs))
+    {
+        Ok(n)  : min(max(n, 1), 1024),
+        Err(_) : { return Err(sprintf("`%s` is not a number of connections", &jobs)); },
+    };
+    u64 timeout_ms = match (StringView::parse<u64>(&wait))
+    {
+        Ok(n)  : max(n, 1),
+        Err(_) : { return Err(sprintf("`%s` is not a time in milliseconds", &wait)); },
+    };
+    Vec<SocketAddr> addrs = match (resolve(&rest[0], 0))
+    {
+        Ok(v)  : v,
+        Err(e) : { return Err(sprintf("%s: %s", &rest[0], NetError::text(&e))); },
+    };
+    if (Vec::len(&addrs) == 0) { return Err(sprintf("%s has no address", &rest[0])); }
+    IpAddr ip = addrs[0].ip;
+    usize count = Vec::len(&ports);
+    printf("scanning %s (%s), %d port%s, %d at a time\n\n", &rest[0], &IpAddr::text(&ip), count,
+        if (count == 1) { "" } else { "s" }, min(threads, count));
+    flush_stdout();
+
+    u64 start = monotonic_ns();
+    Vec<Finding> found = scan(ip, ports, threads, timeout_ms, banner);
+    u64 elapsed_ms = (monotonic_ns() - start) / 1000000;
+
+    usize open = 0;
+    usize closed = 0;
+    usize filtered = 0;
+    foreach (f in &found)
+    {
+        match (f.state)
+        {
+            Open   : open += 1,
+            Closed : closed += 1,
+            _      : filtered += 1,
+        }
+        bool is_open = match (f.state) { Open : true, _ : false };
+        if (!is_open && !every) { continue; }
+        printf("%5d/tcp  %-8s  %-13s %4d.%d ms  %s\n", f.port, state_text(&f.state), service(f.port), f.micros / 1000,
+            f.micros % 1000 / 100, &f.banner);
+    }
+    if (open == 0 && !every) { printf("no open ports\n"); }
+    printf("\n%d open, %d closed, %d filtered or failed; %d.%d s\n", open, closed, filtered, elapsed_ms / 1000,
+        elapsed_ms % 1000 / 100);
+    Ok(if (open > 0) { 0 } else { 1 })
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("portscan: %s\n", &e);
+            2
+        },
+    }
+}
+
+unittest "port lists"
+{
+    Vec<u16> p = Result::unwrap(parse_ports("80, 22,8000-8003,22"));
+    assert(Vec::eq(&p, &Vec::from_slice(&[22: u16, 80, 8000, 8001, 8002, 8003])));
+    assert(Vec::len(&Result::unwrap(parse_ports("all"))) == 65535);
+    assert(Result::is_err(&parse_ports("0")));
+    assert(Result::is_err(&parse_ports("90-80")));
+    assert(Result::is_err(&parse_ports("http")));
+    assert(Result::is_err(&parse_ports("70000")));
+}
+
+unittest "banners are made safe to print"
+{
+    assert(tidy(b"\r\nSSH-2.0-OpenSSH_9.6\r\nmore") == "SSH-2.0-OpenSSH_9.6");
+    assert(tidy(&[0x1b: u8, b'[', b'2', b'J', 0xff, b'x']) == ".[2J.x");
+    assert(http_summary(b"HTTP/1.1 200 OK\r\nServer: nginx/1.24\r\n\r\n") == "HTTP/1.1 200 OK  [nginx/1.24]");
+}
+
+// Three kinds of listener for the scanner to find: one that greets, one
+// that answers HTTP, one that says nothing.
+fn greeter(TcpListener l)
+{
+    if (Ok(s) = TcpListener::accept(&mut l)) { _ = TcpStream::write_text(&mut s, "220 test.example ESMTP ready\r\n"); }
+}
+
+fn web(TcpListener l)
+{
+    if (Ok(s) = TcpListener::accept(&mut l))
+    {
+        _ = TcpStream::read_line(&mut s);
+        _ = TcpStream::write_text(&mut s, "HTTP/1.0 200 OK\r\nServer: unit-test\r\n\r\n");
+    }
+}
+
+fn silent(TcpListener l)
+{
+    if (Ok(s) = TcpListener::accept(&mut l)) { sleep_ms(400); }
+}
+
+unittest "the scanner finds what listens, and only that"
+{
+    SocketAddr any = SocketAddr::new(IpAddr::localhost_v4(), 0);
+    TcpListener a = Result::unwrap(TcpListener::bind(any));
+    TcpListener b = Result::unwrap(TcpListener::bind(any));
+    TcpListener c = Result::unwrap(TcpListener::bind(any));
+    // A port that was just free: bound, noted, and closed again.
+    TcpListener gone = Result::unwrap(TcpListener::bind(any));
+    u16 closed_port = TcpListener::local_addr(&gone).port;
+    drop(gone);
+    u16 pa = TcpListener::local_addr(&a).port;
+    u16 pb = TcpListener::local_addr(&b).port;
+    u16 pc = TcpListener::local_addr(&c).port;
+    handle<void> ha = spawn(greeter, a);
+    handle<void> hb = spawn(web, b);
+    handle<void> hc = spawn(silent, c);
+    Vec<u16> ports = Vec::from_slice(&[pa, pb, pc, closed_port]);
+    Vec<Finding> found = scan(IpAddr::localhost_v4(), ports, 4, 300, true);
+    join(ha);
+    join(hb);
+    join(hc);
+    assert(Vec::len(&found) == 4);
+    foreach (f in &found)
+    {
+        if (f.port == pa) { assert(f.state == Open && f.banner == "220 test.example ESMTP ready"); }
+        if (f.port == pb) { assert(f.state == Open && f.banner == "HTTP/1.0 200 OK  [unit-test]"); }
+        if (f.port == pc) { assert(f.state == Open && f.banner == ""); }
+        if (f.port == closed_port) { assert(f.state == Closed); }
+    }
+}

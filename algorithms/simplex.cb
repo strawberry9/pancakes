@@ -1,0 +1,823 @@
+// simplex.cb -- linear programming by the simplex method, in exact fractions.
+//
+// The problem: maximise c.x subject to A x <= b and x >= 0. The feasible
+// points form a polyhedron and the best of them, if there is one, is at
+// a corner. Dantzig's simplex method (1947) walks from corner to
+// neighbouring corner, each step along an edge that improves the
+// objective, until no edge does. A step is a "pivot": one variable
+// that was zero enters the basis and one basic variable leaves.
+//
+// Every number here is an exact fraction, so there are no tolerances
+// and no rounding, and each answer comes with a proof that is checked
+// from the original problem, without the solver's working:
+//
+//   optimal     a feasible x and a feasible y for the dual problem
+//               (minimise b.y, A'y >= c, y >= 0) with c.x = b.y; no
+//               feasible point can do better than any dual value
+//   infeasible  y >= 0 with A'y >= 0 and b.y < 0 (Farkas): were there
+//               a feasible x, 0 <= y.A x <= y.b < 0
+//   unbounded   a feasible x and a direction d >= 0 with A d <= 0 and
+//               c.d > 0: x + t*d is feasible for every t, and better
+//
+// Two pivoting rules are here. Dantzig's own (take the variable whose
+// coefficient promises most) can go round in a circle for ever on a
+// degenerate problem; Bland's (take the lowest-numbered candidate, both
+// for entering and leaving) provably cannot. The program shows both
+// facts, and Klee and Minty's cube, on which Dantzig's rule visits all
+// 2^n corners.
+//
+//     cobc -o simplex simplex.cb
+//     ./simplex
+//     cobc --unittest --run simplex.cb
+
+import std;
+
+// ------------------------------------------------------------- fractions
+
+// A fraction in lowest terms with a positive denominator. Arithmetic is
+// the language's checked arithmetic: a number that outgrows 128 bits
+// stops the program instead of giving a wrong answer.
+struct Q
+{
+    i128 n;
+    i128 d;
+}
+
+fn Q::make(i128 n, i128 d) : Q
+{
+    assert(d != 0, "a fraction with denominator zero");
+    i128 g = gcd(n, d);
+    if (d < 0) { g = -g; }
+    Q { .n = n / g, .d = d / g }
+}
+
+fn Q::of(i128 n) : Q
+{
+    Q { .n = n, .d = 1 }
+}
+
+fn Q::add(Q a, Q b) : Q
+{
+    if (a.d == b.d) { return Q::make(a.n + b.n, a.d); }
+    i128 g = gcd(a.d, b.d);
+    Q::make(a.n * (b.d / g) + b.n * (a.d / g), a.d / g * b.d)
+}
+
+fn Q::neg(Q a) : Q
+{
+    Q { .n = -a.n, .d = a.d }
+}
+
+fn Q::sub(Q a, Q b) : Q
+{
+    Q::add(a, Q::neg(b))
+}
+
+fn Q::mul(Q a, Q b) : Q
+{
+    if (a.n == 0 || b.n == 0) { return Q::of(0); }
+    // Cancelling crosswise first keeps the products small.
+    i128 g1 = gcd(a.n, b.d);
+    i128 g2 = gcd(b.n, a.d);
+    Q { .n = (a.n / g1) * (b.n / g2), .d = (a.d / g2) * (b.d / g1) }
+}
+
+fn Q::div(Q a, Q b) : Q
+{
+    assert(b.n != 0, "division by zero");
+    Q::mul(a, if (b.n > 0) { Q { .n = b.d, .d = b.n } } else { Q { .n = -b.d, .d = -b.n } })
+}
+
+fn Q::less(Q a, Q b) : bool
+{
+    Q::sub(a, b).n < 0
+}
+
+fn Q::eq(Q a, Q b) : bool
+{
+    a.n == b.n && a.d == b.d
+}
+
+fn Q::text(Q a) : String
+{
+    if (a.d == 1) { sprintf("%d", a.n) } else { sprintf("%d/%d", a.n, a.d) }
+}
+
+// ------------------------------------------------------------ the problem
+
+// Maximise c.x subject to A x <= b, x >= 0.
+struct Lp
+{
+    usize n;            // variables
+    usize m;            // constraints
+    Vec<Q> a;           // m rows of n
+    Vec<Q> b;
+    Vec<Q> c;
+}
+
+fn Lp::from_ints(usize n, usize m, slice<i64, shared> a, slice<i64, shared> b, slice<i64, shared> c) : Lp
+{
+    assert(slice_len(a) == n * m && slice_len(b) == m && slice_len(c) == n);
+    Lp lp = Lp { .n = n, .m = m, .a = Vec::new(), .b = Vec::new(), .c = Vec::new() };
+    foreach (v in a) { Vec::push(&mut lp.a, Q::of(widen<i128>(*v))); }
+    foreach (v in b) { Vec::push(&mut lp.b, Q::of(widen<i128>(*v))); }
+    foreach (v in c) { Vec::push(&mut lp.c, Q::of(widen<i128>(*v))); }
+    lp
+}
+
+enum Outcome
+{
+    Optimal,
+    Infeasible,
+    Unbounded,
+    Cycling,            // the pivoting rule came back to a corner it had left
+}
+
+enum Rule
+{
+    Bland,
+    Dantzig,
+}
+
+struct Solution
+{
+    Outcome outcome;
+    Q value;
+    Vec<Q> x;           // a feasible point (Optimal, Unbounded)
+    Vec<Q> y;           // the dual solution (Optimal) or the Farkas vector (Infeasible)
+    Vec<Q> ray;         // the improving direction (Unbounded)
+    usize pivots;
+}
+
+// ------------------------------------------------------------ the tableau
+
+// Each row says: (basic variable) + sum of coefficients * (the others)
+// = right-hand side. Columns: the n variables, the m slacks, one
+// artificial variable for the first phase; then the right-hand side.
+// The last row is the objective: z + sum of r[j] * x[j] = value.
+struct Tableau
+{
+    usize rows;
+    usize cols;
+    Vec<Q> t;
+    Vec<usize> basis;   // per row, the column of its basic variable
+    usize pivots;
+    bool trace;
+    usize n;
+}
+
+fn Tableau::at(ref<Tableau, shared> t, usize r, usize c) : Q
+{
+    t.t[r * (t.cols + 1) + c]
+}
+
+fn Tableau::name(ref<Tableau, shared> t, usize col) : String
+{
+    if (col < t.n) { return sprintf("x%d", col + 1); }
+    if (col < t.cols - 1) { return sprintf("s%d", col - t.n + 1); }
+    "a"
+}
+
+// Makes column `col` the basic variable of row `row`.
+fn Tableau::pivot(ref<Tableau, exclusive> t, usize row, usize col)
+{
+    usize w = t.cols + 1;
+    Q p = t.t[row * w + col];
+    foreach (j in 0..w) { t.t[row * w + j] = Q::div(t.t[row * w + j], p); }
+    foreach (i in 0..t.rows + 1)
+    {
+        if (i == row) { continue; }
+        Q f = t.t[i * w + col];
+        if (f.n == 0) { continue; }
+        foreach (j in 0..w) { t.t[i * w + j] = Q::sub(t.t[i * w + j], Q::mul(f, t.t[row * w + j])); }
+    }
+    if (t.trace)
+    {
+        printf("      %-3s enters, %-3s leaves; the objective is now %s\n", &Tableau::name(t, col), &Tableau::name(t, t.basis[row]),
+            &Q::text(Tableau::at(t, t.rows, t.cols)));
+    }
+    t.basis[row] = col;
+    t.pivots += 1;
+}
+
+fn Tableau::corner(ref<Tableau, shared> t) : u64
+{
+    u64 corner = 0;
+    foreach (b in &t.basis) { corner |= (1: u64) << narrow<u32>(*b); }
+    corner
+}
+
+enum Stop
+{
+    AtOptimum,
+    NoLimit(usize),     // the column along which the objective grows for ever
+    WentRound,
+}
+
+// Pivots until no column among the first `limit` can improve the objective.
+fn Tableau::run(ref<Tableau, exclusive> t, Rule rule, usize limit) : Stop
+{
+    bool dantzig = match (rule) { Dantzig : true, Bland : false };
+    // A corner is its set of basic variables. Under Dantzig's rule each
+    // one is remembered: seeing one twice means the rule is going round,
+    // and will for ever.
+    Vec<u64> visited = Vec::new();
+    if (dantzig && t.cols <= 64) { Vec::push(&mut visited, Tableau::corner(t)); }
+    while (true)
+    {
+        // Which variable enters.
+        usize enter = limit;
+        foreach (j in 0..limit)
+        {
+            Q r = Tableau::at(t, t.rows, j);
+            if (r.n >= 0) { continue; }
+            if (enter == limit)
+            {
+                enter = j;
+                if (!dantzig) { break; }
+            }
+            else if (Q::less(r, Tableau::at(t, t.rows, enter))) { enter = j; }
+        }
+        if (enter == limit) { return AtOptimum; }
+        // Which leaves: the row that limits the step soonest.
+        usize leave = t.rows;
+        Q best = Q::of(0);
+        foreach (i in 0..t.rows)
+        {
+            Q coefficient = Tableau::at(t, i, enter);
+            if (coefficient.n <= 0) { continue; }
+            Q ratio = Q::div(Tableau::at(t, i, t.cols), coefficient);
+            // On a tie Bland takes the lowest-numbered variable, Dantzig the first row.
+            bool better = leave == t.rows || Q::less(ratio, best)
+                || (!dantzig && Q::eq(ratio, best) && t.basis[i] < t.basis[leave]);
+            if (better)
+            {
+                leave = i;
+                best = ratio;
+            }
+        }
+        if (leave == t.rows) { return NoLimit(enter); }
+        Tableau::pivot(t, leave, enter);
+        if (dantzig && t.cols <= 64)
+        {
+            u64 corner = Tableau::corner(t);
+            if (Vec::contains(&visited, corner)) { return WentRound; }
+            Vec::push(&mut visited, corner);
+        }
+    }
+    AtOptimum
+}
+
+fn Tableau::point(ref<Tableau, shared> t) : Vec<Q>
+{
+    Vec<Q> x = Vec::filled(t.n, Q::of(0));
+    foreach (i in 0..t.rows)
+    {
+        if (t.basis[i] < t.n) { x[t.basis[i]] = Tableau::at(t, i, t.cols); }
+    }
+    x
+}
+
+fn solve(ref<Lp, shared> lp, Rule rule, bool trace) : Solution
+{
+    usize n = lp.n;
+    usize m = lp.m;
+    usize cols = n + m + 1;
+    usize w = cols + 1;
+    Tableau t = Tableau { .rows = m, .cols = cols, .t = Vec::filled((m + 1) * w, Q::of(0)), .basis = Vec::new(), .pivots = 0,
+        .trace = trace, .n = n };
+    usize worst = 0;
+    foreach (i in 0..m)
+    {
+        foreach (j in 0..n) { t.t[i * w + j] = lp.a[i * n + j]; }
+        t.t[i * w + n + i] = Q::of(1);
+        t.t[i * w + cols - 1] = Q::of(-1);
+        t.t[i * w + cols] = lp.b[i];
+        Vec::push(&mut t.basis, n + i);
+        if (Q::less(lp.b[i], lp.b[worst])) { worst = i; }
+    }
+    Solution s = Solution { .outcome = Optimal, .value = Q::of(0), .x = Vec::new(), .y = Vec::new(), .ray = Vec::new(), .pivots = 0 };
+
+    if (m > 0 && lp.b[worst].n < 0)
+    {
+        // Phase one. The slacks alone are not a feasible start, so an
+        // artificial variable a is subtracted from every row and made
+        // as small as possible: maximise -a. Bringing it in on the worst
+        // row makes every right-hand side non-negative.
+        if (trace) { printf("      (first, to find any feasible corner)\n"); }
+        t.t[m * w + cols - 1] = Q::of(1);
+        Tableau::pivot(&mut t, worst, cols - 1);
+        _ = Tableau::run(&mut t, Bland, cols);
+        if (Tableau::at(&t, m, cols).n < 0)
+        {
+            s.outcome = Infeasible;
+            foreach (i in 0..m) { Vec::push(&mut s.y, Tableau::at(&t, m, n + i)); }
+            s.pivots = t.pivots;
+            return s;
+        }
+        // a is zero. If it is still basic, swap it for any variable in its row.
+        foreach (i in 0..m)
+        {
+            if (t.basis[i] != cols - 1) { continue; }
+            foreach (j in 0..cols - 1)
+            {
+                if (Tableau::at(&t, i, j).n != 0)
+                {
+                    Tableau::pivot(&mut t, i, j);
+                    break;
+                }
+            }
+        }
+        // The real objective, written in terms of the non-basic variables.
+        foreach (j in 0..w) { t.t[m * w + j] = if (j < n) { Q::neg(lp.c[j]) } else { Q::of(0) }; }
+        foreach (i in 0..m)
+        {
+            Q f = Tableau::at(&t, m, t.basis[i]);
+            if (f.n == 0) { continue; }
+            foreach (j in 0..w) { t.t[m * w + j] = Q::sub(t.t[m * w + j], Q::mul(f, t.t[i * w + j])); }
+        }
+        if (trace) { printf("      (a feasible corner; now the objective, which is %s here)\n", &Q::text(Tableau::at(&t, m, cols))); }
+    }
+    else
+    {
+        foreach (j in 0..n) { t.t[m * w + j] = Q::neg(lp.c[j]); }
+    }
+
+    // Phase two: the artificial column may not come back.
+    Stop stop = Tableau::run(&mut t, rule, cols - 1);
+    s.pivots = t.pivots;
+    s.x = Tableau::point(&t);
+    s.value = Tableau::at(&t, m, cols);
+    match (stop)
+    {
+        AtOptimum    :
+        {
+            foreach (i in 0..m) { Vec::push(&mut s.y, Tableau::at(&t, m, n + i)); }
+        },
+        NoLimit(col) :
+        {
+            s.outcome = Unbounded;
+            s.ray = Vec::filled(n, Q::of(0));
+            if (col < n) { s.ray[col] = Q::of(1); }
+            foreach (i in 0..m)
+            {
+                if (t.basis[i] < n) { s.ray[t.basis[i]] = Q::neg(Tableau::at(&t, i, col)); }
+            }
+        },
+        WentRound    : s.outcome = Cycling,
+    }
+    s
+}
+
+// ---------------------------------------------------------------- proofs
+
+fn dot(slice<Q, shared> a, slice<Q, shared> b) : Q
+{
+    Q sum = Q::of(0);
+    foreach (i in 0..slice_len(a)) { sum = Q::add(sum, Q::mul(a[i], b[i])); }
+    sum
+}
+
+fn non_negative(slice<Q, shared> v) : bool
+{
+    foreach (q in v)
+    {
+        if (q.n < 0) { return false; }
+    }
+    true
+}
+
+// Row i of A times x.
+fn row_times(ref<Lp, shared> lp, usize i, slice<Q, shared> x) : Q
+{
+    dot(&lp.a[i * lp.n..(i + 1) * lp.n], x)
+}
+
+// Column j of A times y.
+fn column_times(ref<Lp, shared> lp, usize j, slice<Q, shared> y) : Q
+{
+    Q sum = Q::of(0);
+    foreach (i in 0..lp.m) { sum = Q::add(sum, Q::mul(lp.a[i * lp.n + j], y[i])); }
+    sum
+}
+
+fn feasible(ref<Lp, shared> lp, slice<Q, shared> x) : bool
+{
+    if (slice_len(x) != lp.n || !non_negative(x)) { return false; }
+    foreach (i in 0..lp.m)
+    {
+        if (Q::less(lp.b[i], row_times(lp, i, x))) { return false; }
+    }
+    true
+}
+
+// Whether the solution proves what it claims, from the problem alone.
+fn proven(ref<Lp, shared> lp, ref<Solution, shared> s) : bool
+{
+    match (s.outcome)
+    {
+        Optimal    :
+        {
+            if (!feasible(lp, &s.x) || Vec::len(&s.y) != lp.m || !non_negative(&s.y)) { return false; }
+            foreach (j in 0..lp.n)
+            {
+                if (Q::less(column_times(lp, j, &s.y), lp.c[j])) { return false; }
+            }
+            Q::eq(dot(&lp.c, &s.x), s.value) && Q::eq(dot(&lp.b, &s.y), s.value)
+        },
+        Infeasible :
+        {
+            if (Vec::len(&s.y) != lp.m || !non_negative(&s.y)) { return false; }
+            foreach (j in 0..lp.n)
+            {
+                if (column_times(lp, j, &s.y).n < 0) { return false; }
+            }
+            dot(&lp.b, &s.y).n < 0
+        },
+        Unbounded  :
+        {
+            if (!feasible(lp, &s.x) || Vec::len(&s.ray) != lp.n || !non_negative(&s.ray)) { return false; }
+            foreach (i in 0..lp.m)
+            {
+                if (row_times(lp, i, &s.ray).n > 0) { return false; }
+            }
+            dot(&lp.c, &s.ray).n > 0
+        },
+        Cycling    : false,
+    }
+}
+
+// The best corner, found by looking at every corner: each choice of n
+// of the n + m constraints to hold with equality gives n equations,
+// solved by elimination. None when no corner is feasible, which for
+// this kind of problem means no point is. (Says nothing about whether
+// the problem is unbounded.)
+fn best_corner(ref<Lp, shared> lp) : Option<Q>
+{
+    usize n = lp.n;
+    usize total = n + lp.m;
+    Option<Q> best = None;
+    foreach (choice in 0: usize..(1: usize) << narrow<u32>(total))
+    {
+        if (count_ones(choice) != narrow<u32>(n)) { continue; }
+        // The equations, n rows of n + 1.
+        Vec<Q> e = Vec::new();
+        foreach (k in 0..total)
+        {
+            if (((choice >> narrow<u32>(k)) & 1) == 0) { continue; }
+            foreach (j in 0..n)
+            {
+                Vec::push(&mut e, if (k < lp.m) { lp.a[k * n + j] } else if (k - lp.m == j) { Q::of(1) } else { Q::of(0) });
+            }
+            Vec::push(&mut e, if (k < lp.m) { lp.b[k] } else { Q::of(0) });
+        }
+        bool singular = false;
+        foreach (col in 0..n)
+        {
+            usize p = col;
+            while (p < n && e[p * (n + 1) + col].n == 0) { p += 1; }
+            if (p == n)
+            {
+                singular = true;
+                break;
+            }
+            foreach (j in 0..n + 1) { Vec::swap(&mut e, p * (n + 1) + j, col * (n + 1) + j); }
+            foreach (i in 0..n)
+            {
+                Q f = Q::div(e[i * (n + 1) + col], e[col * (n + 1) + col]);
+                if (i == col || f.n == 0) { continue; }
+                foreach (j in 0..n + 1) { e[i * (n + 1) + j] = Q::sub(e[i * (n + 1) + j], Q::mul(f, e[col * (n + 1) + j])); }
+            }
+        }
+        if (singular) { continue; }
+        Vec<Q> x = Vec::new();
+        foreach (i in 0..n) { Vec::push(&mut x, Q::div(e[i * (n + 1) + n], e[i * (n + 1) + i])); }
+        if (!feasible(lp, &x)) { continue; }
+        Q value = dot(&lp.c, &x);
+        bool better = match (best) { Some(b) : Q::less(b, value), None : true };
+        if (better) { best = Some(value); }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn list(slice<Q, shared> v) : String
+{
+    String out = "(";
+    foreach (i, q in v)
+    {
+        if (i > 0) { String::append(&mut out, ", "); }
+        String::append(&mut out, &Q::text(*q));
+    }
+    String::append(&mut out, ")");
+    out
+}
+
+fn outcome_text(Outcome o) : str
+{
+    match (o) { Optimal : "optimal", Infeasible : "infeasible", Unbounded : "unbounded", Cycling : "going round in a circle" }
+}
+
+// Klee and Minty's cube in n dimensions: a cube squashed just enough
+// that a path of improving edges passes through all 2^n corners.
+fn klee_minty(usize n) : Lp
+{
+    Lp lp = Lp { .n = n, .m = n, .a = Vec::filled(n * n, Q::of(0)), .b = Vec::new(), .c = Vec::new() };
+    i128 five = 1;
+    foreach (i in 0..n)
+    {
+        five *= 5;
+        foreach (j in 0..i) { lp.a[i * n + j] = Q::of((1: i128) << narrow<u32>(i - j + 1)); }
+        lp.a[i * n + i] = Q::of(1);
+        Vec::push(&mut lp.b, Q::of(five));
+        Vec::push(&mut lp.c, Q::of((1: i128) << narrow<u32>(n - 1 - i)));
+    }
+    lp
+}
+
+// A zero-sum game given by what the row player wins, solved as a
+// linear program (von Neumann). The payoffs are shifted to be positive;
+// then the column player's best mixture is the solution of
+// "maximise the sum of w, where every row of M w is at most 1", scaled,
+// and the row player's is the dual solution, scaled.
+struct Game
+{
+    Q value;
+    Vec<Q> row_mix;
+    Vec<Q> column_mix;
+}
+
+fn solve_game(slice<i64, shared> payoff, usize rows, usize columns) : Option<Game>
+{
+    i64 least = payoff[0];
+    foreach (p in payoff) { least = min(least, *p); }
+    i64 shift = 1 - least;
+    Vec<i64> a = Vec::new();
+    foreach (p in payoff) { Vec::push(&mut a, *p + shift); }
+    Lp lp = Lp::from_ints(columns, rows, &a, &Vec::filled(rows, 1: i64), &Vec::filled(columns, 1: i64));
+    Solution s = solve(&lp, Bland, false);
+    if (!proven(&lp, &s)) { return None; }
+    match (s.outcome)
+    {
+        Optimal : {},
+        _       : { return None; },
+    }
+    Q scale = Q::div(Q::of(1), s.value);
+    Game g = Game { .value = Q::sub(scale, Q::of(widen<i128>(shift))), .row_mix = Vec::new(), .column_mix = Vec::new() };
+    foreach (q in &s.y) { Vec::push(&mut g.row_mix, Q::mul(*q, scale)); }
+    foreach (q in &s.x) { Vec::push(&mut g.column_mix, Q::mul(*q, scale)); }
+    Some(g)
+}
+
+// Whether the mixtures are what they claim: each is a probability
+// distribution, the row player's wins at least `value` on average
+// against every column, and the column player's loses at most `value`
+// against every row.
+fn game_is_solved(slice<i64, shared> payoff, usize rows, usize columns, ref<Game, shared> g) : bool
+{
+    Q one = Q::of(1);
+    if (!non_negative(&g.row_mix) || !non_negative(&g.column_mix)) { return false; }
+    if (!Q::eq(dot(&g.row_mix, &Vec::filled(rows, one)), one) || !Q::eq(dot(&g.column_mix, &Vec::filled(columns, one)), one))
+    {
+        return false;
+    }
+    foreach (j in 0..columns)
+    {
+        Q wins = Q::of(0);
+        foreach (i in 0..rows) { wins = Q::add(wins, Q::mul(g.row_mix[i], Q::of(widen<i128>(payoff[i * columns + j])))); }
+        if (Q::less(wins, g.value)) { return false; }
+    }
+    foreach (i in 0..rows)
+    {
+        Q loses = Q::of(0);
+        foreach (j in 0..columns) { loses = Q::add(loses, Q::mul(g.column_mix[j], Q::of(widen<i128>(payoff[i * columns + j])))); }
+        if (Q::less(g.value, loses)) { return false; }
+    }
+    true
+}
+
+fn random_lp(ref<Rng, exclusive> r, usize max_size) : Lp
+{
+    usize n = 1 + narrow<usize>(Rng::below(r, widen<u64>(max_size)));
+    usize m = 1 + narrow<usize>(Rng::below(r, widen<u64>(max_size)));
+    Vec<i64> a = Vec::new();
+    Vec<i64> b = Vec::new();
+    Vec<i64> c = Vec::new();
+    foreach (i in 0..n * m) { Vec::push(&mut a, narrow<i64>(Rng::below(r, 15)) - 5); }
+    foreach (i in 0..m) { Vec::push(&mut b, narrow<i64>(Rng::below(r, 24)) - 4); }
+    foreach (i in 0..n) { Vec::push(&mut c, narrow<i64>(Rng::below(r, 15)) - 5); }
+    Lp::from_ints(n, m, &a, &b, &c)
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+
+    printf("1. A factory: maximise 3 x1 + 5 x2 where x1 <= 4, 2 x2 <= 12, 3 x1 + 2 x2 <= 18\n");
+    Lp factory = Lp::from_ints(2, 3, &[1, 0, 0, 2, 3, 2], &[4, 12, 18], &[3, 5]);
+    Solution s = solve(&factory, Bland, true);
+    printf("   x = %s, worth %s; the dual solution y = %s is worth the same  %s\n", &list(&s.x), &Q::text(s.value), &list(&s.y),
+        check(proven(&factory, &s) && Q::eq(s.value, Q::of(36)), &mut failures));
+
+    printf("\n2. A problem whose starting corner is not feasible: maximise -2 x1 - 3 x2 - x3\n");
+    printf("   where x1 + x2 + x3 >= 6, 2 x1 - x2 >= 1, x2 + 3 x3 <= 9\n");
+    Lp diet = Lp::from_ints(3, 3, &[-1, -1, -1, -2, 1, 0, 0, 1, 3], &[-6, -1, 9], &[-2, -3, -1]);
+    s = solve(&diet, Bland, true);
+    printf("   x = %s, worth %s, y = %s  %s\n", &list(&s.x), &Q::text(s.value), &list(&s.y),
+        check(proven(&diet, &s) && Q::eq(s.value, Option::unwrap(best_corner(&diet))), &mut failures));
+
+    printf("\n3. No answer, with the reason\n");
+    Lp none = Lp::from_ints(2, 3, &[1, 1, -1, 0, 0, -1], &[4, -3, -2], &[1, 1]);
+    s = solve(&none, Bland, false);
+    printf("   x1 + x2 <= 4, x1 >= 3, x2 >= 2: %s. Adding the constraints with weights %s gives 0 <= %s  %s\n", outcome_text(s.outcome),
+        &list(&s.y), &Q::text(dot(&none.b, &s.y)), check(proven(&none, &s) && best_corner(&none) == None, &mut failures));
+    Lp open = Lp::from_ints(2, 2, &[1, -1, -1, -1], &[2, -1], &[1, 2]);
+    s = solve(&open, Bland, false);
+    printf("   maximise x1 + 2 x2 where x1 - x2 <= 2, x1 + x2 >= 1: %s. From %s, every step of %s stays feasible and gains %s  %s\n",
+        outcome_text(s.outcome), &list(&s.x), &list(&s.ray), &Q::text(dot(&open.c, &s.ray)), check(proven(&open, &s), &mut failures));
+
+    printf("\n4. Beale's problem (1955), on which Dantzig's rule never finishes\n");
+    Lp beale = Lp { .n = 4, .m = 3, .a = Vec::new(), .b = Vec::new(), .c = Vec::new() };
+    array<i128, 24> beale_a = [1, 4, -60, 1, -1, 25, 9, 1, 1, 2, -90, 1, -1, 50, 3, 1, 0, 1, 0, 1, 1, 1, 0, 1];
+    foreach (k in 0..12) { Vec::push(&mut beale.a, Q::make(beale_a[2 * k], beale_a[2 * k + 1])); }
+    foreach (v in [0: i128, 0, 1]) { Vec::push(&mut beale.b, Q::of(v)); }
+    Vec::push(&mut beale.c, Q::make(3, 4));
+    Vec::push(&mut beale.c, Q::of(-150));
+    Vec::push(&mut beale.c, Q::make(1, 50));
+    Vec::push(&mut beale.c, Q::of(-6));
+    Solution round = solve(&beale, Dantzig, false);
+    printf("   Dantzig's rule: %s after %d pivots, the objective still %s  %s\n", outcome_text(round.outcome), round.pivots,
+        &Q::text(round.value), check(match (round.outcome) { Cycling : true, _ : false } && round.pivots == 6, &mut failures));
+    s = solve(&beale, Bland, false);
+    printf("   Bland's rule:   %s after %d pivots: x = %s, worth %s  %s\n", outcome_text(s.outcome), s.pivots, &list(&s.x),
+        &Q::text(s.value), check(proven(&beale, &s) && Q::eq(s.value, Q::make(1, 20)), &mut failures));
+
+    printf("\n5. Klee and Minty's cube: Dantzig's rule visits every corner\n");
+    printf("   %10s %10s %18s %14s\n", "dimensions", "corners", "pivots (Dantzig)", "pivots (Bland)");
+    foreach (n in 2: usize..13)
+    {
+        Lp cube = klee_minty(n);
+        Solution d = solve(&cube, Dantzig, false);
+        Solution b = solve(&cube, Bland, false);
+        usize corners = (1: usize) << narrow<u32>(n);
+        bool ok = proven(&cube, &d) && proven(&cube, &b) && Q::eq(d.value, b.value) && d.pivots == corners - 1;
+        printf("   %10d %10d %18d %14d  %s\n", n, corners, d.pivots, b.pivots, check(ok, &mut failures));
+    }
+
+    printf("\n6. A game: rock, paper, scissors, where a win with rock pays double\n");
+    array<i64, 9> payoff = [0, -1, 2, 1, 0, -1, -2, 1, 0];
+    match (solve_game(&payoff, 3, 3))
+    {
+        Some(g) :
+        {
+            printf("   play rock, paper, scissors with chances %s; the game is worth %s to each side  %s\n", &list(&g.row_mix),
+                &Q::text(g.value), check(game_is_solved(&payoff, 3, 3, &g) && g.value.n == 0, &mut failures));
+        },
+        None    : printf("   no solution  %s\n", check(false, &mut failures)),
+    }
+    // Two-finger Morra: each shows 1 or 2 fingers and guesses the other's;
+    // a lone correct guess wins the total shown.
+    array<i64, 16> morra = [0, 2, -3, 0, -2, 0, 0, 3, 3, 0, 0, -4, 0, -3, 4, 0];
+    match (solve_game(&morra, 4, 4))
+    {
+        Some(g) :
+        {
+            printf("   two-finger Morra (show 1 guess 1, 1-2, 2-1, 2-2): chances %s, worth %s  %s\n", &list(&g.row_mix), &Q::text(g.value),
+                check(game_is_solved(&morra, 4, 4, &g) && g.value.n == 0, &mut failures));
+        },
+        None    : printf("   no solution  %s\n", check(false, &mut failures)),
+    }
+
+    printf("\n7. 2,000 random problems of up to 6 variables and 6 constraints\n");
+    Rng r = Rng::new(1947);
+    usize optimal = 0;
+    usize infeasible = 0;
+    usize unbounded = 0;
+    usize sound = 0;
+    usize pivots = 0;
+    foreach (round_number in 0..2000)
+    {
+        Lp lp = random_lp(&mut r, 6);
+        Solution bland = solve(&lp, Bland, false);
+        pivots += bland.pivots;
+        Option<Q> corner = best_corner(&lp);
+        bool agrees = match (bland.outcome)
+        {
+            Optimal    :
+            {
+                optimal += 1;
+                corner == Some(bland.value)
+            },
+            Infeasible :
+            {
+                infeasible += 1;
+                corner == None
+            },
+            Unbounded  :
+            {
+                unbounded += 1;
+                corner != None
+            },
+            Cycling    : false,
+        };
+        if (agrees && proven(&lp, &bland)) { sound += 1; }
+    }
+    printf("   %d optimal, %d infeasible, %d unbounded, %d pivots in all\n", optimal, infeasible, unbounded, pivots);
+    printf("   %d of 2000 carry a proof that checks, and agree with a search of every corner  %s\n", sound, check(sound == 2000, &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "fractions"
+{
+    assert(Q::eq(Q::make(6, -8), Q { .n = -3, .d = 4 }));
+    assert(Q::eq(Q::add(Q::make(1, 6), Q::make(1, 3)), Q::make(1, 2)));
+    assert(Q::eq(Q::sub(Q::make(1, 2), Q::make(1, 2)), Q::of(0)));
+    assert(Q::eq(Q::mul(Q::make(-2, 3), Q::make(9, 4)), Q::make(-3, 2)));
+    assert(Q::eq(Q::div(Q::make(1, 2), Q::make(-1, 4)), Q::of(-2)));
+    assert(Q::less(Q::make(-1, 2), Q::make(-1, 3)) && !Q::less(Q::make(2, 4), Q::make(1, 2)));
+    assert(Q::text(Q::make(10, 4)) == "5/2" && Q::text(Q::of(-7)) == "-7" && Q::text(Q::make(0, 5)) == "0");
+}
+
+unittest "a proof that does not hold is refused"
+{
+    Lp lp = Lp::from_ints(2, 3, &[1, 0, 0, 2, 3, 2], &[4, 12, 18], &[3, 5]);
+    Solution s = solve(&lp, Bland, false);
+    assert(proven(&lp, &s) && Q::eq(s.x[0], Q::of(2)) && Q::eq(s.x[1], Q::of(6)));
+    // A feasible point that is not the best has no dual solution to match it.
+    Solution worse = solve(&lp, Bland, false);
+    worse.x[1] = Q::of(5);
+    assert(!proven(&lp, &worse));
+    worse.value = Q::of(31);
+    assert(!proven(&lp, &worse));
+    // Nor may the claim be changed and the proof kept.
+    Solution wrong = solve(&lp, Bland, false);
+    wrong.outcome = Infeasible;
+    assert(!proven(&lp, &wrong));
+    wrong.outcome = Unbounded;
+    assert(!proven(&lp, &wrong));
+}
+
+unittest "both rules agree wherever Dantzig's finishes, and with every corner"
+{
+    Rng r = Rng::new(7);
+    usize finished = 0;
+    foreach (round in 0..1500)
+    {
+        Lp lp = random_lp(&mut r, 5);
+        Solution b = solve(&lp, Bland, false);
+        Solution d = solve(&lp, Dantzig, false);
+        assert(proven(&lp, &b));
+        match (d.outcome)
+        {
+            Cycling : continue,
+            _       : {},
+        }
+        finished += 1;
+        assert(proven(&lp, &d));
+        match (b.outcome)
+        {
+            Optimal    : assert(Q::eq(b.value, d.value) && best_corner(&lp) == Some(b.value)),
+            Infeasible : assert(match (d.outcome) { Infeasible : true, _ : false } && best_corner(&lp) == None),
+            Unbounded  : assert(match (d.outcome) { Unbounded : true, _ : false }),
+            Cycling    : assert(false),
+        }
+    }
+    assert(finished > 1400);
+}
+
+unittest "games"
+{
+    // Matching pennies: half and half, worth nothing.
+    array<i64, 4> pennies = [1, -1, -1, 1];
+    Game g = Option::unwrap(solve_game(&pennies, 2, 2));
+    assert(game_is_solved(&pennies, 2, 2, &g) && g.value.n == 0 && Q::eq(g.row_mix[0], Q::make(1, 2)));
+    // A game with a saddle point: the row player always plays the second row.
+    array<i64, 6> saddle = [1, 5, -2, 3, 4, 6];
+    g = Option::unwrap(solve_game(&saddle, 2, 3));
+    assert(game_is_solved(&saddle, 2, 3, &g) && Q::eq(g.value, Q::of(3)) && Q::eq(g.row_mix[1], Q::of(1)));
+    // Random games of every shape are solved, and the solution checks.
+    Rng r = Rng::new(3);
+    foreach (round in 0..300)
+    {
+        usize rows = 1 + narrow<usize>(Rng::below(&mut r, 5));
+        usize columns = 1 + narrow<usize>(Rng::below(&mut r, 5));
+        Vec<i64> payoff = Vec::new();
+        foreach (i in 0..rows * columns) { Vec::push(&mut payoff, narrow<i64>(Rng::below(&mut r, 19)) - 9); }
+        Game random = Option::unwrap(solve_game(&payoff, rows, columns));
+        assert(game_is_solved(&payoff, rows, columns, &random));
+    }
+}

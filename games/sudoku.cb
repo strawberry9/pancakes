@@ -1,0 +1,364 @@
+// sudoku.cb -- makes Sudoku puzzles, grades them, and solves any puzzle.
+//
+// A puzzle is made backwards: a full grid is grown at random, then clues
+// are taken away in mirrored pairs for as long as the puzzle still has
+// exactly one solution. The grade is how a careful person would fare:
+// how many cells fall to "only one digit fits here" and "only one place
+// for this digit", and how many guesses are left after that.
+//
+//     cobc -o sudoku sudoku.cb
+//     ./sudoku               a new puzzle and its solution
+//     ./sudoku 7             the puzzle with seed 7 (the same every time)
+//     ./sudoku 8...4.. ...   solve a puzzle given as 81 characters, row by
+//                            row, with `.` or `0` for an empty cell
+//     ./sudoku hard          keep making puzzles until one needs a guess
+
+import std;
+
+const u16 ALL = 0x1FF;      // nine candidate bits, bit d-1 for digit d
+
+struct Grid
+{
+    array<u8, 81> cell;     // 0 for empty, else 1 to 9
+    array<u16, 9> row;      // digits already used in each row, as bits
+    array<u16, 9> col;
+    array<u16, 9> box;
+}
+
+fn Grid::empty() : Grid
+{
+    Grid { .cell = [0; 81], .row = [0; 9], .col = [0; 9], .box = [0; 9] }
+}
+
+fn box_of(usize i) : usize
+{
+    (i / 27) * 3 + (i % 9) / 3
+}
+
+fn Grid::place(ref<Grid, exclusive> g, usize i, u8 d)
+{
+    u16 bit = 1: u16 << widen<u32>(d - 1);
+    g.cell[i] = d;
+    g.row[i / 9] |= bit;
+    g.col[i % 9] |= bit;
+    g.box[box_of(i)] |= bit;
+}
+
+fn Grid::lift(ref<Grid, exclusive> g, usize i)
+{
+    u16 bit = 1: u16 << widen<u32>(g.cell[i] - 1);
+    g.cell[i] = 0;
+    g.row[i / 9] &= ~bit;
+    g.col[i % 9] &= ~bit;
+    g.box[box_of(i)] &= ~bit;
+}
+
+// The digits that may still go in cell i, as bits.
+fn Grid::candidates(ref<Grid, shared> g, usize i) : u16
+{
+    ALL & ~(g.row[i / 9] | g.col[i % 9] | g.box[box_of(i)])
+}
+
+fn Grid::from_text(StringView text) : Option<Grid>
+{
+    slice<u8, shared> b = StringView::as_bytes(text);
+    if (slice_len(b) != 81) { return None; }
+    Grid g = Grid::empty();
+    foreach (i in 0..81: usize)
+    {
+        u8 c = b[i];
+        if (c >= b'1' && c <= b'9')
+        {
+            u8 d = c - b'0';
+            if ((Grid::candidates(&g, i) & (1: u16 << widen<u32>(d - 1))) == 0) { return None; }
+            Grid::place(&mut g, i, d);
+        }
+        else if (c != b'.' && c != b'0')
+        {
+            return None;
+        }
+    }
+    Some(g)
+}
+
+struct Count
+{
+    u64 found;      // solutions seen so far
+    u64 limit;      // stop when this many are found
+    u64 nodes;      // cells tried
+    Grid first;     // the first solution
+}
+
+// Depth-first search, always on the empty cell with the fewest
+// candidates. `order` is the order digits are tried in, so that a random
+// order grows a random grid.
+fn solve(ref<Grid, exclusive> g, ref<Count, exclusive> c, ref<array<u8, 9>, shared> order)
+{
+    usize best = 81;
+    u32 fewest = 10;
+    foreach (i in 0..81: usize)
+    {
+        if (g.cell[i] == 0)
+        {
+            u32 n = count_ones(Grid::candidates(g, i));
+            if (n < fewest)
+            {
+                fewest = n;
+                best = i;
+                if (n <= 1) { break; }
+            }
+        }
+    }
+    if (best == 81)
+    {
+        if (c.found == 0) { c.first = *g; }
+        c.found += 1;
+        return;
+    }
+    u16 can = Grid::candidates(g, best);
+    foreach (k in 0..9: usize)
+    {
+        u8 d = order[k];
+        if ((can & (1: u16 << widen<u32>(d - 1))) != 0)
+        {
+            c.nodes += 1;
+            Grid::place(g, best, d);
+            solve(g, c, order);
+            Grid::lift(g, best);
+            if (c.found >= c.limit) { return; }
+        }
+    }
+}
+
+fn count_solutions(ref<Grid, shared> puzzle, u64 limit) : Count
+{
+    Grid g = *puzzle;
+    Count c = Count { .found = 0, .limit = limit, .nodes = 0, .first = Grid::empty() };
+    array<u8, 9> order = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    solve(&mut g, &mut c, &order);
+    c
+}
+
+struct Grade
+{
+    usize singles;      // cells where only one digit fits
+    usize hidden;       // cells that are the only place for a digit in a unit
+    usize stuck;        // cells still empty when logic runs out
+}
+
+// The 27 units: rows, columns, boxes. Cell k of unit u.
+fn unit_cell(usize u, usize k) : usize
+{
+    if (u < 9) { u * 9 + k }
+    else if (u < 18) { k * 9 + (u - 9) }
+    else
+    {
+        usize b = u - 18;
+        (b / 3) * 27 + (b % 3) * 3 + (k / 3) * 9 + k % 3
+    }
+}
+
+// Solves as far as the two simplest human rules go.
+fn grade(ref<Grid, shared> puzzle) : Grade
+{
+    Grid g = *puzzle;
+    Grade r = Grade { .singles = 0, .hidden = 0, .stuck = 0 };
+    bool progress = true;
+    while (progress)
+    {
+        progress = false;
+        foreach (i in 0..81: usize)
+        {
+            if (g.cell[i] == 0)
+            {
+                u16 can = Grid::candidates(&g, i);
+                if (count_ones(can) == 1)
+                {
+                    Grid::place(&mut g, i, narrow<u8>(trailing_zeros(can)) + 1);
+                    r.singles += 1;
+                    progress = true;
+                }
+            }
+        }
+        if (progress) { continue; }
+        foreach (u in 0..27: usize)
+        {
+            foreach (d in 1..=9: u8)
+            {
+                u16 bit = 1: u16 << widen<u32>(d - 1);
+                usize places = 0;
+                usize where = 0;
+                foreach (k in 0..9: usize)
+                {
+                    usize i = unit_cell(u, k);
+                    if (g.cell[i] == 0 && (Grid::candidates(&g, i) & bit) != 0)
+                    {
+                        places += 1;
+                        where = i;
+                    }
+                }
+                if (places == 1)
+                {
+                    Grid::place(&mut g, where, d);
+                    r.hidden += 1;
+                    progress = true;
+                }
+            }
+        }
+    }
+    foreach (i in 0..81: usize)
+    {
+        if (g.cell[i] == 0) { r.stuck += 1; }
+    }
+    r
+}
+
+fn full_grid(ref<Rng, exclusive> rng) : Grid
+{
+    Grid g = Grid::empty();
+    array<u8, 9> order = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    Rng::shuffle(rng, &mut order);
+    Count c = Count { .found = 0, .limit = 1, .nodes = 0, .first = Grid::empty() };
+    solve(&mut g, &mut c, &order);
+    c.first
+}
+
+// Takes clues away, a cell and its mirror image together, keeping the
+// solution unique.
+fn make_puzzle(ref<Rng, exclusive> rng) : Grid
+{
+    Grid g = full_grid(rng);
+    array<usize, 41> spots = [0; 41];
+    foreach (i in 0..41: usize) { spots[i] = i; }
+    Rng::shuffle(rng, &mut spots);
+    foreach (s in 0..41: usize)
+    {
+        usize a = spots[s];
+        usize b = 80 - a;
+        u8 da = g.cell[a];
+        u8 db = g.cell[b];
+        Grid::lift(&mut g, a);
+        if (b != a) { Grid::lift(&mut g, b); }
+        Count c = count_solutions(&g, 2);
+        if (c.found != 1)
+        {
+            Grid::place(&mut g, a, da);
+            if (b != a) { Grid::place(&mut g, b, db); }
+        }
+    }
+    g
+}
+
+fn clues(ref<Grid, shared> g) : usize
+{
+    usize n = 0;
+    foreach (i in 0..81: usize)
+    {
+        if (g.cell[i] != 0) { n += 1; }
+    }
+    n
+}
+
+// Draws `g`; digits that are not in `given` are the solver's, in colour.
+fn draw(ref<Grid, shared> g, ref<Grid, shared> given)
+{
+    printf("  ┏━━━┯━━━┯━━━┳━━━┯━━━┯━━━┳━━━┯━━━┯━━━┓\n");
+    foreach (r in 0..9: usize)
+    {
+        printf("  ┃");
+        foreach (c in 0..9: usize)
+        {
+            usize i = r * 9 + c;
+            if (g.cell[i] == 0) { printf("   "); }
+            else if (given.cell[i] != 0) { printf(" \u{1b}[1m%d\u{1b}[0m ", g.cell[i]); }
+            else { printf(" \u{1b}[38;2;90;170;255m%d\u{1b}[0m ", g.cell[i]); }
+            printf("%s", if (c % 3 == 2) { "┃" } else { "│" });
+        }
+        printf("\n");
+        if (r == 8) { printf("  ┗━━━┷━━━┷━━━┻━━━┷━━━┷━━━┻━━━┷━━━┷━━━┛\n"); }
+        else if (r % 3 == 2) { printf("  ┣━━━┿━━━┿━━━╋━━━┿━━━┿━━━╋━━━┿━━━┿━━━┫\n"); }
+        else { printf("  ┠───┼───┼───╂───┼───┼───╂───┼───┼───┨\n"); }
+    }
+}
+
+fn as_text(ref<Grid, shared> g) : String
+{
+    String s = String::new();
+    foreach (i in 0..81: usize)
+    {
+        String::push_ascii(&mut s, if (g.cell[i] == 0) { b'.' } else { b'0' + g.cell[i] });
+    }
+    s
+}
+
+fn verdict(ref<Grade, shared> r) : str
+{
+    if (r.stuck == 0 && r.hidden == 0) { "gentle: every cell has only one digit that fits" }
+    else if (r.stuck == 0 && r.hidden <= 12) { "moderate: a few digits must be found by where they can go" }
+    else if (r.stuck == 0) { "tricky: many digits must be found by where they can go" }
+    else { "hard: simple logic runs out and the rest needs chains or a guess" }
+}
+
+fn report(ref<Grid, shared> puzzle)
+{
+    Grade r = grade(puzzle);
+    String text = as_text(puzzle);
+    printf("\n  %d clues   %s\n", clues(puzzle), &text);
+    draw(puzzle, puzzle);
+    printf("  Grade: %s.\n", verdict(&r));
+    printf("  (%d cells by the first rule, %d by the second, %d left over)\n\n", r.singles, r.hidden, r.stuck);
+
+    u64 started = monotonic_ns();
+    Count c = count_solutions(puzzle, 2);
+    u64 micros = (monotonic_ns() - started) / 1000;
+    if (c.found == 0)
+    {
+        printf("  This puzzle has no solution.\n");
+        return;
+    }
+    draw(&c.first, puzzle);
+    printf("  Solved in %d microseconds, trying %d digits.%s\n", micros, c.nodes,
+           if (c.found > 1) { " The puzzle has more than one solution; this is one." } else { " The solution is the only one." });
+}
+
+fn main() : u8
+{
+    u64 seed = os_random_u64() % 100000;
+    bool want_hard = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(text) = arg(0))
+        {
+            if (StringView::len(&text) == 81)
+            {
+                if (Some(g) = Grid::from_text(&text))
+                {
+                    report(&g);
+                    return 0;
+                }
+                eprintf("sudoku: that grid breaks the rules or has a character that is not 1-9, `.` or 0\n");
+                return 2;
+            }
+            if (&text == "hard") { want_hard = true; }
+            else if (Ok(n) = StringView::parse<u64>(&text)) { seed = n; }
+            else
+            {
+                eprintf("usage: sudoku [SEED | hard | 81-CHARACTER-PUZZLE]\n");
+                return 2;
+            }
+        }
+    }
+    while (true)
+    {
+        Rng rng = Rng::new(seed);
+        Grid puzzle = make_puzzle(&mut rng);
+        if (!want_hard || grade(&puzzle).stuck > 0)
+        {
+            printf("  Puzzle number %d", seed);
+            report(&puzzle);
+            return 0;
+        }
+        seed += 1;
+    }
+    0
+}

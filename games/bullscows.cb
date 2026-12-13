@@ -1,0 +1,381 @@
+// bullscows.cb -- Bulls and Cows, the old pencil-and-paper code game,
+// with a code-breaker that reasons about every possibility at once.
+//
+// A code is four different digits. Each guess is answered with bulls
+// (right digit, right place) and cows (right digit, wrong place). The
+// computer keeps the list of codes that fit every answer so far and picks
+// the guess that, whatever the answer, leaves the fewest codes standing.
+// It never needs more than eight guesses, and usually five.
+//
+//     cobc -o bullscows bullscows.cb
+//     ./bullscows            you break the computer's code; it tells you how
+//                            much each guess taught you (`hint`, `quit`)
+//     ./bullscows think      you think of a code and answer its guesses
+//     ./bullscows solve 4071 watch it break a code you give (or a random one)
+//     ./bullscows stats      play all 5040 codes and tally the guesses needed
+
+import std;
+
+struct Code
+{
+    array<u8, 4> d;
+    u16 mask;       // which digits appear, one bit each
+}
+
+// The answer to a guess, packed as bulls * 5 + cows: 0 to 20.
+const usize ANSWERS = 21;
+const usize ALL_BULLS = 20;
+
+fn answer(ref<Code, shared> a, ref<Code, shared> b) : usize
+{
+    usize bulls = 0;
+    foreach (i in 0..4: usize)
+    {
+        if (a.d[i] == b.d[i]) { bulls += 1; }
+    }
+    usize common = narrow<usize>(count_ones(a.mask & b.mask));
+    bulls * 5 + (common - bulls)
+}
+
+fn all_codes() : Vec<Code>
+{
+    Vec<Code> codes = Vec::new();
+    foreach (n in 0..10000: u32)
+    {
+        array<u8, 4> d = [narrow<u8>(n / 1000), narrow<u8>(n / 100 % 10), narrow<u8>(n / 10 % 10), narrow<u8>(n % 10)];
+        u16 mask = 0;
+        foreach (i in 0..4: usize)
+        {
+            mask |= 1: u16 << widen<u32>(d[i]);
+        }
+        if (count_ones(mask) == 4) { Vec::push(&mut codes, Code { .d = d, .mask = mask }); }
+    }
+    codes
+}
+
+fn code_text(ref<Code, shared> c) : String
+{
+    sprintf("%d%d%d%d", c.d[0], c.d[1], c.d[2], c.d[3])
+}
+
+// The index of the code written in `text`, if it is four different digits.
+fn find_code(ref<Vec<Code>, shared> codes, StringView text) : Option<usize>
+{
+    slice<u8, shared> b = StringView::as_bytes(text);
+    if (slice_len(b) != 4) { return None; }
+    foreach (i, c in codes)
+    {
+        if (c.d[0] + b'0' == b[0] && c.d[1] + b'0' == b[1] && c.d[2] + b'0' == b[2] && c.d[3] + b'0' == b[3])
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// How many of `left` would remain, on average, after guessing g: the sum
+// of the squares of the group sizes (divided by the total, which is the
+// same for every guess and so left out).
+fn spread(ref<Vec<Code>, shared> codes, ref<Vec<u16>, shared> left, usize g) : u64
+{
+    array<u64, 21> groups = [0; 21];
+    foreach (s in left)
+    {
+        groups[answer(&codes[g], &codes[widen<usize>(*s)])] += 1;
+    }
+    u64 sum = 0;
+    foreach (a in 0..ANSWERS)
+    {
+        // A guess that may be the code itself ends the game in that group.
+        if (a != ALL_BULLS) { sum += groups[a] * groups[a]; }
+    }
+    sum
+}
+
+// The guess that splits the remaining codes most finely.
+fn best_guess(ref<Vec<Code>, shared> codes, ref<Vec<u16>, shared> left) : usize
+{
+    usize n = Vec::len(left);
+    if (n == Vec::len(codes))
+    {
+        // Every first guess is as good as any other: they differ only by
+        // renaming digits.
+        return Option::unwrap(find_code(codes, "0123"));
+    }
+    if (n <= 2) { return widen<usize>(left[0]); }
+    usize best = widen<usize>(left[0]);
+    u64 best_spread = max_value<u64>();
+    // First the codes that are still possible: they can win outright.
+    foreach (s in left)
+    {
+        u64 sp = spread(codes, left, widen<usize>(*s));
+        if (sp < best_spread)
+        {
+            best_spread = sp;
+            best = widen<usize>(*s);
+        }
+    }
+    // Then, when the list is short enough to afford it, every code: one
+    // that cannot be right sometimes tells more.
+    if (n <= 700)
+    {
+        foreach (g in 0..Vec::len(codes))
+        {
+            u64 sp = spread(codes, left, g);
+            if (sp < best_spread)
+            {
+                best_spread = sp;
+                best = g;
+            }
+        }
+    }
+    best
+}
+
+fn keep_fitting(ref<Vec<Code>, shared> codes, ref<Vec<u16>, shared> left, usize guess, usize got) : Vec<u16>
+{
+    Vec<u16> fit = Vec::new();
+    foreach (s in left)
+    {
+        if (answer(&codes[guess], &codes[widen<usize>(*s)]) == got) { Vec::push(&mut fit, *s); }
+    }
+    fit
+}
+
+fn everything(ref<Vec<Code>, shared> codes) : Vec<u16>
+{
+    Vec::from_fn(Vec::len(codes), [](usize i) : u16 { narrow<u16>(i) })
+}
+
+fn plural(usize n, str one, str many) : str
+{
+    if (n == 1) { one } else { many }
+}
+
+fn solve(ref<Vec<Code>, shared> codes, usize secret)
+{
+    String text = code_text(&codes[secret]);
+    printf("  The code is %s. The computer does not look.\n\n", &text);
+    Vec<u16> left = everything(codes);
+    usize turn = 1;
+    while (true)
+    {
+        usize before = Vec::len(&left);
+        u64 t0 = monotonic_ns();
+        usize g = best_guess(codes, &left);
+        u64 ms = (monotonic_ns() - t0) / 1000000;
+        usize got = answer(&codes[g], &codes[secret]);
+        String guess = code_text(&codes[g]);
+        left = keep_fitting(codes, &left, g, got);
+        printf("  %d. %s   %d %s, %d %s   %4d possible -> %d   (%d ms)\n", turn, &guess,
+               got / 5, plural(got / 5, "bull ", "bulls"), got % 5, plural(got % 5, "cow ", "cows"),
+               before, if (got == ALL_BULLS) { 1 } else { Vec::len(&left) }, ms);
+        if (got == ALL_BULLS) { break; }
+        turn += 1;
+    }
+    printf("\n  Broken in %d guesses.\n", turn);
+}
+
+// Plays every code at once: the remaining set splits by answer, and each
+// part is played on, so no position is ever worked out twice.
+fn tally(ref<Vec<Code>, shared> codes, ref<Vec<u16>, shared> left, usize turn, ref<array<u64, 12>, exclusive> needed)
+{
+    usize g = best_guess(codes, left);
+    Vec<Vec<u16>> parts = Vec::from_fn(ANSWERS, [](usize i) : Vec<u16> { Vec::new() });
+    foreach (s in left)
+    {
+        Vec::push(&mut parts[answer(&codes[g], &codes[widen<usize>(*s)])], *s);
+    }
+    foreach (a in 0..ANSWERS)
+    {
+        if (Vec::len(&parts[a]) == 0) { continue; }
+        if (a == ALL_BULLS) { needed[turn] += 1; }
+        else { tally(codes, &parts[a], turn + 1, needed); }
+    }
+}
+
+fn stats(ref<Vec<Code>, shared> codes)
+{
+    printf("  Breaking all %d codes...\n\n", Vec::len(codes));
+    array<u64, 12> needed = [0; 12];
+    Vec<u16> left = everything(codes);
+    u64 t0 = monotonic_ns();
+    tally(codes, &left, 1, &mut needed);
+    u64 ms = (monotonic_ns() - t0) / 1000000;
+    u64 total = 0;
+    u64 games = 0;
+    usize worst = 0;
+    foreach (t in 1..12: usize)
+    {
+        if (needed[t] == 0) { continue; }
+        worst = t;
+        total += needed[t] * narrow<u64>(t);
+        games += needed[t];
+        printf("  %2d guesses  %5d  ", t, needed[t]);
+        foreach (k in 0..(needed[t] + 49) / 50)
+        {
+            printf("█");
+        }
+        printf("\n");
+    }
+    printf("\n  Average %.3f guesses, never more than %d. (%d ms)\n", to_float<f64>(total) / to_float<f64>(games), worst, ms);
+}
+
+fn next_line() : Option<String>
+{
+    flush_stdout();
+    match (read_line())
+    {
+        Ok(l)  : l,
+        Err(e) : None,
+    }
+}
+
+// The person breaks the computer's code.
+fn play(ref<Vec<Code>, shared> codes)
+{
+    Rng rng = Rng::from_os();
+    usize secret = narrow<usize>(Rng::below(&mut rng, narrow<u64>(Vec::len(codes))));
+    Vec<u16> left = everything(codes);
+    printf("  I have a code of four different digits. Break it.\n");
+    printf("  (A bull is a right digit in the right place, a cow a right digit in the wrong place.\n");
+    printf("   Type a guess, `hint` or `quit`.)\n\n");
+    usize turn = 1;
+    while (true)
+    {
+        printf("  guess %d> ", turn);
+        Option<String> line = next_line();
+        if (Some(text) = line)
+        {
+            StringView word = StringView::trim(&text);
+            if (word == "quit" || word == "q")
+            {
+                String s = code_text(&codes[secret]);
+                printf("  It was %s.\n", &s);
+                return;
+            }
+            if (word == "hint")
+            {
+                String s = code_text(&codes[best_guess(codes, &left)]);
+                printf("  %d codes still fit. I would try %s.\n", Vec::len(&left), &s);
+                continue;
+            }
+            if (Some(g) = find_code(codes, word))
+            {
+                usize got = answer(&codes[g], &codes[secret]);
+                if (got == ALL_BULLS)
+                {
+                    printf("  Four bulls: you broke it in %d %s.\n", turn, plural(turn, "guess", "guesses"));
+                    return;
+                }
+                usize before = Vec::len(&left);
+                // What the best guess would have left, on average, against what this one did.
+                usize ideal = best_guess(codes, &left);
+                f64 ideal_left = to_float<f64>(spread(codes, &left, ideal)) / to_float<f64>(before);
+                left = keep_fitting(codes, &left, g, got);
+                usize after = Vec::len(&left);
+                printf("  %d %s, %d %s.  %d codes fitted before, %d now: %.1f bits learned",
+                       got / 5, plural(got / 5, "bull", "bulls"), got % 5, plural(got % 5, "cow", "cows"),
+                       before, after, log2(to_float<f64>(before) / to_float<f64>(after)));
+                printf(" (a perfect guess expects %.1f).\n", log2(to_float<f64>(before) / max(ideal_left, 1.0)));
+                turn += 1;
+            }
+            else
+            {
+                printf("  A guess is four different digits, like 0473.\n");
+            }
+        }
+        else
+        {
+            printf("\n");
+            return;
+        }
+    }
+}
+
+// The computer breaks the person's code.
+fn think(ref<Vec<Code>, shared> codes)
+{
+    printf("  Think of a code of four different digits and keep it to yourself.\n");
+    printf("  Answer each guess with bulls and cows, like `1 2`.\n\n");
+    Vec<u16> left = everything(codes);
+    usize turn = 1;
+    while (true)
+    {
+        if (Vec::len(&left) == 0)
+        {
+            printf("  No code fits all of your answers: one of them was wrong.\n");
+            return;
+        }
+        usize g = best_guess(codes, &left);
+        String guess = code_text(&codes[g]);
+        if (Vec::len(&left) == 1)
+        {
+            printf("  It is %s. Broken in %d %s.\n", &guess, turn, plural(turn, "guess", "guesses"));
+            return;
+        }
+        printf("  %d. Is it %s?  (%d codes fit)  bulls cows> ", turn, &guess, Vec::len(&left));
+        Option<String> line = next_line();
+        if (Some(text) = line)
+        {
+            Vec<StringView> words = StringView::split_whitespace(&text);
+            if (Vec::len(&words) == 1 && (words[0] == "quit" || words[0] == "q")) { return; }
+            if (Vec::len(&words) == 2)
+            {
+                if (Ok(bulls) = StringView::parse<usize>(words[0]))
+                {
+                    if (Ok(cows) = StringView::parse<usize>(words[1]))
+                    {
+                        if (bulls + cows <= 4)
+                        {
+                            if (bulls == 4)
+                            {
+                                printf("  Broken in %d %s.\n", turn, plural(turn, "guess", "guesses"));
+                                return;
+                            }
+                            left = keep_fitting(codes, &left, g, bulls * 5 + cows);
+                            turn += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            printf("  Two numbers that add up to at most 4, please: bulls, then cows.\n");
+        }
+        else
+        {
+            printf("\n");
+            return;
+        }
+    }
+}
+
+fn main() : u8
+{
+    Vec<Code> codes = all_codes();
+    String mode = if (arg_count() > 0) { Result::unwrap_or(arg(0), String::new()) } else { "play" };
+    if (&mode == "play") { play(&codes); }
+    else if (&mode == "think") { think(&codes); }
+    else if (&mode == "stats") { stats(&codes); }
+    else if (&mode == "solve")
+    {
+        usize secret = narrow<usize>(os_random_u64() % narrow<u64>(Vec::len(&codes)));
+        if (arg_count() > 1)
+        {
+            String text = Result::unwrap_or(arg(1), String::new());
+            if (Some(i) = find_code(&codes, &text)) { secret = i; }
+            else
+            {
+                eprintf("bullscows: a code is four different digits, like 4071\n");
+                return 2;
+            }
+        }
+        solve(&codes, secret);
+    }
+    else
+    {
+        eprintf("usage: bullscows [play | think | solve [CODE] | stats]\n");
+        return 2;
+    }
+    0
+}

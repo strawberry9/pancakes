@@ -1,0 +1,622 @@
+// reedsolomon.cb -- Reed-Solomon codes: the arithmetic that lets a scratched disc play.
+//
+// Reed and Solomon (1960): treat a block of bytes as the coefficients
+// of a polynomial over the field of 256 elements, and append a few
+// more bytes chosen so that the whole is a multiple of a fixed
+// polynomial g(x) whose roots are consecutive powers of an element a:
+// 1, a, a^2, ... With t such roots, any two valid blocks differ in at
+// least t + 1 places. So t lost bytes whose positions are known
+// (erasures) can be restored, or t/2 bytes damaged at unknown places
+// (errors), or any mix with 2 * errors + erasures <= t.
+//
+// Decoding is the clever part:
+//   - evaluate the received block at the roots: the "syndromes", all
+//     zero when nothing is wrong, and otherwise depending only on the
+//     damage, not on the data;
+//   - Berlekamp and Massey's algorithm (1968/69) finds the shortest
+//     recurrence the syndromes obey, which is a polynomial whose roots
+//     name the damaged positions;
+//   - Chien's search tries every position in that polynomial;
+//   - Forney's formula gives, for each position, the value to add back.
+//
+// This is the code of CDs, DVDs, QR codes, RAID 6 and the Voyager
+// probes. The field and generator here are the ones QR codes use, so
+// the QR standard's own numbers serve as a test.
+//
+//     cobc -o reedsolomon reedsolomon.cb
+//     ./reedsolomon
+//     cobc --unittest --run reedsolomon.cb
+
+import std;
+
+// ------------------------------------------------------------- the field
+
+// The field of 256 elements: bytes as polynomials over {0, 1} modulo
+// x^8 + x^4 + x^3 + x^2 + 1. Addition is XOR. Every element but 0 is a
+// power of 2, so multiplication is addition of logarithms.
+struct Field
+{
+    Vec<u8> exp;        // exp[i] = 2^i, for i up to 509
+    Vec<u8> log;
+}
+
+fn Field::new() : Field
+{
+    Field f = Field { .exp = Vec::filled(510, 0: u8), .log = Vec::filled(256, 0: u8) };
+    u32 x = 1;
+    foreach (i in 0: usize..255)
+    {
+        f.exp[i] = narrow<u8>(x);
+        f.exp[i + 255] = narrow<u8>(x);
+        f.log[widen<usize>(x)] = narrow<u8>(i);
+        x <<= 1;
+        if (x >= 256) { x ^= 0x11d; }
+    }
+    f
+}
+
+fn Field::mul(ref<Field, shared> f, u8 a, u8 b) : u8
+{
+    if (a == 0 || b == 0) { return 0; }
+    f.exp[widen<usize>(f.log[widen<usize>(a)]) + widen<usize>(f.log[widen<usize>(b)])]
+}
+
+fn Field::div(ref<Field, shared> f, u8 a, u8 b) : u8
+{
+    assert(b != 0, "division by zero in the field");
+    if (a == 0) { return 0; }
+    f.exp[widen<usize>(f.log[widen<usize>(a)]) + 255 - widen<usize>(f.log[widen<usize>(b)])]
+}
+
+// 2^n for any n, negative included.
+fn Field::power(ref<Field, shared> f, i64 n) : u8
+{
+    f.exp[narrow<usize>(((n % 255) + 255) % 255)]
+}
+
+// The same product by shifting and adding, with no tables: the judge.
+fn mul_slowly(u8 a, u8 b) : u8
+{
+    u32 x = widen<u32>(a);
+    u32 y = widen<u32>(b);
+    u32 product = 0;
+    while (y > 0)
+    {
+        if ((y & 1) == 1) { product ^= x; }
+        x <<= 1;
+        if (x >= 256) { x ^= 0x11d; }
+        y >>= 1;
+    }
+    narrow<u8>(product)
+}
+
+// ----------------------------------------------------------- polynomials
+//
+// In the decoder a polynomial is a Vec<u8> with the constant term first.
+
+fn poly_mul(ref<Field, shared> f, slice<u8, shared> a, slice<u8, shared> b) : Vec<u8>
+{
+    Vec<u8> out = Vec::filled(slice_len(a) + slice_len(b) - 1, 0: u8);
+    foreach (i in 0..slice_len(a))
+    {
+        foreach (j in 0..slice_len(b)) { out[i + j] ^= Field::mul(f, a[i], b[j]); }
+    }
+    out
+}
+
+fn poly_eval(ref<Field, shared> f, slice<u8, shared> p, u8 x) : u8
+{
+    u8 y = 0;
+    usize i = slice_len(p);
+    while (i > 0)
+    {
+        i -= 1;
+        y = Field::mul(f, y, x) ^ p[i];
+    }
+    y
+}
+
+// --------------------------------------------------------------- the code
+
+// A code with `parity` check bytes. A block is the data followed by
+// the check bytes, at most 255 bytes in all; its first byte is the
+// coefficient of the highest power.
+struct Code
+{
+    Field field;
+    usize parity;
+    Vec<u8> generator;      // highest power first, leading 1
+    Vec<u8> generator_log;  // the logarithms of its coefficients
+}
+
+fn Code::new(usize parity) : Code
+{
+    Field f = Field::new();
+    // g(x) = (x - 1)(x - 2)(x - 4)...(x - 2^(parity - 1))
+    Vec<u8> g = Vec::from_slice(&[1: u8]);
+    foreach (i in 0..parity)
+    {
+        Vec::push(&mut g, 0);
+        u8 root = Field::power(&f, narrow<i64>(i));
+        usize j = Vec::len(&g) - 1;
+        while (j > 0)
+        {
+            g[j] ^= Field::mul(&f, g[j - 1], root);
+            j -= 1;
+        }
+    }
+    Vec<u8> logs = Vec::new();
+    foreach (v in &g) { Vec::push(&mut logs, f.log[widen<usize>(*v)]); }
+    Code { .field = f, .parity = parity, .generator = g, .generator_log = logs }
+}
+
+// The check bytes for `data`: the remainder of data(x) * x^parity
+// divided by g(x), by long division a byte at a time.
+fn Code::check_bytes(ref<Code, shared> c, slice<u8, shared> data) : Vec<u8>
+{
+    assert(slice_len(data) + c.parity <= 255, "a block of at most 255 bytes");
+    // The remainder so far, with one spare place so that the shift needs no special case.
+    Vec<u8> rest = Vec::filled(c.parity + 1, 0: u8);
+    foreach (d in data)
+    {
+        u8 factor = *d ^ rest[0];
+        if (factor == 0)
+        {
+            foreach (j in 0..c.parity) { rest[j] = rest[j + 1]; }
+            continue;
+        }
+        // No coefficient of g is zero (its roots are all different from
+        // zero), so each product is one addition of logarithms.
+        usize log_factor = widen<usize>(c.field.log[widen<usize>(factor)]);
+        foreach (j in 0..c.parity) { rest[j] = rest[j + 1] ^ c.field.exp[log_factor + widen<usize>(c.generator_log[j + 1])]; }
+    }
+    Vec::truncate(&mut rest, c.parity);
+    rest
+}
+
+fn Code::encode(ref<Code, shared> c, slice<u8, shared> data) : Vec<u8>
+{
+    Vec<u8> block = Vec::from_slice(data);
+    Vec::extend_from(&mut block, &Code::check_bytes(c, data));
+    block
+}
+
+// The block as a polynomial evaluated at the roots of g: S[j] = block(2^j).
+fn Code::syndromes(ref<Code, shared> c, slice<u8, shared> block) : Vec<u8>
+{
+    Vec<u8> s = Vec::new();
+    foreach (j in 0..c.parity)
+    {
+        u8 x = Field::power(&c.field, narrow<i64>(j));
+        u8 y = 0;
+        foreach (b in block) { y = Field::mul(&c.field, y, x) ^ *b; }
+        Vec::push(&mut s, y);
+    }
+    s
+}
+
+// Berlekamp-Massey: the shortest polynomial C (constant term 1) with
+// seq[n] + C[1]*seq[n-1] + ... + C[L]*seq[n-L] = 0 for every n >= L.
+// Each term of the sequence either agrees with the current guess or
+// shows a discrepancy, which is repaired with a shifted copy of the
+// guess that was current the last time the length grew.
+fn shortest_recurrence(ref<Field, shared> f, slice<u8, shared> seq) : Vec<u8>
+{
+    Vec<u8> current = Vec::from_slice(&[1: u8]);
+    Vec<u8> before = Vec::from_slice(&[1: u8]);
+    usize length = 0;
+    usize shift = 1;
+    u8 old_discrepancy = 1;
+    foreach (n in 0..slice_len(seq))
+    {
+        u8 d = seq[n];
+        foreach (i in 1..length + 1)
+        {
+            if (i < Vec::len(&current)) { d ^= Field::mul(f, current[i], seq[n - i]); }
+        }
+        if (d == 0)
+        {
+            shift += 1;
+            continue;
+        }
+        Vec<u8> saved = Vec::clone(&current);
+        u8 scale = Field::div(f, d, old_discrepancy);
+        while (Vec::len(&current) < Vec::len(&before) + shift) { Vec::push(&mut current, 0); }
+        foreach (i in 0..Vec::len(&before)) { current[i + shift] ^= Field::mul(f, scale, before[i]); }
+        if (2 * length <= n)
+        {
+            length = n + 1 - length;
+            before = saved;
+            old_discrepancy = d;
+            shift = 1;
+        }
+        else { shift += 1; }
+    }
+    Vec::truncate(&mut current, length + 1);
+    while (Vec::len(&current) < length + 1) { Vec::push(&mut current, 0); }
+    current
+}
+
+enum Verdict
+{
+    Clean,                  // nothing was wrong
+    Repaired(usize),        // so many bytes were put right
+    Beyond,                 // more damage than the code can undo; the block is left as it was
+}
+
+// Repairs `block` in place. `erased` lists positions known to be bad
+// (whatever is in them is ignored).
+fn Code::decode(ref<Code, shared> c, ref<Vec<u8>, exclusive> block, slice<usize, shared> erased) : Verdict
+{
+    ref<Field, shared> f = &c.field;
+    usize n = Vec::len(block);
+    usize t = c.parity;
+    if (n > 255 || n < t || slice_len(erased) > t) { return Beyond; }
+    Vec<u8> s = Code::syndromes(c, block);
+    bool clean = true;
+    foreach (v in &s)
+    {
+        if (*v != 0) { clean = false; }
+    }
+    if (clean) { return Clean; }
+    // Position i of the block is the coefficient of x^(n - 1 - i); its
+    // "locator" is 2^(n - 1 - i). The erasure polynomial has the
+    // inverses of the erased locators as its roots.
+    Vec<u8> erasures = Vec::from_slice(&[1: u8]);
+    Vec<bool> is_erased = Vec::filled(n, false);
+    foreach (i in erased)
+    {
+        if (*i >= n || is_erased[*i]) { return Beyond; }
+        is_erased[*i] = true;
+        erasures = poly_mul(f, &erasures, &[1: u8, Field::power(f, narrow<i64>(n - 1 - *i))]);
+    }
+    // Multiplying the syndromes by the erasure polynomial removes the
+    // erasures' part from all but the first few terms; what remains
+    // obeys a recurrence set by the unknown errors alone.
+    Vec<u8> modified = poly_mul(f, &s, &erasures);
+    Vec<u8> errors = shortest_recurrence(f, &modified[slice_len(erased)..t]);
+    usize error_count = Vec::len(&errors) - 1;
+    if (2 * error_count + slice_len(erased) > t) { return Beyond; }
+    // Chien's search: which positions are roots of the error polynomial?
+    Vec<usize> bad = Vec::from_slice(erased);
+    usize found = 0;
+    foreach (i in 0..n)
+    {
+        if (poly_eval(f, &errors, Field::power(f, -narrow<i64>(n - 1 - i))) != 0) { continue; }
+        if (is_erased[i]) { return Beyond; }
+        Vec::push(&mut bad, i);
+        found += 1;
+    }
+    if (found != error_count) { return Beyond; }
+    // Forney: with L the polynomial of all bad positions and
+    // W = S * L mod x^t, the value to add at locator X is
+    // X * W(1/X) / L'(1/X).
+    Vec<u8> locator = poly_mul(f, &errors, &erasures);
+    Vec<u8> evaluator = poly_mul(f, &s, &locator);
+    Vec::truncate(&mut evaluator, t);
+    Vec<u8> derivative = Vec::new();        // in characteristic 2 only the odd powers survive
+    foreach (i in 1..Vec::len(&locator)) { Vec::push(&mut derivative, if (i % 2 == 1) { locator[i] } else { 0 }); }
+    Vec<u8> repaired = Vec::clone(block);
+    usize changed = 0;
+    foreach (i in &bad)
+    {
+        u8 x = Field::power(f, narrow<i64>(n - 1 - *i));
+        u8 inverse = Field::power(f, -narrow<i64>(n - 1 - *i));
+        u8 below = poly_eval(f, &derivative, inverse);
+        if (below == 0) { return Beyond; }
+        u8 value = Field::mul(f, x, Field::div(f, poly_eval(f, &evaluator, inverse), below));
+        if (value != 0) { changed += 1; }
+        repaired[*i] ^= value;
+    }
+    // Trust nothing: the result must be a block of the code.
+    foreach (v in Code::syndromes(c, &repaired))
+    {
+        if (v != 0) { return Beyond; }
+    }
+    foreach (i in 0..n) { block[i] = repaired[i]; }
+    Repaired(changed)
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn show(slice<u8, shared> bytes) : String
+{
+    String out = "";
+    foreach (b in bytes) { String::push_ascii(&mut out, if (*b >= 32 && *b < 127) { *b } else { b'#' }); }
+    out
+}
+
+// `count` different positions below `n`, chosen at random.
+fn random_places(ref<Rng, exclusive> r, usize n, usize count) : Vec<usize>
+{
+    Vec<usize> all = Vec::new();
+    foreach (i in 0..n) { Vec::push(&mut all, i); }
+    foreach (i in 0..count) { Vec::swap(&mut all, i, i + narrow<usize>(Rng::below(r, widen<u64>(n - i)))); }
+    Vec::truncate(&mut all, count);
+    all
+}
+
+struct Tally
+{
+    usize restored;     // the original block came back
+    usize refused;      // the decoder said the damage was beyond it
+    usize mistaken;     // the decoder returned a valid block that is not the original
+}
+
+// Encodes random data, damages `errors` bytes at unknown places and
+// `erasures` at known ones, and decodes; `trials` times.
+fn trial(ref<Code, shared> c, ref<Rng, exclusive> r, usize data_len, usize errors, usize erasures, usize trials) : Tally
+{
+    Tally tally = Tally { .restored = 0, .refused = 0, .mistaken = 0 };
+    foreach (round in 0..trials)
+    {
+        Vec<u8> data = Vec::new();
+        foreach (i in 0..data_len) { Vec::push(&mut data, narrow<u8>(Rng::below(r, 256))); }
+        Vec<u8> sent = Code::encode(c, &data);
+        Vec<u8> got = Vec::clone(&sent);
+        Vec<usize> places = random_places(r, Vec::len(&sent), errors + erasures);
+        foreach (k, p in &places)
+        {
+            // An error is always a different byte; an erasure may by chance be the right one.
+            got[*p] ^= narrow<u8>(if (k < errors) { 1 + Rng::below(r, 255) } else { Rng::below(r, 256) });
+        }
+        match (Code::decode(c, &mut got, &places[errors..errors + erasures]))
+        {
+            Beyond : tally.refused += 1,
+            _      : { if (Vec::eq(&got, &sent)) { tally.restored += 1; } else { tally.mistaken += 1; } },
+        }
+    }
+    tally
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+    Rng r = Rng::new(1960);
+
+    printf("1. The QR standard's example: \"HELLO WORLD\" at level M, 16 data bytes and 10 check bytes\n");
+    Code qr = Code::new(10);
+    array<u8, 16> hello = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17];
+    array<u8, 10> expected = [196, 35, 39, 119, 235, 215, 231, 226, 93, 23];
+    Vec<u8> checks = Code::check_bytes(&qr, &hello);
+    printf("   check bytes: %s  %s\n", &to_hex(&checks), check(Vec::eq(&checks, &Vec::from_slice(&expected)), &mut failures));
+
+    printf("\n2. A message with 32 check bytes: any 16 damaged bytes can be put right\n");
+    Code code = Code::new(32);
+    str message = "The quality of mercy is not strained. It droppeth as the gentle rain from heaven upon the place beneath.";
+    Vec<u8> sent = Code::encode(&code, StringView::as_bytes(message));
+    usize len = StringView::len(message);
+    Vec<u8> got = Vec::clone(&sent);
+    foreach (p in random_places(&mut r, len, 16)) { got[p] ^= narrow<u8>(1 + Rng::below(&mut r, 255)); }
+    printf("   sent      %s\n", &show(&sent[0..len]));
+    printf("   received  %s\n", &show(&got[0..len]));
+    Verdict verdict = Code::decode(&code, &mut got, &Vec::new<usize>());
+    printf("   repaired  %s\n", &show(&got[0..len]));
+    printf("   16 bytes put right, at places the decoder had to find  %s\n",
+        check(Vec::eq(&got, &sent) && match (verdict) { Repaired(count) : count == 16, _ : false }, &mut failures));
+    // The same, with a burst wiped out whose position is known: twice as much can be lost.
+    foreach (i in 30: usize..62) { got[i] = b'_'; }
+    Vec<usize> lost = Vec::new();
+    foreach (i in 30: usize..62) { Vec::push(&mut lost, i); }
+    printf("   32 lost   %s\n", &show(&got[0..len]));
+    verdict = Code::decode(&code, &mut got, &lost);
+    printf("   restored  %s  %s\n", &show(&got[0..len]), check(Vec::eq(&got, &sent), &mut failures));
+
+    printf("\n3. The limit: 2 x errors + erasures <= 32, on full blocks of 255 bytes, 500 trials each\n");
+    printf("   %7s %9s %10s %9s %9s\n", "errors", "erasures", "restored", "refused", "mistaken");
+    array<usize, 16> cases = [1, 0, 16, 0, 0, 32, 8, 16, 15, 2, 17, 0, 0, 33, 8, 17];
+    foreach (k in 0: usize..8)
+    {
+        usize errors = cases[2 * k];
+        usize erasures = cases[2 * k + 1];
+        Tally tally = trial(&code, &mut r, 223, errors, erasures, 500);
+        bool within = 2 * errors + erasures <= 32;
+        bool ok = if (within) { tally.restored == 500 } else { tally.restored == 0 && tally.mistaken == 0 };
+        printf("   %7d %9d %10d %9d %9d  %s\n", errors, erasures, tally.restored, tally.refused, tally.mistaken, check(ok, &mut failures));
+    }
+
+    printf("\n4. A scratch: 250 bytes in a row destroyed in a stream of 16 blocks\n");
+    // 16 blocks of 255 bytes. Sent one after another, the scratch ruins
+    // one or two blocks. Sent interleaved (the first byte of each block,
+    // then the second of each, ...), it takes at most 16 bytes of any block.
+    Vec<Vec<u8>> blocks = Vec::new();
+    foreach (b in 0..16)
+    {
+        Vec<u8> data = Vec::new();
+        foreach (i in 0..223) { Vec::push(&mut data, narrow<u8>(Rng::below(&mut r, 256))); }
+        Vec::push(&mut blocks, Code::encode(&code, &data));
+    }
+    usize scratch_at = 1000 + narrow<usize>(Rng::below(&mut r, 2000));
+    usize plain_ok = 0;
+    usize interleaved_ok = 0;
+    foreach (b in 0: usize..16)
+    {
+        Vec<u8> plain = Vec::clone(&blocks[b]);
+        Vec<u8> woven = Vec::clone(&blocks[b]);
+        foreach (i in 0: usize..255)
+        {
+            // Where byte i of block b travels in each stream.
+            usize plain_place = b * 255 + i;
+            usize woven_place = i * 16 + b;
+            if (plain_place >= scratch_at && plain_place < scratch_at + 250) { plain[i] ^= narrow<u8>(1 + Rng::below(&mut r, 255)); }
+            if (woven_place >= scratch_at && woven_place < scratch_at + 250) { woven[i] ^= narrow<u8>(1 + Rng::below(&mut r, 255)); }
+        }
+        _ = Code::decode(&code, &mut plain, &Vec::new<usize>());
+        _ = Code::decode(&code, &mut woven, &Vec::new<usize>());
+        if (Vec::eq(&plain, &blocks[b])) { plain_ok += 1; }
+        if (Vec::eq(&woven, &blocks[b])) { interleaved_ok += 1; }
+    }
+    printf("   block after block: %d of 16 blocks recovered; interleaved: %d of 16  %s\n", plain_ok, interleaved_ok,
+        check(interleaved_ok == 16 && plain_ok < 16 && plain_ok >= 14, &mut failures));
+
+    printf("\n5. Speed, on blocks of 223 + 32 bytes\n");
+    Vec<u8> data = Vec::new();
+    foreach (i in 0..223) { Vec::push(&mut data, narrow<u8>(Rng::below(&mut r, 256))); }
+    u64 t0 = monotonic_ns();
+    Vec<u8> block = Code::encode(&code, &data);
+    foreach (round in 0..2000) { block = Code::encode(&code, &data); }
+    u64 t1 = monotonic_ns();
+    usize repaired = 0;
+    foreach (round in 0..2000)
+    {
+        Vec<u8> damaged = Vec::clone(&block);
+        foreach (p in random_places(&mut r, 255, 16)) { damaged[p] ^= 0x5a; }
+        _ = Code::decode(&code, &mut damaged, &Vec::new<usize>());
+        if (Vec::eq(&damaged, &block)) { repaired += 1; }
+    }
+    u64 t2 = monotonic_ns();
+    u64 encode_rate = 2000 * 223 * 10000 / (t1 - t0);        // tenths of a megabyte per second
+    u64 decode_rate = 2000 * 223 * 10000 / (t2 - t1);
+    printf("   encoding %d.%d MB/s; decoding with 16 errors in every block %d.%d MB/s, all %d repaired  %s\n", encode_rate / 10,
+        encode_rate % 10, decode_rate / 10, decode_rate % 10, repaired, check(repaired == 2000, &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "the field"
+{
+    Field f = Field::new();
+    // Every product, against shifting and adding.
+    foreach (a in 0: u32..256)
+    {
+        foreach (b in 0: u32..256) { assert(Field::mul(&f, narrow<u8>(a), narrow<u8>(b)) == mul_slowly(narrow<u8>(a), narrow<u8>(b))); }
+    }
+    // Every element but 0 has an inverse, and division undoes multiplication.
+    foreach (a in 1: u32..256)
+    {
+        u8 inverse = Field::div(&f, 1, narrow<u8>(a));
+        assert(mul_slowly(inverse, narrow<u8>(a)) == 1);
+        assert(Field::div(&f, Field::mul(&f, narrow<u8>(a), 77), 77) == narrow<u8>(a));
+    }
+    // 2 generates: its powers are all different until the 255th, which is 1.
+    Vec<bool> seen = Vec::filled(256, false);
+    foreach (i in 0: i64..255)
+    {
+        assert(!seen[widen<usize>(Field::power(&f, i))]);
+        seen[widen<usize>(Field::power(&f, i))] = true;
+    }
+    assert(Field::power(&f, 255) == 1 && Field::power(&f, -1) == Field::div(&f, 1, 2) && Field::power(&f, 8) == 0x1d);
+}
+
+unittest "the generator polynomials printed in the QR standard"
+{
+    // As exponents of 2, highest power first: for 7 and for 10 check bytes.
+    array<u8, 8> seven = [0, 87, 229, 146, 149, 238, 102, 21];
+    array<u8, 11> ten = [0, 251, 67, 46, 61, 118, 70, 64, 94, 32, 45];
+    Code c7 = Code::new(7);
+    Code c10 = Code::new(10);
+    foreach (i in 0: usize..8) { assert(c7.generator[i] == Field::power(&c7.field, widen<i64>(seven[i]))); }
+    foreach (i in 0: usize..11) { assert(c10.generator[i] == Field::power(&c10.field, widen<i64>(ten[i]))); }
+}
+
+unittest "blocks are multiples of the generator, and no two are close"
+{
+    Rng r = Rng::new(60);
+    foreach (round in 0..200)
+    {
+        usize parity = 1 + narrow<usize>(Rng::below(&mut r, 40));
+        Code c = Code::new(parity);
+        Vec<u8> data = Vec::new();
+        foreach (i in 0..1 + Rng::below(&mut r, 200)) { Vec::push(&mut data, narrow<u8>(Rng::below(&mut r, 256))); }
+        Vec<u8> block = Code::encode(&c, &data);
+        // Zero at every root, evaluated with the slow multiplication.
+        foreach (j in 0..parity)
+        {
+            u8 x = Field::power(&c.field, narrow<i64>(j));
+            u8 y = 0;
+            foreach (b in &block) { y = mul_slowly(y, x) ^ *b; }
+            assert(y == 0);
+        }
+    }
+    // With 2 data bytes and 4 check bytes, every block but zero has at
+    // least 5 bytes that are not zero: all 65,535 of them.
+    Code small = Code::new(4);
+    foreach (a in 0: u32..256)
+    {
+        foreach (b in 0: u32..256)
+        {
+            if (a == 0 && b == 0) { continue; }
+            usize weight = 0;
+            foreach (v in Code::encode(&small, &[narrow<u8>(a), narrow<u8>(b)]))
+            {
+                if (v != 0) { weight += 1; }
+            }
+            assert(weight >= 5);
+        }
+    }
+}
+
+unittest "every single and double error in a short block, and everything within the limit"
+{
+    Code c = Code::new(4);
+    Vec<u8> sent = Code::encode(&c, &[1, 2, 3, 4, 5, 6]);
+    Vec<usize> none = Vec::new();
+    foreach (i in 0: usize..10)
+    {
+        foreach (v in 1: u32..256)
+        {
+            Vec<u8> got = Vec::clone(&sent);
+            got[i] ^= narrow<u8>(v);
+            assert(match (Code::decode(&c, &mut got, &none)) { Repaired(n) : n == 1, _ : false } && Vec::eq(&got, &sent));
+            foreach (j in i + 1..10)
+            {
+                got = Vec::clone(&sent);
+                got[i] ^= narrow<u8>(v);
+                got[j] ^= narrow<u8>(255 - v + 1);
+                assert(match (Code::decode(&c, &mut got, &none)) { Repaired(n) : n == 2, _ : false } && Vec::eq(&got, &sent));
+                // One error and two erasures: also within 2 * 1 + 2 = 4.
+                got = Vec::clone(&sent);
+                got[i] ^= narrow<u8>(v);
+                got[j] = 0;
+                got[(j + 3) % 10] = 0;
+                if ((j + 3) % 10 != i)
+                {
+                    assert(match (Code::decode(&c, &mut got, &[j, (j + 3) % 10])) { Beyond : false, _ : true } && Vec::eq(&got, &sent));
+                }
+            }
+        }
+    }
+    Vec<u8> clean = Vec::clone(&sent);
+    assert(match (Code::decode(&c, &mut clean, &none)) { Clean : true, _ : false });
+    // Random codes, lengths and damage, always within the limit.
+    Rng r = Rng::new(61);
+    foreach (round in 0..300)
+    {
+        usize parity = 1 + narrow<usize>(Rng::below(&mut r, 48));
+        Code code = Code::new(parity);
+        usize erasures = narrow<usize>(Rng::below(&mut r, widen<u64>(parity) + 1));
+        usize errors = narrow<usize>(Rng::below(&mut r, widen<u64>((parity - erasures) / 2) + 1));
+        usize data_len = 1 + narrow<usize>(Rng::below(&mut r, widen<u64>(255 - parity)));
+        Tally t = trial(&code, &mut r, data_len, errors, erasures, 3);
+        assert(t.restored == 3, "parity %d, errors %d, erasures %d, data %d", parity, errors, erasures, data_len);
+    }
+}
+
+unittest "damage beyond the limit is refused, not passed off"
+{
+    Rng r = Rng::new(62);
+    Code code = Code::new(32);
+    Tally t = trial(&code, &mut r, 100, 17, 0, 300);
+    assert(t.restored == 0 && t.mistaken == 0 && t.refused == 300);
+    t = trial(&code, &mut r, 100, 40, 0, 300);
+    assert(t.restored == 0 && t.mistaken == 0);
+    // A position named twice, or outside the block, or too many of them.
+    Vec<u8> sent = Code::encode(&code, &[9, 9, 9]);
+    Vec<u8> got = Vec::clone(&sent);
+    got[0] ^= 1;
+    assert(match (Code::decode(&code, &mut got, &[1, 1])) { Beyond : true, _ : false });
+    assert(match (Code::decode(&code, &mut got, &[35])) { Beyond : true, _ : false });
+    assert(match (Code::decode(&code, &mut got, &[0])) { Repaired(n) : n == 1, _ : false } && Vec::eq(&got, &sent));
+}

@@ -1,0 +1,436 @@
+// fft.cb -- the Fast Fourier Transform, and three things done with it.
+//
+// The transform of n points, computed straight from its definition,
+// takes n*n multiplications. Cooley and Tukey's algorithm takes
+// n*log2(n): a transform of n points is two transforms of n/2 points
+// (the even ones and the odd ones) and n/2 "butterflies" that combine
+// them. Here it is done in place and without recursion: the points are
+// first put in bit-reversed order, then combined in passes of doubling
+// width, with the roots of unity taken from one table.
+//
+// That needs n to be a power of two. For any other length, Bluestein's
+// trick turns the transform into a convolution, which a power-of-two
+// FFT of at least twice the length computes, so every length costs
+// n*log(n), primes included.
+//
+// What the program does with it, each result checked against something
+// that does not use an FFT:
+//
+//   1. transforms of awkward lengths, against the n*n definition;
+//   2. two numbers of 20,000 digits multiplied, against the standard
+//      library's big integers;
+//   3. three tones dug out of noise that is louder than they are.
+//
+//     cobc -o fft fft.cb
+//     ./fft
+//     cobc --unittest --run fft.cb
+
+import std;
+
+const f64 PI = 3.141592653589793;
+
+// The transform of `re + i*im`, in place; the length is a power of two.
+// Forward is X[k] = sum of x[j] * e^(-2*pi*i*j*k/n); the inverse has the
+// other sign and divides by n.
+fn fft_pow2(slice<f64, exclusive> re, slice<f64, exclusive> im, bool inverse)
+{
+    usize n = slice_len(re);
+    assert(n == slice_len(im) && count_ones(n) == 1, "a length that is a power of two");
+    // Bit reversal: element i changes places with the element whose
+    // index is i's bits backwards. `j` counts in reversed binary.
+    usize j = 0;
+    foreach (i in 1..n)
+    {
+        usize bit = n >> 1;
+        while ((j & bit) != 0)
+        {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j)
+        {
+            slice_swap(re, i, j);
+            slice_swap(im, i, j);
+        }
+    }
+    // The n/2 roots of unity every pass draws from.
+    usize half_n = n / 2;
+    Vec<f64> wr = Vec::filled(half_n, 0.0);
+    Vec<f64> wi = Vec::filled(half_n, 0.0);
+    f64 sign = if (inverse) { 1.0 } else { -1.0 };
+    foreach (k in 0..half_n)
+    {
+        f64 angle = sign * 2.0 * PI * to_float<f64>(k) / to_float<f64>(n);
+        wr[k] = cos(angle);
+        wi[k] = sin(angle);
+    }
+    // Passes: pairs, then fours, then eights, ...
+    usize len = 2;
+    while (len <= n)
+    {
+        usize half = len / 2;
+        usize step = n / len;
+        usize start = 0;
+        while (start < n)
+        {
+            foreach (k in 0..half)
+            {
+                f64 cr = wr[k * step];
+                f64 ci = wi[k * step];
+                usize a = start + k;
+                usize b = a + half;
+                f64 xr = re[b] * cr - im[b] * ci;
+                f64 xi = re[b] * ci + im[b] * cr;
+                re[b] = re[a] - xr;
+                im[b] = im[a] - xi;
+                re[a] += xr;
+                im[a] += xi;
+            }
+            start += len;
+        }
+        len *= 2;
+    }
+    if (inverse)
+    {
+        f64 scale = 1.0 / to_float<f64>(n);
+        foreach (i in 0..n)
+        {
+            re[i] *= scale;
+            im[i] *= scale;
+        }
+    }
+}
+
+// Bluestein's algorithm, for a length that is not a power of two. Since
+// j*k = (j*j + k*k - (k-j)*(k-j)) / 2, the transform is
+//     X[k] = c[k] * sum of (x[j]*c[j]) * conj(c[k-j]),   c[j] = e^(-pi*i*j*j/n)
+// and that sum is a convolution.
+fn fft_any(ref<Vec<f64>, exclusive> re, ref<Vec<f64>, exclusive> im, bool inverse)
+{
+    usize n = Vec::len(re);
+    usize m = 1;
+    while (m < 2 * n - 1) { m *= 2; }
+    f64 sign = if (inverse) { 1.0 } else { -1.0 };
+    Vec<f64> cr = Vec::filled(n, 0.0);
+    Vec<f64> ci = Vec::filled(n, 0.0);
+    foreach (j in 0..n)
+    {
+        // j*j is taken modulo 2n first: the angle then stays small and exact.
+        usize sq = (j * j) % (2 * n);
+        f64 angle = sign * PI * to_float<f64>(sq) / to_float<f64>(n);
+        cr[j] = cos(angle);
+        ci[j] = sin(angle);
+    }
+    Vec<f64> ar = Vec::filled(m, 0.0);
+    Vec<f64> ai = Vec::filled(m, 0.0);
+    Vec<f64> br = Vec::filled(m, 0.0);
+    Vec<f64> bi = Vec::filled(m, 0.0);
+    foreach (j in 0..n)
+    {
+        ar[j] = re[j] * cr[j] - im[j] * ci[j];
+        ai[j] = re[j] * ci[j] + im[j] * cr[j];
+        br[j] = cr[j];
+        bi[j] = -ci[j];
+        if (j > 0)
+        {
+            br[m - j] = cr[j];
+            bi[m - j] = -ci[j];
+        }
+    }
+    fft_pow2(&mut ar, &mut ai, false);
+    fft_pow2(&mut br, &mut bi, false);
+    foreach (k in 0..m)
+    {
+        f64 pr = ar[k] * br[k] - ai[k] * bi[k];
+        f64 pi = ar[k] * bi[k] + ai[k] * br[k];
+        ar[k] = pr;
+        ai[k] = pi;
+    }
+    fft_pow2(&mut ar, &mut ai, true);
+    f64 scale = if (inverse) { 1.0 / to_float<f64>(n) } else { 1.0 };
+    foreach (k in 0..n)
+    {
+        re[k] = (ar[k] * cr[k] - ai[k] * ci[k]) * scale;
+        im[k] = (ar[k] * ci[k] + ai[k] * cr[k]) * scale;
+    }
+}
+
+// The transform of any length, in place.
+fn fft(ref<Vec<f64>, exclusive> re, ref<Vec<f64>, exclusive> im, bool inverse)
+{
+    usize n = Vec::len(re);
+    assert(n == Vec::len(im));
+    if (n <= 1) { return; }
+    if (count_ones(n) == 1) { fft_pow2(re, im, inverse); } else { fft_any(re, im, inverse); }
+}
+
+// The definition, n*n operations: what every result is held against.
+fn dft_slow(slice<f64, shared> re, slice<f64, shared> im, ref<Vec<f64>, exclusive> out_re, ref<Vec<f64>, exclusive> out_im)
+{
+    usize n = slice_len(re);
+    foreach (k in 0..n)
+    {
+        f64 sr = 0.0;
+        f64 si = 0.0;
+        foreach (j in 0..n)
+        {
+            f64 angle = -2.0 * PI * to_float<f64>((j * k) % n) / to_float<f64>(n);
+            f64 c = cos(angle);
+            f64 s = sin(angle);
+            sr += re[j] * c - im[j] * s;
+            si += re[j] * s + im[j] * c;
+        }
+        Vec::push(out_re, sr);
+        Vec::push(out_im, si);
+    }
+}
+
+// The product of two polynomials with integer coefficients: transform
+// both, multiply point by point, transform back, round.
+fn convolve(slice<u64, shared> a, slice<u64, shared> b) : Vec<u64>
+{
+    usize need = slice_len(a) + slice_len(b) - 1;
+    usize n = 1;
+    while (n < need) { n *= 2; }
+    Vec<f64> ar = Vec::filled(n, 0.0);
+    Vec<f64> ai = Vec::filled(n, 0.0);
+    Vec<f64> br = Vec::filled(n, 0.0);
+    Vec<f64> bi = Vec::filled(n, 0.0);
+    foreach (i in 0..slice_len(a)) { ar[i] = to_float<f64>(a[i]); }
+    foreach (i in 0..slice_len(b)) { br[i] = to_float<f64>(b[i]); }
+    fft_pow2(&mut ar, &mut ai, false);
+    fft_pow2(&mut br, &mut bi, false);
+    foreach (k in 0..n)
+    {
+        f64 pr = ar[k] * br[k] - ai[k] * bi[k];
+        f64 pi = ar[k] * bi[k] + ai[k] * br[k];
+        ar[k] = pr;
+        ai[k] = pi;
+    }
+    fft_pow2(&mut ar, &mut ai, true);
+    Vec<u64> out = Vec::new();
+    foreach (i in 0..need) { Vec::push(&mut out, to_int<u64>(round(max(ar[i], 0.0)))); }
+    out
+}
+
+// Two numbers written in decimal, multiplied. Each is cut into limbs of
+// three digits; the limbs are the coefficients of a polynomial in 1000,
+// and the product of the polynomials, with its carries settled, is the
+// product of the numbers.
+fn multiply_decimal(StringView a, StringView b) : String
+{
+    Vec<u64> x = limbs_of(a);
+    Vec<u64> y = limbs_of(b);
+    Vec<u64> z = convolve(&x, &y);
+    u64 carry = 0;
+    foreach (i in 0..Vec::len(&z))
+    {
+        u64 v = z[i] + carry;
+        z[i] = v % 1000;
+        carry = v / 1000;
+    }
+    while (carry > 0)
+    {
+        Vec::push(&mut z, carry % 1000);
+        carry /= 1000;
+    }
+    while (Vec::len(&z) > 1 && z[$ - 1] == 0) { _ = Vec::pop(&mut z); }
+    String out = sprintf("%d", z[$ - 1]);
+    usize i = Vec::len(&z) - 1;
+    while (i > 0)
+    {
+        i -= 1;
+        String::appendf(&mut out, "%03d", z[i]);
+    }
+    out
+}
+
+// Least significant limb first.
+fn limbs_of(StringView digits) : Vec<u64>
+{
+    slice<u8, shared> d = StringView::as_bytes(digits);
+    Vec<u64> out = Vec::new();
+    usize end = slice_len(d);
+    while (end > 0)
+    {
+        usize start = if (end >= 3) { end - 3 } else { 0 };
+        u64 limb = 0;
+        foreach (i in start..end) { limb = limb * 10 + widen<u64>(d[i] - b'0'); }
+        Vec::push(&mut out, limb);
+        end = start;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn random_signal(ref<Rng, exclusive> r, usize n, ref<Vec<f64>, exclusive> re, ref<Vec<f64>, exclusive> im)
+{
+    foreach (i in 0..n)
+    {
+        Vec::push(re, Rng::unit_f64(r) * 2.0 - 1.0);
+        Vec::push(im, Rng::unit_f64(r) * 2.0 - 1.0);
+    }
+}
+
+// The largest difference between the fast transform and the definition
+// for one length, and between the signal and its transform transformed back.
+fn worst_error(ref<Rng, exclusive> r, usize n) : f64
+{
+    Vec<f64> re = Vec::new();
+    Vec<f64> im = Vec::new();
+    random_signal(r, n, &mut re, &mut im);
+    Vec<f64> want_re = Vec::new();
+    Vec<f64> want_im = Vec::new();
+    dft_slow(&re, &im, &mut want_re, &mut want_im);
+    Vec<f64> got_re = Vec::clone(&re);
+    Vec<f64> got_im = Vec::clone(&im);
+    fft(&mut got_re, &mut got_im, false);
+    f64 worst = 0.0;
+    foreach (k in 0..n) { worst = max(worst, max(abs(got_re[k] - want_re[k]), abs(got_im[k] - want_im[k]))); }
+    fft(&mut got_re, &mut got_im, true);
+    foreach (k in 0..n) { worst = max(worst, max(abs(got_re[k] - re[k]), abs(got_im[k] - im[k]))); }
+    worst
+}
+
+fn random_digits(ref<Rng, exclusive> r, usize n) : String
+{
+    String out = String::new();
+    String::push_ascii(&mut out, b'1' + narrow<u8>(Rng::below(r, 9)));
+    foreach (i in 1..n) { String::push_ascii(&mut out, b'0' + narrow<u8>(Rng::below(r, 10))); }
+    out
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+    Rng r = Rng::new(2026);
+
+    printf("1. Against the definition (largest error, forward and back)\n");
+    foreach (n in [1: usize, 2, 3, 7, 64, 100, 127, 360, 1000, 1024, 1009])
+    {
+        f64 e = worst_error(&mut r, n);
+        str kind = if (count_ones(n) == 1) { "radix 2" } else { "Bluestein" };
+        printf("   n = %-5d %-10s %.2e  %s\n", n, kind, e, check(e < 1.0e-9, &mut failures));
+    }
+
+    printf("\n2. Multiplying two 20,000-digit numbers\n");
+    String a = random_digits(&mut r, 20000);
+    String b = random_digits(&mut r, 20000);
+    u64 t0 = monotonic_ns();
+    String product = multiply_decimal(&a, &b);
+    u64 t1 = monotonic_ns();
+    BigUint big = BigUint::mul(&Result::unwrap(BigUint::parse(&a)), &Result::unwrap(BigUint::parse(&b)));
+    String want = BigUint::text(&big);
+    printf("   %d digits, starting %s... and ending ...%s\n", StringView::len(&product), &product[0..12], &product[$ - 12..$]);
+    printf("   by FFT in %d.%d ms; the same as the standard library's product: %s\n", (t1 - t0) / 1000000, (t1 - t0) / 100000 % 10,
+        check(product == want, &mut failures));
+
+    printf("\n3. Three tones under noise louder than any of them\n");
+    usize n = 4096;
+    Vec<f64> re = Vec::new();
+    Vec<f64> im = Vec::filled(n, 0.0);
+    array<usize, 3> bins = [50, 120, 333];
+    array<f64, 3> amps = [1.0, 0.5, 0.25];
+    foreach (t in 0..n)
+    {
+        f64 x = (Rng::unit_f64(&mut r) * 2.0 - 1.0) * 1.5;      // noise from -1.5 to 1.5
+        foreach (k in 0..3) { x += amps[k] * sin(2.0 * PI * to_float<f64>(bins[k] * t) / to_float<f64>(n)); }
+        Vec::push(&mut re, x);
+    }
+    fft(&mut re, &mut im, false);
+    // The strength at each frequency, scaled so that a pure tone shows its amplitude.
+    Vec<f64> power = Vec::new();
+    foreach (k in 0..n / 2) { Vec::push(&mut power, 2.0 * sqrt(re[k] * re[k] + im[k] * im[k]) / to_float<f64>(n)); }
+    foreach (rank in 0..3)
+    {
+        usize top = 1;
+        foreach (k in 1..n / 2)
+        {
+            if (power[k] > power[top]) { top = k; }
+        }
+        bool expected = top == bins[rank] && abs(power[top] - amps[rank]) < 0.1;
+        printf("   a tone of %d cycles, amplitude %.3f (put in: %d cycles, %.2f)  %s\n", top, power[top], bins[rank], amps[rank],
+            check(expected, &mut failures));
+        power[top] = 0.0;
+    }
+    f64 floor_level = 0.0;
+    foreach (k in 1..n / 2) { floor_level = max(floor_level, power[k]); }
+    printf("   the strongest of the other 2,044 frequencies: %.3f\n", floor_level);
+
+    printf("\n4. Speed\n");
+    usize big_n = 1048576;
+    Vec<f64> xr = Vec::new();
+    Vec<f64> xi = Vec::new();
+    random_signal(&mut r, big_n, &mut xr, &mut xi);
+    Vec<f64> keep = Vec::clone(&xr);
+    f64 energy = 0.0;
+    foreach (i in 0..big_n) { energy += xr[i] * xr[i] + xi[i] * xi[i]; }
+    u64 t2 = monotonic_ns();
+    fft(&mut xr, &mut xi, false);
+    u64 t3 = monotonic_ns();
+    // Parseval: the transform keeps the signal's energy (times n).
+    f64 spectrum_energy = 0.0;
+    foreach (i in 0..big_n) { spectrum_energy += xr[i] * xr[i] + xi[i] * xi[i]; }
+    fft(&mut xr, &mut xi, true);
+    f64 worst = 0.0;
+    foreach (i in 0..big_n) { worst = max(worst, abs(xr[i] - keep[i])); }
+    f64 parseval = abs(spectrum_energy / to_float<f64>(big_n) - energy) / energy;
+    printf("   1,048,576 points in %d ms; there and back, largest error %.1e  %s\n", (t3 - t2) / 1000000, worst,
+        check(worst < 1.0e-9, &mut failures));
+    printf("   energy before and after agree to %.1e of the whole  %s\n", parseval, check(parseval < 1.0e-12, &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "the transform of a single spike is flat, and of a constant a single spike"
+{
+    Vec<f64> re = Vec::filled(8, 0.0);
+    Vec<f64> im = Vec::filled(8, 0.0);
+    re[0] = 1.0;
+    fft(&mut re, &mut im, false);
+    foreach (k in 0..8) { assert(abs(re[k] - 1.0) < 1.0e-15 && abs(im[k]) < 1.0e-15); }
+    fft(&mut re, &mut im, false);
+    assert(abs(re[0] - 8.0) < 1.0e-14);
+    foreach (k in 1..8) { assert(abs(re[k]) < 1.0e-14 && abs(im[k]) < 1.0e-14); }
+}
+
+unittest "every length from 1 to 70 agrees with the definition"
+{
+    Rng r = Rng::new(1);
+    foreach (n in 1: usize..71) { assert(worst_error(&mut r, n) < 1.0e-10, "length %d", n); }
+}
+
+unittest "polynomial products are exact"
+{
+    Rng r = Rng::new(9);
+    foreach (round in 0..50)
+    {
+        Vec<u64> a = Vec::new();
+        Vec<u64> b = Vec::new();
+        foreach (i in 0..1 + Rng::below(&mut r, 300)) { Vec::push(&mut a, Rng::below(&mut r, 1000)); }
+        foreach (i in 0..1 + Rng::below(&mut r, 300)) { Vec::push(&mut b, Rng::below(&mut r, 1000)); }
+        Vec<u64> want = Vec::filled(Vec::len(&a) + Vec::len(&b) - 1, 0: u64);
+        foreach (i in 0..Vec::len(&a))
+        {
+            foreach (j in 0..Vec::len(&b)) { want[i + j] += a[i] * b[j]; }
+        }
+        assert(Vec::eq(&convolve(&a, &b), &want));
+    }
+    assert(multiply_decimal("0", "12345") == "0");
+    assert(multiply_decimal("999999999999", "999999999999") == "999999999998000000000001");
+    assert(multiply_decimal("7", "6") == "42");
+}

@@ -1,0 +1,224 @@
+// mandelzoom.cb -- a dive into the Mandelbrot set, drawn by every
+// processor at once.
+//
+// The picture is one vector of pixels. `slice_parts` cuts it into bands,
+// each band goes to a thread of its own as an exclusive slice, and the
+// threads fill it in at the same time with no lock: no thread can reach
+// another's pixels. Each frame magnifies the last by a fixed factor, down
+// to a ten-billionth of the starting width, where 64-bit floats run out.
+//
+//     cobc -o mandelzoom mandelzoom.cb
+//     ./mandelzoom               240 frames
+//     ./mandelzoom 600 0         600 frames, no pause between them
+//     ./mandelzoom 240 30 2      the second of the three places to dive
+
+import std;
+
+const usize W = 120;
+const usize H = 64;             // two pixels per character row
+const usize BANDS = 16;         // H / BANDS rows each
+const u32 UNSET = 0xFF000000;
+
+struct View
+{
+    f64 cx;
+    f64 cy;
+    f64 scale;      // width of the picture in the plane
+    u32 limit;      // iterations before a point counts as inside
+    f64 turn;       // palette phase, so the colours drift
+}
+
+// How quickly the point c escapes: a smooth iteration count, or a
+// negative number when it never does.
+fn escape(f64 cr, f64 ci, u32 limit) : f64
+{
+    // Points in the main heart and the big disc never escape; skipping
+    // them saves most of the work at low zoom.
+    f64 q = (cr - 0.25) * (cr - 0.25) + ci * ci;
+    if (q * (q + (cr - 0.25)) <= 0.25 * ci * ci) { return -1.0; }
+    if ((cr + 1.0) * (cr + 1.0) + ci * ci <= 0.0625) { return -1.0; }
+    f64 zr = 0.0;
+    f64 zi = 0.0;
+    u32 i = 0;
+    while (i < limit)
+    {
+        f64 r2 = zr * zr;
+        f64 i2 = zi * zi;
+        if (r2 + i2 > 256.0)
+        {
+            // The fraction makes the bands of colour melt into each other.
+            return to_float<f64>(i) + 1.0 - log2(ln(r2 + i2) * 0.5);
+        }
+        zi = 2.0 * zr * zi + ci;
+        zr = r2 - i2 + cr;
+        i += 1;
+    }
+    -1.0
+}
+
+fn channel(f64 x) : u32
+{
+    to_int<u32>(clamp(x, 0.0, 1.0) * 255.0)
+}
+
+fn paint(f64 mu, f64 turn) : u32
+{
+    if (mu < 0.0) { return 0x050308; }
+    f64 t = sqrt(mu) * 0.19 + turn;
+    f64 r = 0.5 + 0.5 * cos(6.2831853 * (t + 0.00));
+    f64 g = 0.5 + 0.5 * cos(6.2831853 * (t + 0.10));
+    f64 b = 0.5 + 0.5 * cos(6.2831853 * (t + 0.25));
+    (channel(r) << 16) | (channel(g) << 8) | channel(b)
+}
+
+// Fills one band of rows, starting at row `first`. Each pixel is the
+// average of four samples. Returns the iterations it spent.
+fn render_band(slice<u32, exclusive> band, usize first, View v) : u64
+{
+    u64 work = 0;
+    f64 step = v.scale / to_float<f64>(W);
+    usize rows = slice_len(band) / W;
+    foreach (row in 0..rows)
+    {
+        f64 y0 = v.cy + (to_float<f64>(first + row) - to_float<f64>(H) * 0.5) * step;
+        foreach (col in 0..W)
+        {
+            f64 x0 = v.cx + (to_float<f64>(col) - to_float<f64>(W) * 0.5) * step;
+            u32 r = 0;
+            u32 g = 0;
+            u32 b = 0;
+            foreach (s in 0..4: u32)
+            {
+                f64 dx = if ((s & 1) == 0) { 0.25 } else { 0.75 };
+                f64 dy = if ((s & 2) == 0) { 0.25 } else { 0.75 };
+                f64 mu = escape(x0 + dx * step, y0 + dy * step, v.limit);
+                work += if (mu < 0.0) { widen<u64>(v.limit) } else { to_int<u64>(mu) };
+                u32 c = paint(mu, v.turn);
+                r += (c >> 16) & 255;
+                g += (c >> 8) & 255;
+                b += c & 255;
+            }
+            band[row * W + col] = ((r / 4) << 16) | ((g / 4) << 8) | (b / 4);
+        }
+    }
+    work
+}
+
+fn render(ref<Vec<u32>, exclusive> px, View v) : u64
+{
+    u64 work = 0;
+    Vec<slice<u32, exclusive>> bands = slice_parts(px, BANDS);
+    Vec<handle<u64>> threads = Vec::new();
+    usize first = 0;
+    while (Vec::len(&bands) > 0)
+    {
+        slice<u32, exclusive> band = Vec::remove(&mut bands, 0);
+        usize rows = slice_len(band) / W;
+        Vec::push(&mut threads, spawn(render_band, band, first, v));
+        first += rows;
+    }
+    foreach (t in threads)
+    {
+        work += join(t);
+    }
+    work
+}
+
+fn present(ref<Vec<u32>, shared> px, ref<String, exclusive> out)
+{
+    String::clear(out);
+    String::append(out, "\u{1b}[H");
+    usize y = 0;
+    while (y + 1 < H)
+    {
+        u32 last_top = UNSET;
+        u32 last_bottom = UNSET;
+        foreach (x in 0..W)
+        {
+            u32 top = px[y * W + x];
+            u32 bottom = px[(y + 1) * W + x];
+            if (top != last_top)
+            {
+                String::appendf(out, "\u{1b}[38;2;%d;%d;%dm", (top >> 16) & 255, (top >> 8) & 255, top & 255);
+                last_top = top;
+            }
+            if (bottom != last_bottom)
+            {
+                String::appendf(out, "\u{1b}[48;2;%d;%d;%dm", (bottom >> 16) & 255, (bottom >> 8) & 255, bottom & 255);
+                last_bottom = bottom;
+            }
+            String::append(out, "▀");
+        }
+        String::append(out, "\u{1b}[0m\n");
+        y += 2;
+    }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    u64 frames = max(arg_number(0, 240), 2);
+    u64 delay = arg_number(1, 30);
+    u64 place = arg_number(2, 1);
+    // Three places on the edge of the set worth falling into.
+    f64 cx = -0.743643887037151;
+    f64 cy = 0.131825904205330;
+    str name = "Seahorse Valley";
+    if (place == 2)
+    {
+        cx = -1.749759145130072;
+        cy = 0.0;
+        name = "a copy of the whole set, far out on the needle";
+    }
+    else if (place == 3)
+    {
+        cx = 0.360240443437614;
+        cy = -0.641313061064803;
+        name = "a spiral of spirals";
+    }
+    static_assert(H % BANDS == 0, "each band is a whole number of rows");
+
+    Vec<u32> px = Vec::filled(W * H, 0: u32);
+    String out = String::new();
+    f64 start = 3.2;
+    f64 end = 3.2e-10;
+    f64 shrink = ln(end / start) / to_float<f64>(frames - 1);
+    u64 total_work = 0;
+    u64 began = monotonic_ns();
+    printf("\u{1b}[2J\u{1b}[?25l");
+    foreach (f in 0..frames)
+    {
+        f64 scale = start * exp(shrink * to_float<f64>(f));
+        f64 depth = log2(start / scale);
+        View v = View {
+            .cx = cx,
+            .cy = cy,
+            .scale = scale,
+            .limit = 160 + to_int<u32>(depth * 70.0),
+            .turn = to_float<f64>(f) * 0.004,
+        };
+        u64 t0 = monotonic_ns();
+        u64 work = render(&mut px, v);
+        u64 ms = (monotonic_ns() - t0) / 1000000;
+        total_work += work;
+        present(&px, &mut out);
+        printf("%s", &out);
+        printf(" %s   magnified %.3g times   %d iterations in %d ms on %d threads      \n",
+               name, start / scale, work, ms, BANDS);
+        flush_stdout();
+        if (delay > 0) { sleep_ms(delay); }
+    }
+    u64 seconds_ms = (monotonic_ns() - began) / 1000000;
+    printf("\u{1b}[?25h %d frames, %d iterations, %d ms (%d processors here).\n", frames, total_work, seconds_ms, cpu_count());
+}
