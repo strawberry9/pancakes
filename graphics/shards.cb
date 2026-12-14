@@ -1,0 +1,1841 @@
+// shards.cb -- a drifting shooter in an SDL2 window. Your ship turns,
+// thrusts and coasts in a field of crystal shards that wraps round at
+// every edge. A shot splits a big shard into two smaller, faster ones,
+// and those into two smaller still. Prowlers cross the field and shoot
+// back. A shield holds for a second and breaks what touches it, then
+// takes ten seconds to charge again.
+//
+// The game is in the family of the arcade rock-breaking shooters of the
+// late 1970s and plays by their rules, but its look (filled, coloured
+// crystals, not white outlines), its shield, its sounds and its name are
+// its own.
+//
+// Everything here is a polygon: a shard is ten points round a middle at
+// uneven distances, the ship is four points, and both are turned by
+// arithmetic and filled a row of pixels at a time into a 320 by 240
+// picture. As in swarm.cb, SDL2 is reached through `unsafe extern fn`
+// declarations alone and the game (`step`) knows nothing of it, so the
+// tests and a bot play it with no window.
+//
+//     cobc -o shards shards.cb               (needs SDL2's library)
+//     ./shards                   play
+//     ./shards 7                 play the game that seed 7 gives
+//     ./shards demo              watch the bot play
+//     ./shards demo 7 3000 a.ppm the bot plays seed 7 for 3000 steps as
+//                                fast as it can, saves the picture, leaves
+//
+//     left right, a d    turn
+//     up, w              thrust
+//     space              fire (and start)
+//     down, s            shield, when it is charged
+//     p                  pause
+//     m                  sound off or on
+//     esc, q             leave
+
+import std;
+
+// SDL2's library, by the path Debian and Ubuntu give it: that file is
+// there whenever SDL2 is installed at all. With the development package
+// (libsdl2-dev) this line can be `extern "SDL2";` and work anywhere.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_InitSubSystem(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_SetHint(rawptr<u8> name, rawptr<u8> value) : i32;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_CreateRenderer(rawptr<u8> window, i32 index, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyRenderer(rawptr<u8> renderer);
+unsafe extern fn SDL_CreateTexture(rawptr<u8> renderer, u32 format, i32 access, i32 w, i32 h) : rawptr<u8>;
+unsafe extern fn SDL_DestroyTexture(rawptr<u8> texture);
+unsafe extern fn SDL_UpdateTexture(rawptr<u8> texture, rawptr<u8> rect, rawptr<u8> pixels, i32 pitch) : i32;
+unsafe extern fn SDL_RenderClear(rawptr<u8> renderer) : i32;
+unsafe extern fn SDL_RenderCopy(rawptr<u8> renderer, rawptr<u8> texture, rawptr<u8> src, rawptr<u8> dst) : i32;
+unsafe extern fn SDL_RenderPresent(rawptr<u8> renderer);
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_OpenAudioDevice(rawptr<u8> device, i32 capture, rawptr<u8> wanted, rawptr<u8> got, i32 changes) : u32;
+unsafe extern fn SDL_CloseAudioDevice(u32 device);
+unsafe extern fn SDL_PauseAudioDevice(u32 device, i32 paused);
+unsafe extern fn SDL_QueueAudio(u32 device, rawptr<u8> data, u32 bytes) : i32;
+unsafe extern fn SDL_GetQueuedAudioSize(u32 device) : u32;
+
+const u32 SDL_INIT_AUDIO = 0x10;
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_RENDERER_PRESENTVSYNC = 4;
+const u32 SDL_PIXELFORMAT_ARGB8888 = 0x16362004;
+const i32 SDL_TEXTUREACCESS_STREAMING = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_KEYUP = 0x301;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+// SDL's code for a key that types a character is the character.
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_A = 97;
+const i32 KEY_D = 100;
+const i32 KEY_M = 109;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+const i32 KEY_RIGHT = 0x4000004F;
+const i32 KEY_LEFT = 0x40000050;
+const i32 KEY_UP = 0x40000052;
+const i32 KEY_DOWN = 0x40000051;
+const i32 KEY_S = 115;
+const i32 KEY_W = 119;
+
+// The picture, in its own pixels, and the field, which is the same size.
+const usize LW = 320;
+const usize LH = 240;
+const i32 WIDE = 320;
+const i32 HIGH = 240;
+const i32 ZOOM = 3;
+const f64 FW = 320.0;
+const f64 FH = 240.0;
+
+const f64 PI = 3.141592653589793;
+const f64 TURN = 0.075;             // radians a step
+const f64 THRUST = 0.06;            // pixels a step, a step
+const f64 TOP_SPEED = 3.5;
+const f64 DRAG = 0.995;
+const f64 SHOT_SPEED = 5.0;
+const i32 SHOT_LIFE = 45;
+const f64 SHIP_SIZE = 4.0;          // as far as it reaches for a collision
+const i32 SHIELD_HOLDS = 70;
+const i32 SHIELD_CHARGE = 600;
+const usize RIM = 10;               // points round a shard
+
+const u8 TITLE = 0;
+const u8 PLAYING = 1;
+const u8 OVER = 2;
+
+// What happened in a step that can be heard, one bit each.
+const u32 SND_SHOT = 1;
+const u32 SND_CRACK = 2;
+const u32 SND_HURT = 4;
+const u32 SND_THRUST = 8;
+const u32 SND_SHIELD = 16;
+const u32 SND_LEVEL = 32;
+const u32 SND_OVER = 64;
+const u32 SND_PROWLER = 128;
+const usize SOUNDS = 8;
+
+const u64 STEP_NS = 16666667;       // sixty steps a second
+
+// xorshift64: all the chance in the game comes from one seed.
+struct Rng
+{
+    u64 s;
+}
+
+fn Rng::new(u64 seed) : Rng
+{
+    // Any state but zero will do, and no two seeds give the same one.
+    u64 s = seed ^ 0x9E3779B97F4A7C15;
+    Rng { .s = if (s == 0) { 1 } else { s } }
+}
+
+fn Rng::next(ref<Rng, exclusive> r) : u64
+{
+    u64 x = r.s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    r.s = x;
+    x
+}
+
+fn Rng::below(ref<Rng, exclusive> r, u32 n) : u32
+{
+    narrow<u32>((Rng::next(r) >> 16) % widen<u64>(n))
+}
+
+// A scrambling of n, the same every time: where the stars and the lumps
+// of the rocks are.
+fn scramble(u32 n) : u32
+{
+    u32 x = n;
+    x ^= x >> 16;
+    x = wrapping_mul(x, 0x7FEB352D: u32);
+    x ^= x >> 15;
+    x = wrapping_mul(x, 0x846CA68B: u32);
+    x ^ (x >> 16)
+}
+
+struct Shard
+{
+    f64 x;
+    f64 y;
+    f64 vx;
+    f64 vy;
+    f64 angle;
+    f64 spin;
+    u8 size;                    // 3 is big, 1 is small
+    array<f64, RIM> rim;        // how far out each point is, as a part of the radius
+}
+
+struct Shot
+{
+    f64 x;
+    f64 y;
+    f64 vx;
+    f64 vy;
+    i32 life;
+    bool foe;                   // a prowler's
+}
+
+struct Puff
+{
+    f64 x;
+    f64 y;
+    f64 vx;
+    f64 vy;
+    i32 life;
+    u32 colour;
+}
+
+struct Controls
+{
+    bool left;
+    bool right;
+    bool thrust;
+    bool fire;
+    bool shield;
+}
+
+struct Game
+{
+    Rng rng;
+    u8 state;
+    u64 tick;
+    f64 x;              // the ship
+    f64 y;
+    f64 vx;
+    f64 vy;
+    f64 angle;          // radians; 0 points right, a quarter turn down
+    bool thrusting;
+    i32 lives;
+    i32 dead_for;       // steps until a lost ship is replaced; 0 when flying
+    i32 grace;          // steps for which a new ship cannot be hurt
+    i32 shield;         // steps the shield is still up
+    i32 charge;         // steps until it can be raised again
+    i32 reload;
+    u32 score;
+    u32 best;
+    u32 next_life;
+    u32 level;
+    i32 clear_in;       // steps until the next level; -1 while this one lasts
+    i32 banner;
+    i32 over_for;
+    bool fire_was;
+    u32 sounds;
+    bool prowler;
+    bool pr_small;
+    f64 pr_x;
+    f64 pr_y;
+    f64 pr_vx;
+    f64 pr_vy;
+    i32 pr_fire;
+    i32 prowler_in;
+    Vec<Shard> shards;
+    Vec<Shot> shots;
+    Vec<Puff> puffs;
+}
+
+// v brought back into 0 .. size: the field has no edges.
+fn wrap(f64 v, f64 size) : f64
+{
+    if (v < 0.0) { v + size } else if (v >= size) { v - size } else { v }
+}
+
+// How far a is from b along one axis, the short way round the field.
+fn gap(f64 a, f64 b, f64 size) : f64
+{
+    f64 d = a - b;
+    if (d > size * 0.5) { d - size } else if (d < -size * 0.5) { d + size } else { d }
+}
+
+// The distance between two places, the short way round.
+fn apart(f64 ax, f64 ay, f64 bx, f64 by) : f64
+{
+    f64 dx = gap(ax, bx, FW);
+    f64 dy = gap(ay, by, FH);
+    sqrt(dx * dx + dy * dy)
+}
+
+// The angle from `have` to `want`, in -pi .. pi.
+fn turn_to(f64 want, f64 have) : f64
+{
+    f64 d = want - have;
+    while (d > PI) { d -= 2.0 * PI; }
+    while (d < -PI) { d += 2.0 * PI; }
+    d
+}
+
+fn radius(u8 size) : f64
+{
+    if (size >= 3) { 18.0 } else if (size == 2) { 11.0 } else { 6.0 }
+}
+
+fn worth(u8 size) : u32
+{
+    if (size >= 3) { 20 } else if (size == 2) { 50 } else { 100 }
+}
+
+fn unit(ref<Rng, exclusive> r) : f64
+{
+    to_float<f64>(Rng::below(r, 10000)) / 10000.0
+}
+
+fn new_shard(ref<Rng, exclusive> r, f64 x, f64 y, f64 vx, f64 vy, u8 size) : Shard
+{
+    array<f64, RIM> rim = [0.0; RIM];
+    foreach (k in 0..RIM) { rim[k] = 0.72 + 0.35 * unit(r); }
+    Shard {
+        .x = x,
+        .y = y,
+        .vx = vx,
+        .vy = vy,
+        .angle = unit(r) * 2.0 * PI,
+        .spin = (unit(r) - 0.5) * 0.06,
+        .size = size,
+        .rim = rim,
+    }
+}
+
+fn Game::new(u64 seed) : Game
+{
+    Game {
+        .rng = Rng::new(seed),
+        .state = TITLE,
+        .tick = 0,
+        .x = FW * 0.5,
+        .y = FH * 0.5,
+        .vx = 0.0,
+        .vy = 0.0,
+        .angle = -PI / 2.0,
+        .thrusting = false,
+        .lives = 3,
+        .dead_for = 0,
+        .grace = 0,
+        .shield = 0,
+        .charge = 0,
+        .reload = 0,
+        .score = 0,
+        .best = 0,
+        .next_life = 10000,
+        .level = 0,
+        .clear_in = -1,
+        .banner = 0,
+        .over_for = 0,
+        .fire_was = false,
+        .sounds = 0,
+        .prowler = false,
+        .pr_small = false,
+        .pr_x = 0.0,
+        .pr_y = 0.0,
+        .pr_vx = 0.0,
+        .pr_vy = 0.0,
+        .pr_fire = 0,
+        .prowler_in = 0,
+        .shards = Vec::new(),
+        .shots = Vec::new(),
+        .puffs = Vec::new(),
+    }
+}
+
+// Level n: 3 + n big shards (nine at most) drifting in from the edges,
+// none of them near the ship.
+fn begin_level(ref<Game, exclusive> g, u32 n)
+{
+    g.level = n;
+    g.clear_in = -1;
+    g.banner = 100;
+    g.prowler = false;
+    g.prowler_in = 600 + narrow<i32>(Rng::below(&mut g.rng, 300));
+    Vec::clear(&mut g.shards);
+    foreach (k in 0..min(3 + n, 9))
+    {
+        f64 x = 0.0;
+        f64 y = 0.0;
+        foreach (attempt in 0..20)
+        {
+            if (Rng::below(&mut g.rng, 2) == 0)
+            {
+                x = unit(&mut g.rng) * FW;
+                y = if (Rng::below(&mut g.rng, 2) == 0) { 4.0 } else { FH - 4.0 };
+            }
+            else
+            {
+                x = if (Rng::below(&mut g.rng, 2) == 0) { 4.0 } else { FW - 4.0 };
+                y = unit(&mut g.rng) * FH;
+            }
+            if (apart(x, y, g.x, g.y) > 80.0) { break; }
+        }
+        f64 way = unit(&mut g.rng) * 2.0 * PI;
+        f64 speed = 0.3 + 0.4 * unit(&mut g.rng) + 0.03 * to_float<f64>(min(n, 10));
+        Shard s = new_shard(&mut g.rng, x, y, cos(way) * speed, sin(way) * speed, 3);
+        Vec::push(&mut g.shards, s);
+    }
+    g.sounds |= SND_LEVEL;
+}
+
+fn start(ref<Game, exclusive> g)
+{
+    g.state = PLAYING;
+    g.x = FW * 0.5;
+    g.y = FH * 0.5;
+    g.vx = 0.0;
+    g.vy = 0.0;
+    g.angle = -PI / 2.0;
+    g.lives = 3;
+    g.dead_for = 0;
+    g.grace = 90;
+    g.shield = 0;
+    g.charge = 0;
+    g.reload = 0;
+    g.score = 0;
+    g.next_life = 10000;
+    Vec::clear(&mut g.puffs);
+    Vec::clear(&mut g.shots);
+    begin_level(g, 1);
+}
+
+fn end(ref<Game, exclusive> g)
+{
+    g.state = OVER;
+    g.over_for = 0;
+    g.best = max(g.best, g.score);
+    g.sounds |= SND_OVER;
+}
+
+fn burst(ref<Game, exclusive> g, f64 x, f64 y, u32 n, u32 colour)
+{
+    foreach (i in 0..n)
+    {
+        if (Vec::len(&g.puffs) >= 400) { return; }
+        f64 vx = (unit(&mut g.rng) - 0.5) * 3.0;
+        f64 vy = (unit(&mut g.rng) - 0.5) * 3.0;
+        i32 life = 14 + narrow<i32>(Rng::below(&mut g.rng, 18));
+        Vec::push(&mut g.puffs, Puff { .x = x, .y = y, .vx = vx, .vy = vy, .life = life, .colour = colour });
+    }
+}
+
+fn add_score(ref<Game, exclusive> g, u32 n)
+{
+    g.score += n;
+    if (g.score >= g.next_life)
+    {
+        g.next_life += 10000;
+        if (g.lives < 5) { g.lives += 1; }
+    }
+}
+
+fn edge_colour(u8 size) : u32
+{
+    if (size >= 3) { 0x7FE7FF } else if (size == 2) { 0xB48CFF } else { 0xFF8AC0 }
+}
+
+// Shard i breaks: it is gone, and unless it was a small one there are
+// two of the next size where it was, flying apart a little faster.
+fn split(ref<Game, exclusive> g, usize i, bool scored)
+{
+    Shard s = Vec::swap_remove(&mut g.shards, i);
+    if (scored) { add_score(g, worth(s.size)); }
+    burst(g, s.x, s.y, 6 + 4 * widen<u32>(s.size), edge_colour(s.size));
+    g.sounds |= SND_CRACK;
+    if (s.size <= 1) { return; }
+    f64 way = atan2(s.vy, s.vx);
+    f64 speed = sqrt(s.vx * s.vx + s.vy * s.vy) * 1.3 + 0.25;
+    foreach (side in [-1.0, 1.0])
+    {
+        f64 a = way + side * (0.5 + 0.5 * unit(&mut g.rng));
+        f64 r = radius(s.size) * 0.4;
+        Shard piece = new_shard(&mut g.rng, wrap(s.x + cos(a) * r, FW), wrap(s.y + sin(a) * r, FH), cos(a) * speed,
+                                sin(a) * speed, s.size - 1);
+        Vec::push(&mut g.shards, piece);
+    }
+}
+
+fn ship_lost(ref<Game, exclusive> g)
+{
+    g.lives -= 1;
+    g.dead_for = 90;
+    g.vx = 0.0;
+    g.vy = 0.0;
+    g.sounds |= SND_HURT;
+    burst(g, g.x, g.y, 45, 0xFFB03A);
+}
+
+// Whether a new ship could appear in the middle without being hit at once.
+fn middle_clear(ref<Game, shared> g) : bool
+{
+    foreach (s in &g.shards)
+    {
+        if (apart(s.x, s.y, FW * 0.5, FH * 0.5) < 45.0 + radius(s.size)) { return false; }
+    }
+    !(g.prowler && apart(g.pr_x, g.pr_y, FW * 0.5, FH * 0.5) < 70.0)
+}
+
+fn prowler_size(ref<Game, shared> g) : f64
+{
+    if (g.pr_small) { 4.0 } else { 7.0 }
+}
+
+// The prowler for one step: across the field, weaving, firing; or, when
+// there is none, the wait for the next.
+fn prowl(ref<Game, exclusive> g)
+{
+    if (!g.prowler)
+    {
+        if (Vec::len(&g.shards) == 0) { return; }
+        g.prowler_in -= 1;
+        if (g.prowler_in > 0) { return; }
+        g.prowler_in = max(400, 900 - narrow<i32>(min(g.level, 12)) * 40) + narrow<i32>(Rng::below(&mut g.rng, 300));
+        g.prowler = true;
+        // From the third level some are the small kind, which aims.
+        g.pr_small = g.level >= 3 && Rng::below(&mut g.rng, 2) == 0;
+        bool from_left = Rng::below(&mut g.rng, 2) == 0;
+        f64 speed = if (g.pr_small) { 1.2 } else { 0.8 };
+        g.pr_x = if (from_left) { -8.0 } else { FW + 8.0 };
+        g.pr_y = 20.0 + unit(&mut g.rng) * (FH - 40.0);
+        g.pr_vx = if (from_left) { speed } else { -speed };
+        g.pr_vy = 0.0;
+        g.pr_fire = 60;
+        return;
+    }
+    g.pr_x += g.pr_vx;
+    g.pr_y = wrap(g.pr_y + g.pr_vy, FH);
+    if (g.tick % 90 == 0) { g.pr_vy = (to_float<f64>(Rng::below(&mut g.rng, 3)) - 1.0) * 0.6; }
+    if (g.pr_x < -10.0 || g.pr_x > FW + 10.0)
+    {
+        g.prowler = false;
+        return;
+    }
+    g.pr_fire -= 1;
+    if (g.pr_fire <= 0 && g.dead_for == 0)
+    {
+        g.pr_fire = if (g.pr_small) { 50 } else { 75 };
+        f64 way = unit(&mut g.rng) * 2.0 * PI;
+        if (g.pr_small)
+        {
+            f64 loose = max(0.1, 0.5 - 0.04 * to_float<f64>(g.level));
+            way = atan2(gap(g.y, g.pr_y, FH), gap(g.x, g.pr_x, FW)) + (unit(&mut g.rng) - 0.5) * 2.0 * loose;
+        }
+        Vec::push(&mut g.shots, Shot { .x = g.pr_x, .y = g.pr_y, .vx = cos(way) * 3.0, .vy = sin(way) * 3.0, .life = 70,
+                                       .foe = true });
+    }
+}
+
+// The shard that (x, y) is inside, reaching `extra` further, if any.
+fn shard_at(ref<Game, shared> g, f64 x, f64 y, f64 extra) : Option<usize>
+{
+    foreach (i in 0..Vec::len(&g.shards))
+    {
+        ref<Shard, shared> s = &g.shards[i];
+        if (apart(x, y, s.x, s.y) < radius(s.size) * 0.9 + extra) { return Some(i); }
+    }
+    None
+}
+
+// One sixtieth of a second of the game.
+fn step(ref<Game, exclusive> g, Controls c)
+{
+    g.tick += 1;
+    bool pressed = c.fire && !g.fire_was;
+    g.fire_was = c.fire;
+
+    usize p = 0;
+    while (p < Vec::len(&g.puffs))
+    {
+        Puff f = g.puffs[p];
+        f.x += f.vx;
+        f.y += f.vy;
+        f.life -= 1;
+        if (f.life <= 0) { _ = Vec::swap_remove(&mut g.puffs, p); }
+        else
+        {
+            g.puffs[p] = f;
+            p += 1;
+        }
+    }
+
+    if (g.state == TITLE)
+    {
+        if (pressed) { start(g); }
+        return;
+    }
+    if (g.state == OVER)
+    {
+        g.over_for += 1;
+        if (pressed && g.over_for > 45) { start(g); }
+        return;
+    }
+
+    if (g.banner > 0) { g.banner -= 1; }
+    if (g.grace > 0) { g.grace -= 1; }
+    if (g.shield > 0) { g.shield -= 1; }
+    if (g.charge > 0) { g.charge -= 1; }
+    if (g.reload > 0) { g.reload -= 1; }
+    g.thrusting = false;
+
+    if (g.dead_for > 0)
+    {
+        g.dead_for -= 1;
+        if (g.dead_for == 0)
+        {
+            if (g.lives <= 0)
+            {
+                end(g);
+                return;
+            }
+            // The new ship waits for a gap in the middle.
+            if (!middle_clear(g)) { g.dead_for = 1; }
+            else
+            {
+                g.x = FW * 0.5;
+                g.y = FH * 0.5;
+                g.angle = -PI / 2.0;
+                g.grace = 120;
+            }
+        }
+    }
+    else
+    {
+        if (c.left) { g.angle -= TURN; }
+        if (c.right) { g.angle += TURN; }
+        g.angle = turn_to(g.angle, 0.0);
+        if (c.thrust)
+        {
+            g.vx += cos(g.angle) * THRUST;
+            g.vy += sin(g.angle) * THRUST;
+            g.thrusting = true;
+            if (g.tick % 8 == 0) { g.sounds |= SND_THRUST; }
+        }
+        g.vx *= DRAG;
+        g.vy *= DRAG;
+        f64 speed = sqrt(g.vx * g.vx + g.vy * g.vy);
+        if (speed > TOP_SPEED)
+        {
+            g.vx *= TOP_SPEED / speed;
+            g.vy *= TOP_SPEED / speed;
+        }
+        g.x = wrap(g.x + g.vx, FW);
+        g.y = wrap(g.y + g.vy, FH);
+
+        usize mine = 0;
+        foreach (s in &g.shots)
+        {
+            if (!s.foe) { mine += 1; }
+        }
+        if (c.fire && g.reload == 0 && mine < 4)
+        {
+            f64 dx = cos(g.angle);
+            f64 dy = sin(g.angle);
+            Vec::push(&mut g.shots, Shot { .x = wrap(g.x + dx * 7.0, FW), .y = wrap(g.y + dy * 7.0, FH),
+                                           .vx = g.vx + dx * SHOT_SPEED, .vy = g.vy + dy * SHOT_SPEED, .life = SHOT_LIFE,
+                                           .foe = false });
+            g.reload = 8;
+            g.sounds |= SND_SHOT;
+        }
+        if (c.shield && g.charge == 0)
+        {
+            g.shield = SHIELD_HOLDS;
+            g.charge = SHIELD_CHARGE;
+            g.sounds |= SND_SHIELD;
+        }
+    }
+
+    foreach (i in 0..Vec::len(&g.shards))
+    {
+        Shard s = g.shards[i];
+        s.x = wrap(s.x + s.vx, FW);
+        s.y = wrap(s.y + s.vy, FH);
+        s.angle += s.spin;
+        g.shards[i] = s;
+    }
+    prowl(g);
+
+    bool open = g.dead_for == 0 && g.grace == 0 && g.shield == 0;
+    usize k = 0;
+    while (k < Vec::len(&g.shots))
+    {
+        Shot shot = g.shots[k];
+        shot.x = wrap(shot.x + shot.vx, FW);
+        shot.y = wrap(shot.y + shot.vy, FH);
+        shot.life -= 1;
+        bool spent = shot.life <= 0;
+        if (shot.foe)
+        {
+            if (g.dead_for == 0 && apart(shot.x, shot.y, g.x, g.y) < SHIP_SIZE + 1.0)
+            {
+                // A shield or a new ship's grace swallows it.
+                spent = true;
+                if (open)
+                {
+                    ship_lost(g);
+                    open = false;
+                }
+            }
+        }
+        else if (Some(i) = shard_at(g, shot.x, shot.y, 0.0))
+        {
+            split(g, i, true);
+            spent = true;
+        }
+        else if (g.prowler && apart(shot.x, shot.y, g.pr_x, g.pr_y) < prowler_size(g) + 1.0)
+        {
+            g.prowler = false;
+            add_score(g, if (g.pr_small) { 800 } else { 200 });
+            burst(g, g.pr_x, g.pr_y, 24, 0xFF8A5A);
+            g.sounds |= SND_PROWLER;
+            spent = true;
+        }
+        if (spent) { _ = Vec::swap_remove(&mut g.shots, k); }
+        else
+        {
+            g.shots[k] = shot;
+            k += 1;
+        }
+    }
+
+    if (g.dead_for == 0)
+    {
+        // Under the shield whatever touches the ship breaks, and counts;
+        // without it the ship breaks too.
+        f64 reach = if (g.shield > 0) { 9.0 } else { SHIP_SIZE };
+        if (Some(i) = shard_at(g, g.x, g.y, reach))
+        {
+            if (g.shield > 0) { split(g, i, true); }
+            else if (g.grace == 0)
+            {
+                split(g, i, false);
+                ship_lost(g);
+            }
+        }
+        if (g.prowler && g.dead_for == 0 && apart(g.x, g.y, g.pr_x, g.pr_y) < reach + prowler_size(g))
+        {
+            if (g.shield > 0 || g.grace == 0)
+            {
+                g.prowler = false;
+                burst(g, g.pr_x, g.pr_y, 24, 0xFF8A5A);
+                g.sounds |= SND_PROWLER;
+                if (g.shield > 0) { add_score(g, if (g.pr_small) { 800 } else { 200 }); }
+                else { ship_lost(g); }
+            }
+        }
+    }
+
+    if (Vec::len(&g.shards) == 0 && !g.prowler && g.dead_for == 0)
+    {
+        if (g.clear_in < 0) { g.clear_in = 90; }
+        g.clear_in -= 1;
+        if (g.clear_in == 0) { begin_level(g, g.level + 1); }
+    }
+}
+
+// A player made of rules: sit still, turn to where the nearest thing
+// will be when a shot gets there, fire when lined up, and raise the
+// shield when something is about to touch.
+fn bot(ref<Game, shared> g) : Controls
+{
+    Controls c = Controls { .left = false, .right = false, .thrust = false, .fire = false, .shield = false };
+    if (g.state != PLAYING)
+    {
+        c.fire = g.tick % 2 == 0;
+        return c;
+    }
+    if (g.dead_for > 0) { return c; }
+    f64 nearest = 10000.0;
+    f64 tx = 0.0;
+    f64 ty = 0.0;
+    f64 tvx = 0.0;
+    f64 tvy = 0.0;
+    foreach (s in &g.shards)
+    {
+        f64 d = apart(s.x, s.y, g.x, g.y) - radius(s.size);
+        if (d < nearest)
+        {
+            nearest = d;
+            tx = s.x;
+            ty = s.y;
+            tvx = s.vx;
+            tvy = s.vy;
+        }
+    }
+    if (g.prowler)
+    {
+        f64 d = apart(g.pr_x, g.pr_y, g.x, g.y) - 60.0;      // worth turning for from further off
+        if (d < nearest)
+        {
+            nearest = max(d, 20.0);
+            tx = g.pr_x;
+            ty = g.pr_y;
+            tvx = g.pr_vx;
+            tvy = g.pr_vy;
+        }
+    }
+    foreach (s in &g.shots)
+    {
+        if (s.foe && apart(s.x, s.y, g.x, g.y) < 14.0) { c.shield = true; }
+    }
+    if (nearest > 9000.0) { return c; }
+    if (nearest < 10.0) { c.shield = true; }
+    f64 dx = gap(tx, g.x, FW);
+    f64 dy = gap(ty, g.y, FH);
+    f64 flight = sqrt(dx * dx + dy * dy) / SHOT_SPEED;
+    f64 want = atan2(dy + (tvy - g.vy) * flight, dx + (tvx - g.vx) * flight);
+    f64 off = turn_to(want, g.angle);
+    c.left = off < -0.04;
+    c.right = off > 0.04;
+    c.fire = abs(off) < 0.12 && flight < to_float<f64>(SHOT_LIFE - 8);
+    c
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Canvas
+{
+    Vec<u32> px;
+}
+
+fn Canvas::new() : Canvas
+{
+    Canvas { .px = Vec::filled(LW * LH, 0xFF000000: u32) }
+}
+
+fn plot(ref<Canvas, exclusive> c, i32 x, i32 y, u32 colour)
+{
+    if (x >= 0 && y >= 0 && x < WIDE && y < HIGH)
+    {
+        c.px[narrow<usize>(y) * LW + narrow<usize>(x)] = 0xFF000000 | colour;
+    }
+}
+
+fn fill(ref<Canvas, exclusive> c, i32 x, i32 y, i32 w, i32 h, u32 colour)
+{
+    foreach (py in max(y, 0)..min(y + h, HIGH))
+    {
+        foreach (px in max(x, 0)..min(x + w, WIDE))
+        {
+            c.px[narrow<usize>(py) * LW + narrow<usize>(px)] = 0xFF000000 | colour;
+        }
+    }
+}
+
+// A letter three pixels wide and five high: five digits, one a row, each
+// the row's three pixels as a number from 0 to 7.
+fn glyph(u8 ch) : str
+{
+    match (ch)
+    {
+        b'A' : "25755", b'B' : "65656", b'C' : "34443", b'D' : "65556", b'E' : "74647",
+        b'F' : "74644", b'G' : "34553", b'H' : "55755", b'I' : "72227", b'J' : "11156",
+        b'K' : "55655", b'L' : "44447", b'M' : "57555", b'N' : "65555", b'O' : "25552",
+        b'P' : "65644", b'Q' : "25563", b'R' : "65655", b'S' : "34216", b'T' : "72222",
+        b'U' : "55557", b'V' : "55552", b'W' : "55575", b'X' : "55255", b'Y' : "55222",
+        b'Z' : "71247", b'0' : "75557", b'1' : "26227", b'2' : "61247", b'3' : "61216",
+        b'4' : "55711", b'5' : "74616", b'6' : "34757", b'7' : "71222", b'8' : "75757",
+        b'9' : "75716", b':' : "02020", b'-' : "00700", b'!' : "22202", b'.' : "00002",
+        _    : "00000",
+    }
+}
+
+fn text_width(StringView s, i32 size) : i32
+{
+    narrow<i32>(StringView::len(s)) * 4 * size - size
+}
+
+fn text(ref<Canvas, exclusive> c, i32 x, i32 y, StringView s, i32 size, u32 colour)
+{
+    slice<u8, shared> letters = StringView::as_bytes(s);
+    foreach (i in 0..slice_len(letters))
+    {
+        slice<u8, shared> rows = StringView::as_bytes(glyph(letters[i]));
+        foreach (r in 0..5: usize)
+        {
+            u8 bits = rows[r] - b'0';
+            foreach (k in 0..3: i32)
+            {
+                if (((bits >> narrow<u32>(2 - k)) & 1) == 1)
+                {
+                    fill(c, x + (narrow<i32>(i) * 4 + k) * size, y + narrow<i32>(r) * size, size, size, colour);
+                }
+            }
+        }
+    }
+}
+
+fn centred(ref<Canvas, exclusive> c, i32 y, StringView s, i32 size, u32 colour)
+{
+    text(c, (WIDE - text_width(s, size)) / 2, y, s, size, colour);
+}
+
+// A colour between a and b, t parts of 256 of the way.
+fn blend(u32 a, u32 b, u32 t) : u32
+{
+    u32 r = (((a >> 16) & 255) * (256 - t) + ((b >> 16) & 255) * t) >> 8;
+    u32 g = (((a >> 8) & 255) * (256 - t) + ((b >> 8) & 255) * t) >> 8;
+    u32 bl = ((a & 255) * (256 - t) + (b & 255) * t) >> 8;
+    (r << 16) | (g << 8) | bl
+}
+
+// A line from one pixel to another.
+fn line(ref<Canvas, exclusive> c, i32 x0, i32 y0, i32 x1, i32 y1, u32 colour)
+{
+    i32 dx = abs(x1 - x0);
+    i32 dy = -abs(y1 - y0);
+    i32 sx = if (x0 < x1) { 1 } else { -1 };
+    i32 sy = if (y0 < y1) { 1 } else { -1 };
+    i32 err = dx + dy;
+    i32 x = x0;
+    i32 y = y0;
+    while (true)
+    {
+        plot(c, x, y, colour);
+        if (x == x1 && y == y1) { break; }
+        i32 twice = 2 * err;
+        if (twice >= dy)
+        {
+            err += dy;
+            x += sx;
+        }
+        if (twice <= dx)
+        {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+// A polygon, its corners given as x then y, filled with one colour and
+// outlined in another. Each row of pixels is filled between the places
+// where the outline crosses the row's middle, taken in pairs.
+fn polygon(ref<Canvas, exclusive> c, slice<f64, shared> at, u32 inside, u32 edge)
+{
+    usize n = slice_len(at) / 2;
+    f64 top = at[1];
+    f64 bottom = at[1];
+    foreach (k in 1..n)
+    {
+        top = min(top, at[k * 2 + 1]);
+        bottom = max(bottom, at[k * 2 + 1]);
+    }
+    i32 first = max(to_int<i32>(floor(clamp(top, -1000.0, 1000.0))), 0);
+    i32 last = min(to_int<i32>(floor(clamp(bottom, -1000.0, 1000.0))), HIGH - 1);
+    foreach (y in first..last + 1)
+    {
+        f64 mid = to_float<f64>(y) + 0.5;
+        array<f64, 16> cross = [0.0; 16];
+        usize found = 0;
+        foreach (k in 0..n)
+        {
+            usize next = (k + 1) % n;
+            f64 x1 = at[k * 2];
+            f64 y1 = at[k * 2 + 1];
+            f64 x2 = at[next * 2];
+            f64 y2 = at[next * 2 + 1];
+            if (((y1 <= mid && y2 > mid) || (y2 <= mid && y1 > mid)) && found < 16)
+            {
+                f64 x = x1 + (mid - y1) * (x2 - x1) / (y2 - y1);
+                // Kept in order as they are found.
+                usize j = found;
+                while (j > 0 && cross[j - 1] > x)
+                {
+                    cross[j] = cross[j - 1];
+                    j -= 1;
+                }
+                cross[j] = x;
+                found += 1;
+            }
+        }
+        usize pair = 0;
+        while (pair + 1 < found)
+        {
+            i32 from = to_int<i32>(floor(clamp(cross[pair], -1000.0, 1000.0) + 0.5));
+            i32 to = to_int<i32>(floor(clamp(cross[pair + 1], -1000.0, 1000.0) + 0.5));
+            fill(c, from, y, to - from, 1, inside);
+            pair += 2;
+        }
+    }
+    foreach (k in 0..n)
+    {
+        usize next = (k + 1) % n;
+        line(c, to_int<i32>(floor(clamp(at[k * 2], -1000.0, 1000.0))), to_int<i32>(floor(clamp(at[k * 2 + 1], -1000.0, 1000.0))),
+             to_int<i32>(floor(clamp(at[next * 2], -1000.0, 1000.0))), to_int<i32>(floor(clamp(at[next * 2 + 1], -1000.0, 1000.0))),
+             edge);
+    }
+}
+
+fn ring(ref<Canvas, exclusive> c, f64 x, f64 y, f64 r, u32 colour)
+{
+    foreach (k in 0..48)
+    {
+        f64 a = to_float<f64>(k) * 2.0 * PI / 48.0;
+        plot(c, to_int<i32>(floor(x + cos(a) * r)), to_int<i32>(floor(y + sin(a) * r)), colour);
+    }
+}
+
+fn draw_shard(ref<Canvas, exclusive> c, ref<Shard, shared> s, f64 x, f64 y)
+{
+    array<f64, RIM * 2> at = [0.0; RIM * 2];
+    foreach (k in 0..RIM)
+    {
+        f64 a = s.angle + to_float<f64>(k) * 2.0 * PI / to_float<f64>(RIM);
+        f64 r = radius(s.size) * s.rim[k];
+        at[k * 2] = x + cos(a) * r;
+        at[k * 2 + 1] = y + sin(a) * r;
+    }
+    u32 edge = edge_colour(s.size);
+    polygon(c, &at, blend(0x0A0F24, edge, 70), edge);
+    // Two facets, from the middle to the rim, turn with it.
+    u32 facet = blend(0x0A0F24, edge, 140);
+    line(c, to_int<i32>(floor(x)), to_int<i32>(floor(y)), to_int<i32>(floor(at[0])), to_int<i32>(floor(at[1])), facet);
+    line(c, to_int<i32>(floor(x)), to_int<i32>(floor(y)), to_int<i32>(floor(at[8])), to_int<i32>(floor(at[9])), facet);
+}
+
+// The ship: a dart of four points, turned to its heading.
+fn draw_ship(ref<Canvas, exclusive> c, f64 x, f64 y, f64 angle, f64 size, bool flame)
+{
+    f64 ca = cos(angle) * size;
+    f64 sa = sin(angle) * size;
+    if (flame)
+    {
+        array<f64, 6> jet = [x - 3.0 * ca - 2.5 * -sa, y - 3.0 * sa - 2.5 * ca, x - 9.0 * ca, y - 9.0 * sa,
+                             x - 3.0 * ca + 2.5 * -sa, y - 3.0 * sa + 2.5 * ca];
+        polygon(c, &jet, 0xFFE25A, 0xFF8A3A);
+    }
+    array<f64, 8> hull = [x + 8.0 * ca, y + 8.0 * sa, x - 6.0 * ca - 5.0 * -sa, y - 6.0 * sa - 5.0 * ca, x - 3.0 * ca,
+                          y - 3.0 * sa, x - 6.0 * ca + 5.0 * -sa, y - 6.0 * sa + 5.0 * ca];
+    polygon(c, &hull, 0x24406A, 0xE8E6D0);
+}
+
+// Whether something reaching r from (x, y) shows on the screen at all.
+fn shows(f64 x, f64 y, f64 r) : bool
+{
+    x > -r && x < FW + r && y > -r && y < FH + r
+}
+
+fn draw(ref<Game, shared> g, ref<Canvas, exclusive> c)
+{
+    fill(c, 0, 0, WIDE, HIGH, 0x070A1C);
+    foreach (i in 0..90: u32)
+    {
+        i32 x = narrow<i32>(scramble(i) % narrow<u32>(WIDE));
+        i32 y = narrow<i32>(scramble(i + 500) % narrow<u32>(HIGH));
+        bool dim = (g.tick / 12 + widen<u64>(i)) % 7 == 0;
+        plot(c, x, y, if (dim) { 0x2A2F55 } else if (i % 6 == 0) { 0xC8CCEE } else { 0x5A628F });
+    }
+
+    // What lies across an edge is drawn on both sides of it.
+    foreach (s in &g.shards)
+    {
+        foreach (ox in [-FW, 0.0, FW])
+        {
+            foreach (oy in [-FH, 0.0, FH])
+            {
+                if (shows(s.x + ox, s.y + oy, radius(s.size) * 1.1)) { draw_shard(c, s, s.x + ox, s.y + oy); }
+            }
+        }
+    }
+    if (g.prowler)
+    {
+        f64 r = prowler_size(g);
+        array<f64, 8> body = [g.pr_x - r * 1.6, g.pr_y, g.pr_x, g.pr_y - r, g.pr_x + r * 1.6, g.pr_y, g.pr_x, g.pr_y + r];
+        polygon(c, &body, 0x40201A, 0xFF8A5A);
+        u32 core = if (g.tick / 6 % 2 == 0) { 0xFFE25A } else { 0xFF5A3A };
+        fill(c, to_int<i32>(floor(g.pr_x)) - 1, to_int<i32>(floor(g.pr_y)) - 1, 2, 2, core);
+    }
+    foreach (s in &g.shots)
+    {
+        fill(c, to_int<i32>(floor(s.x)), to_int<i32>(floor(s.y)), 2, 2, if (s.foe) { 0xFF8A3A } else { 0xFFFFFF });
+    }
+    foreach (f in &g.puffs)
+    {
+        plot(c, to_int<i32>(floor(f.x)), to_int<i32>(floor(f.y)), blend(0x070A1C, f.colour, narrow<u32>(min(f.life, 16)) * 16));
+    }
+    if (g.state == PLAYING && g.dead_for == 0 && (g.grace == 0 || (g.tick / 4) % 2 == 0))
+    {
+        foreach (ox in [-FW, 0.0, FW])
+        {
+            foreach (oy in [-FH, 0.0, FH])
+            {
+                if (!shows(g.x + ox, g.y + oy, 12.0)) { continue; }
+                draw_ship(c, g.x + ox, g.y + oy, g.angle, 1.0, g.thrusting && g.tick % 3 != 0);
+                if (g.shield > 0) { ring(c, g.x + ox, g.y + oy, 11.0, if (g.shield > 20 || g.tick % 4 < 2) { 0x7FE7FF } else { 0x24406A }); }
+            }
+        }
+    }
+
+    String words = String::new();
+    String::appendf(&mut words, "SCORE %d", g.score);
+    text(c, 4, 3, &words, 1, 0xE8E6D0);
+    String::clear(&mut words);
+    String::appendf(&mut words, "BEST %d", g.best);
+    text(c, WIDE - 4 - text_width(&words, 1), 3, &words, 1, 0x9AA3D8);
+    foreach (i in 0..g.lives - 1)
+    {
+        draw_ship(c, 9.0 + to_float<f64>(i) * 10.0, to_float<f64>(HIGH) - 8.0, -PI / 2.0, 0.6, false);
+    }
+    if (g.state != TITLE)
+    {
+        // The shield's charge, full when it can be raised.
+        text(c, 116, HIGH - 8, "SHIELD", 1, 0x9AA3D8);
+        fill(c, 144, HIGH - 7, 40, 3, 0x1B2440);
+        fill(c, 144, HIGH - 7, 40 * (SHIELD_CHARGE - g.charge) / SHIELD_CHARGE, 3, if (g.charge == 0) { 0x7FE7FF } else { 0x3A6A8A });
+        String::clear(&mut words);
+        String::appendf(&mut words, "LEVEL %d", g.level);
+        text(c, WIDE - 4 - text_width(&words, 1), HIGH - 8, &words, 1, 0x9AA3D8);
+    }
+
+    if (g.state == TITLE)
+    {
+        centred(c, 50, "SHARDS", 7, 0x7FE7FF);
+        if (g.tick / 30 % 2 == 0) { centred(c, 120, "PRESS SPACE", 2, 0xFFFFFF); }
+        centred(c, 166, "LEFT RIGHT TURN   UP THRUSTS", 1, 0x9AA3D8);
+        centred(c, 176, "SPACE FIRES   DOWN RAISES THE SHIELD", 1, 0x9AA3D8);
+        centred(c, 186, "P PAUSES   M MUTES", 1, 0x9AA3D8);
+    }
+    else if (g.state == OVER)
+    {
+        centred(c, 90, "GAME OVER", 4, 0xFF6E5A);
+        if (g.over_for > 45 && g.tick / 30 % 2 == 0) { centred(c, 130, "PRESS SPACE", 2, 0xFFFFFF); }
+    }
+    else if (g.banner > 0)
+    {
+        String::clear(&mut words);
+        String::appendf(&mut words, "LEVEL %d", g.level);
+        centred(c, 60, &words, 2, 0xFFFFFF);
+    }
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ------------------------------------------------------------------ sound
+
+const u32 RATE = 22050;
+
+// A note that slides from one pitch to another and dies away: a square
+// wave, or hiss whose grain follows the pitch.
+fn tone(f64 from_hz, f64 to_hz, u32 ms, f64 loud, bool hiss) : Vec<i16>
+{
+    usize n = narrow<usize>(RATE * ms / 1000);
+    Vec<i16> out = Vec::new();
+    Rng rng = Rng::new(widen<u64>(ms) * 7919);
+    f64 phase = 0.0;
+    f64 level = 1.0;
+    foreach (i in 0..n)
+    {
+        f64 t = to_float<f64>(i) / to_float<f64>(n);
+        f64 before = phase;
+        phase += (from_hz + (to_hz - from_hz) * t) / to_float<f64>(RATE);
+        if (hiss)
+        {
+            if (floor(phase * 2.0) != floor(before * 2.0)) { level = to_float<f64>(Rng::below(&mut rng, 2001)) / 1000.0 - 1.0; }
+        }
+        else
+        {
+            level = if (phase - floor(phase) < 0.5) { 1.0 } else { -1.0 };
+        }
+        Vec::push(&mut out, to_int<i16>(level * loud * (1.0 - t) * 12000.0));
+    }
+    out
+}
+
+// The sound of each bit of Game.sounds, in the order of the bits.
+fn make_sounds() : Vec<Vec<i16>>
+{
+    Vec<Vec<i16>> all = Vec::new();
+    Vec::push(&mut all, tone(1800.0, 600.0, 60, 0.5, false));       // a shot
+    Vec::push(&mut all, tone(2400.0, 500.0, 110, 0.8, true));       // a shard cracks
+    Vec::push(&mut all, tone(300.0, 40.0, 600, 1.0, true));         // the ship is lost
+    Vec::push(&mut all, tone(160.0, 120.0, 90, 0.5, true));         // thrust
+    Vec::push(&mut all, tone(300.0, 1200.0, 250, 0.6, false));      // the shield goes up
+    Vec::push(&mut all, tone(330.0, 660.0, 220, 0.6, false));       // a new level
+    Vec::push(&mut all, tone(400.0, 60.0, 900, 0.8, false));        // the end
+    Vec::push(&mut all, tone(900.0, 100.0, 300, 0.9, true));        // a prowler bursts
+    all
+}
+
+// The sound device, when there is one. A sound is queued behind whatever
+// is still playing; a small one is dropped when much is.
+resource struct Speaker
+{
+    u32 device;         // 0 when no device could be opened
+    Vec<Vec<i16>> sounds;
+    export bool muted;
+}
+
+fn Speaker::drop(ref<Speaker, exclusive> self)
+{
+    if (self.device != 0)
+    {
+        unsafe { SDL_CloseAudioDevice(self.device); }
+    }
+}
+
+fn Speaker::open() : Speaker
+{
+    // An SDL_AudioSpec, 32 bytes: the rate at 0, the format at 4, the
+    // channels at 6, the buffer's samples at 8. The rest stays zero: no
+    // callback, so SDL plays what is queued.
+    array<u8, 32> want = [0; 32];
+    want[0] = narrow_wrapping<u8>(RATE);
+    want[1] = narrow_wrapping<u8>(RATE >> 8);
+    want[4] = 0x10;         // AUDIO_S16LSB is 0x8010
+    want[5] = 0x80;
+    want[6] = 1;
+    want[9] = 2;            // 512 samples
+    u32 device = 0;
+    unsafe
+    {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0)
+        {
+            device = SDL_OpenAudioDevice(null_rawptr<u8>(), 0, reinterpret_ptr<u8>(rawptr_of(&want)), null_rawptr<u8>(), 0);
+            if (device != 0) { SDL_PauseAudioDevice(device, 0); }
+        }
+    }
+    Speaker { .device = device, .sounds = make_sounds(), .muted = false }
+}
+
+// Plays the sound of each bit set in `which`.
+fn Speaker::play(ref<Speaker, shared> s, u32 which)
+{
+    if (s.device == 0 || s.muted) { return; }
+    foreach (i in 0..SOUNDS)
+    {
+        if (((which >> narrow<u32>(i)) & 1) == 0) { continue; }
+        ref<Vec<i16>, shared> sound = &s.sounds[i];
+        unsafe
+        {
+            // Over a tenth of a second waiting: only the long sounds go in.
+            if (SDL_GetQueuedAudioSize(s.device) > RATE * 2 / 10 && Vec::len(sound) < 5000) { continue; }
+            SDL_QueueAudio(s.device, reinterpret_ptr<u8>(rawptr_of(&sound[0])), narrow<u32>(Vec::len(sound) * 2));
+        }
+    }
+}
+
+// ----------------------------------------------------------------- window
+
+// The window and what is drawn in it: C's objects, destroyed in the
+// reverse of the order they were made when the Screen goes.
+resource struct Screen
+{
+    rawptr<u8> window;
+    rawptr<u8> renderer;
+    rawptr<u8> texture;
+}
+
+fn Screen::drop(ref<Screen, exclusive> self)
+{
+    unsafe
+    {
+        SDL_DestroyTexture(self.texture);
+        SDL_DestroyRenderer(self.renderer);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+fn Screen::open() : Result<Screen, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        // Stretch the picture in sharp squares, not smoothly.
+        SDL_SetHint(str_ptr("SDL_RENDER_SCALE_QUALITY"), str_ptr("0"));
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Shards"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIDE * ZOOM,
+                                             HIGH * ZOOM, 0);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
+        if (is_null(renderer)) { renderer = SDL_CreateRenderer(window, -1, 0); }
+        if (is_null(renderer))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, WIDE, HIGH);
+        if (is_null(texture))
+        {
+            String e = sdl_error();
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        Ok(Screen { .window = window, .renderer = renderer, .texture = texture })
+    }
+}
+
+// Puts the picture in the window. SDL copies the pixels before it
+// returns, so nothing of ours is kept.
+fn Screen::show(ref<Screen, shared> s, ref<Canvas, shared> c)
+{
+    unsafe
+    {
+        SDL_UpdateTexture(s.texture, null_rawptr<u8>(), reinterpret_ptr<u8>(rawptr_of(&c.px[0])), WIDE * 4);
+        SDL_RenderClear(s.renderer);
+        SDL_RenderCopy(s.renderer, s.texture, null_rawptr<u8>(), null_rawptr<u8>());
+        SDL_RenderPresent(s.renderer);
+    }
+}
+
+enum Input
+{
+    Leave,
+    Down(i32),
+    Up(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four, and for a
+// key its code at byte 20 (SDL_KeyboardEvent.keysym.sym).
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN) { return Input::Down(read_le<i32>(e, 20)); }
+    if (kind == SDL_KEYUP) { return Input::Up(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+// Which controls a key holds down.
+fn set_key(ref<Controls, exclusive> k, i32 key, bool held)
+{
+    if (key == KEY_LEFT || key == KEY_A) { k.left = held; }
+    else if (key == KEY_RIGHT || key == KEY_D) { k.right = held; }
+    else if (key == KEY_UP || key == KEY_W) { k.thrust = held; }
+    else if (key == KEY_SPACE) { k.fire = held; }
+    else if (key == KEY_DOWN || key == KEY_S) { k.shield = held; }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    bool demo = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0)) { demo = word == "demo"; }
+    }
+    usize first = if (demo) { 1 } else { 0 };
+    u64 seed = arg_number(first, os_random_u64());
+    u64 steps_wanted = if (demo) { arg_number(2, 0) } else { 0 };
+    Option<String> save_to = None;
+    if (demo && arg_count() > 3)
+    {
+        if (Ok(path) = arg(3)) { save_to = Some(path); }
+    }
+
+    Screen screen = match (Screen::open())
+    {
+        Ok(s) : s,
+        Err(e) : {
+            eprintf("shards: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Speaker speaker = Speaker::open();
+    Game game = Game::new(seed);
+    Canvas canvas = Canvas::new();
+    Controls keys = Controls { .left = false, .right = false, .thrust = false, .fire = false, .shield = false };
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 owed = 0;
+
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave   : { leaving = true; },
+                Input::Down(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_M) { speaker.muted = !speaker.muted; }
+                    else { set_key(&mut keys, key, true); }
+                },
+                Input::Up(key) : { set_key(&mut keys, key, false); },
+                Input::Other   : {},
+            }
+        }
+
+        u64 now = monotonic_ns();
+        owed += now - last;
+        last = now;
+        // With a count of steps the bot plays one a frame, as fast as
+        // frames come; otherwise the clock says how many are due.
+        u64 due = if (steps_wanted > 0) { 1 } else { min(owed / STEP_NS, 5) };
+        if (steps_wanted > 0 || owed > STEP_NS * 10) { owed = 0; }
+        else { owed -= due * STEP_NS; }
+        if (paused) { due = 0; }
+        foreach (i in 0..due)
+        {
+            Controls c = if (demo) { bot(&game) } else { keys };
+            step(&mut game, c);
+        }
+        Speaker::play(&speaker, game.sounds);
+        game.sounds = 0;
+        if (steps_wanted > 0 && game.tick >= steps_wanted) { leaving = true; }
+
+        draw(&game, &mut canvas);
+        if (paused) { centred(&mut canvas, 80, "PAUSED", 3, 0xFFFFFF); }
+        Screen::show(&screen, &canvas);
+        if (due == 0) { sleep_ms(1); }
+    }
+
+    if (Some(path) = save_to)
+    {
+        if (Err(e) = save(&path, &canvas.px, LW))
+        {
+            eprintf("shards: %s: %s\n", &path, FileError::text(&e));
+            exit(1);
+        }
+    }
+    if (demo && steps_wanted > 0)
+    {
+        printf("seed %d: %d steps, level %d, score %d, best %d, lives %d\n", seed, game.tick, game.level, game.score,
+               game.best, game.lives);
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+fn idle() : Controls
+{
+    Controls { .left = false, .right = false, .thrust = false, .fire = false, .shield = false }
+}
+
+// A game in play with an empty field, the ship still in the middle and
+// able to be hurt.
+fn empty_field(u64 seed) : Game
+{
+    Game g = Game::new(seed);
+    start(&mut g);
+    Vec::clear(&mut g.shards);
+    g.grace = 0;
+    g.banner = 0;
+    g.prowler_in = 1000000;
+    g
+}
+
+fn still_shard(ref<Game, exclusive> g, f64 x, f64 y, u8 size) : Shard
+{
+    Shard s = new_shard(&mut g.rng, x, y, 0.0, 0.0, size);
+    s.spin = 0.0;
+    s
+}
+
+unittest "the field wraps, and distance is the short way round"
+{
+    assert(wrap(-1.0, FW) == 319.0 && wrap(320.0, FW) == 0.0 && wrap(5.0, FW) == 5.0);
+    assert(gap(10.0, 310.0, FW) == 20.0 && gap(310.0, 10.0, FW) == -20.0 && gap(100.0, 90.0, FW) == 10.0);
+    // (5, 5) and (315, 235) are 10 apart each way across the corner.
+    assert(abs(apart(5.0, 5.0, 315.0, 235.0) - sqrt(200.0)) < 1.0e-12);
+    assert(abs(turn_to(-3.0, 3.0) - (2.0 * PI - 6.0)) < 1.0e-12);
+    assert(turn_to(0.5, 0.2) == 0.3);
+}
+
+unittest "thrust pushes along the heading, the ship coasts, and speed has a top"
+{
+    Game g = empty_field(1);
+    // One small shard far off the ship's line keeps the level from ending.
+    Vec::push(&mut g.shards, still_shard(&mut g, 20.0, 20.0, 1));
+    Controls up = idle();
+    up.thrust = true;
+    // Heading is straight up: one step of thrust, then drag.
+    step(&mut g, up);
+    assert(abs(g.vx) < 1.0e-12 && abs(g.vy + THRUST * DRAG) < 1.0e-12);
+    assert(g.thrusting);
+    foreach (i in 0..600) { step(&mut g, up); }
+    f64 speed = sqrt(g.vx * g.vx + g.vy * g.vy);
+    // Thrust and drag balance at 0.06 * 0.995 / 0.005 = 11.94, so the top speed is what holds it.
+    assert(abs(speed - TOP_SPEED) < 1.0e-9, "speed %f", speed);
+    assert(g.x >= 0.0 && g.x < FW && g.y >= 0.0 && g.y < FH);
+    // Hands off: it keeps going, slower by the drag each step.
+    step(&mut g, idle());
+    f64 after = sqrt(g.vx * g.vx + g.vy * g.vy);
+    assert(abs(after - TOP_SPEED * DRAG) < 1.0e-9 && !g.thrusting);
+    // A quarter turn right takes pi/2 / 0.075 = 20.9 steps.
+    Game h = empty_field(1);
+    Controls right = idle();
+    right.right = true;
+    foreach (i in 0..21) { step(&mut h, right); }
+    assert(abs(h.angle - (-PI / 2.0 + 21.0 * TURN)) < 1.0e-9 && abs(h.angle) < 0.01);
+}
+
+unittest "a level opens with big shards away from the ship"
+{
+    foreach (seed in 1..20: u64)
+    {
+        Game g = Game::new(seed);
+        start(&mut g);
+        assert(Vec::len(&g.shards) == 4 && g.level == 1 && g.lives == 3);
+        foreach (s in &g.shards)
+        {
+            assert(s.size == 3 && apart(s.x, s.y, g.x, g.y) > 80.0);
+            foreach (k in 0..RIM) { assert(s.rim[k] >= 0.72 && s.rim[k] <= 1.07); }
+        }
+    }
+    Game late = Game::new(1);
+    start(&mut late);
+    begin_level(&mut late, 30);
+    assert(Vec::len(&late.shards) == 9);
+}
+
+unittest "a big shard is seven pieces and 520 points in all"
+{
+    Game g = empty_field(2);
+    Vec::push(&mut g.shards, still_shard(&mut g, 60.0, 60.0, 3));
+    split(&mut g, 0, true);
+    assert(Vec::len(&g.shards) == 2 && g.score == 20);
+    foreach (s in &g.shards) { assert(s.size == 2 && apart(s.x, s.y, 60.0, 60.0) < 18.0); }
+    usize broken = 1;
+    while (Vec::len(&g.shards) > 0)
+    {
+        split(&mut g, 0, true);
+        broken += 1;
+        assert(broken <= 7);
+    }
+    // 1 big, 2 middling, 4 small: 20 + 2 * 50 + 4 * 100.
+    assert(broken == 7 && g.score == 520);
+}
+
+unittest "a shot flies from the nose, breaks what it meets and dies with it"
+{
+    Game g = empty_field(3);
+    // Straight up from the ship, 60 away.
+    Vec::push(&mut g.shards, still_shard(&mut g, g.x, g.y - 60.0, 3));
+    Controls fire = idle();
+    fire.fire = true;
+    step(&mut g, fire);
+    assert(Vec::len(&g.shots) == 1 && !g.shots[0].foe && (g.sounds & SND_SHOT) != 0);
+    assert(abs(g.shots[0].x - g.x) < 1.0e-9 && abs(g.shots[0].vy + SHOT_SPEED) < 1.0e-9);
+    u64 steps = 0;
+    while (Vec::len(&g.shots) > 0)
+    {
+        step(&mut g, idle());
+        steps += 1;
+    }
+    // From 7 out, at 5 a step, to the rim 60 - 18 * 0.9 = 43.8 away.
+    assert(steps >= 6 && steps <= 8, "%d steps", steps);
+    assert(Vec::len(&g.shards) == 2 && g.score == 20 && g.lives == 3);
+    // A shot at nothing lasts its 45 steps and crosses the top edge on the way.
+    Game h = empty_field(3);
+    step(&mut h, fire);
+    bool crossed = false;
+    u64 lasted = 0;
+    while (Vec::len(&h.shots) > 0)
+    {
+        if (h.shots[0].y > h.y) { crossed = true; }
+        step(&mut h, idle());
+        lasted += 1;
+    }
+    assert(lasted == 44 && crossed, "lasted %d", lasted);
+    // Holding fire: four in the air at most.
+    Game k = empty_field(3);
+    foreach (i in 0..200)
+    {
+        step(&mut k, fire);
+        assert(Vec::len(&k.shots) <= 4);
+    }
+}
+
+unittest "a shard takes the ship, unless the shield is up, and then it takes the shard"
+{
+    Game g = empty_field(4);
+    Vec::push(&mut g.shards, still_shard(&mut g, g.x + 12.0, g.y, 3));
+    step(&mut g, idle());
+    assert(g.lives == 2 && g.dead_for > 0 && g.score == 0 && Vec::len(&g.shards) == 2);
+
+    Game h = empty_field(4);
+    Vec::push(&mut h.shards, still_shard(&mut h, h.x + 12.0, h.y, 3));
+    Controls raise = idle();
+    raise.shield = true;
+    step(&mut h, raise);
+    assert(h.lives == 3 && h.shield == SHIELD_HOLDS && h.charge == SHIELD_CHARGE && h.score == 20);
+    // It holds for 70 steps and cannot be raised again for 600.
+    Vec::clear(&mut h.shards);
+    foreach (i in 0..SHIELD_HOLDS)
+    {
+        assert(h.shield > 0);
+        step(&mut h, raise);
+    }
+    assert(h.shield == 0 && h.charge == SHIELD_CHARGE - SHIELD_HOLDS);
+    foreach (i in 0..SHIELD_CHARGE - SHIELD_HOLDS - 1) { step(&mut h, raise); }
+    assert(h.shield == 0 && h.charge == 1);
+    step(&mut h, raise);
+    step(&mut h, raise);
+    assert(h.shield > 0);
+}
+
+unittest "three ships lost is the game, and a new ship waits for room"
+{
+    Game g = empty_field(5);
+    foreach (life in 0..3: i32)
+    {
+        assert(g.lives == 3 - life && g.state == PLAYING);
+        Vec::clear(&mut g.shards);
+        g.grace = 0;
+        Vec::push(&mut g.shots, Shot { .x = g.x + 3.0, .y = g.y, .vx = -1.0, .vy = 0.0, .life = 20, .foe = true });
+        step(&mut g, idle());
+        assert(g.lives == 2 - life);
+        if (life < 2)
+        {
+            // A small shard parked in the middle keeps the new ship out.
+            Vec::push(&mut g.shards, still_shard(&mut g, FW * 0.5 + 20.0, FH * 0.5, 1));
+            foreach (i in 0..300) { step(&mut g, idle()); }
+            assert(g.dead_for > 0);
+            Vec::clear(&mut g.shards);
+            g.clear_in = -1;
+            step(&mut g, idle());
+            assert(g.dead_for == 0 && g.grace > 0 && g.x == FW * 0.5);
+        }
+        else
+        {
+            foreach (i in 0..100) { step(&mut g, idle()); }
+        }
+    }
+    assert(g.state == OVER && g.lives == 0);
+}
+
+unittest "a prowler crosses, fires, and is worth 200 or 800"
+{
+    Game g = empty_field(6);
+    Vec::push(&mut g.shards, still_shard(&mut g, 20.0, 20.0, 1));
+    g.prowler_in = 1;
+    step(&mut g, idle());
+    assert(g.prowler && !g.pr_small && (g.pr_x < 0.0 || g.pr_x > FW));
+    bool fired = false;
+    u64 steps = 0;
+    while (g.prowler)
+    {
+        g.grace = 100;      // keep the ship out of it
+        step(&mut g, idle());
+        foreach (s in &g.shots)
+        {
+            if (s.foe) { fired = true; }
+        }
+        steps += 1;
+        assert(steps < 1000);
+    }
+    // 336 pixels at 0.8 a step.
+    assert(fired && steps >= 415 && steps <= 425, "%d steps", steps);
+    g.prowler = true;
+    g.pr_small = true;
+    g.pr_x = g.x;
+    g.pr_y = g.y - 30.0;
+    g.pr_vx = 0.0;
+    g.pr_vy = 0.0;
+    g.pr_fire = 1000;
+    Vec::clear(&mut g.shots);
+    Controls fire = idle();
+    fire.fire = true;
+    g.reload = 0;
+    step(&mut g, fire);
+    foreach (i in 0..10)
+    {
+        g.pr_vy = 0.0;
+        step(&mut g, idle());
+    }
+    assert(!g.prowler && g.score == 800);
+}
+
+unittest "an empty field brings the next level"
+{
+    Game g = empty_field(7);
+    foreach (i in 0..89) { step(&mut g, idle()); }
+    assert(g.level == 1 && Vec::len(&g.shards) == 0);
+    step(&mut g, idle());
+    assert(g.level == 2 && Vec::len(&g.shards) == 5 && (g.sounds & SND_LEVEL) != 0);
+}
+
+unittest "the same seed is the same game, and the bot holds its own"
+{
+    Game a = Game::new(8);
+    Game b = Game::new(8);
+    Game other = Game::new(9);
+    bool differed = false;
+    foreach (i in 0..8000)
+    {
+        step(&mut a, bot(&a));
+        step(&mut b, bot(&b));
+        step(&mut other, bot(&other));
+        assert(a.score == b.score && a.angle == b.angle && a.lives == b.lives && Vec::len(&a.shards) == Vec::len(&b.shards));
+        if (a.score != other.score) { differed = true; }
+        // What must hold whatever happens.
+        assert(a.x >= 0.0 && a.x < FW && a.y >= 0.0 && a.y < FH && a.lives >= 0 && a.lives <= 5);
+        assert(a.angle >= -PI && a.angle <= PI);
+        // Nine big shards are 36 small ones at most.
+        assert(Vec::len(&a.shards) <= 36 && Vec::len(&a.shots) <= 12 && Vec::len(&a.puffs) <= 400);
+        foreach (s in &a.shards) { assert(s.x >= 0.0 && s.x < FW && s.y >= 0.0 && s.y < FH); }
+    }
+    assert(differed);
+    assert(max(a.best, a.score) >= 3000, "the bot scored %d", max(a.best, a.score));
+}
+
+unittest "a polygon is filled inside its outline and cut at the screen's edge"
+{
+    Canvas c = Canvas::new();
+    polygon(&mut c, &[10.0, 10.0, 20.0, 10.0, 20.0, 20.0, 10.0, 20.0], 0x111111, 0x222222);
+    usize inside = 0;
+    usize edge = 0;
+    foreach (y in 0..HIGH)
+    {
+        foreach (x in 0..WIDE)
+        {
+            u32 p = c.px[narrow<usize>(y) * LW + narrow<usize>(x)];
+            if (p == 0xFF111111)
+            {
+                inside += 1;
+                assert(x > 10 && x < 20 && y > 10 && y < 20);
+            }
+            if (p == 0xFF222222)
+            {
+                edge += 1;
+                assert(x == 10 || x == 20 || y == 10 || y == 20);
+            }
+        }
+    }
+    // An 11 by 11 square of pixels: 40 round the outside, 81 within.
+    assert(inside == 81 && edge == 40, "%d inside, %d on the edge", inside, edge);
+    // A triangle of base 20 and height 20 covers about 200.
+    Canvas t = Canvas::new();
+    polygon(&mut t, &[100.0, 100.0, 120.0, 120.0, 100.0, 120.0], 0x333333, 0x333333);
+    usize area = 0;
+    foreach (p in &t.px)
+    {
+        if (*p == 0xFF333333) { area += 1; }
+    }
+    assert(area >= 200 && area <= 232, "area %d", area);
+    // Off every edge, and far off: cut, not a fault.
+    polygon(&mut t, &[-50.0, -50.0, 400.0, 100.0, 100.0, 500.0], 0x444444, 0x555555);
+    polygon(&mut t, &[1.0e9, 1.0e9, -1.0e9, 5.0, 3.0, -1.0e9], 0x444444, 0x555555);
+    line(&mut t, -10, -10, 330, 250, 0x666666);
+    ring(&mut t, 0.0, 0.0, 11.0, 0x777777);
+}
+
+unittest "letters are three by five, and every screen draws whole"
+{
+    assert(glyph(b'T') == "72222");
+    assert(text_width("SHARDS", 7) == 6 * 28 - 7);
+    Canvas c = Canvas::new();
+    Game g = Game::new(9);
+    draw(&g, &mut c);
+    start(&mut g);
+    foreach (i in 0..900) { step(&mut g, bot(&g)); }
+    g.shield = 30;
+    g.prowler = true;
+    g.pr_x = 2.0;
+    g.pr_y = 2.0;
+    g.x = 1.0;
+    g.y = 239.0;
+    draw(&g, &mut c);
+    end(&mut g);
+    draw(&g, &mut c);
+    foreach (p in &c.px) { assert((*p >> 24) == 0xFF); }
+}
+
+unittest "a key event's bytes are read where SDL2 puts them"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 1;           // SDL_QUIT, 0x100
+    assert(match (decode(&e)) { Input::Leave : true, _ : false });
+    e[1] = 3;           // SDL_KEYDOWN, 0x300; the down arrow is 0x40000051
+    e[20] = 0x51;
+    e[23] = 0x40;
+    assert(match (decode(&e)) { Input::Down(k) : k == KEY_DOWN, _ : false });
+    e[0] = 1;           // SDL_KEYUP, 0x301
+    assert(match (decode(&e)) { Input::Up(k) : k == KEY_DOWN, _ : false });
+    Controls k = idle();
+    set_key(&mut k, KEY_DOWN, true);
+    set_key(&mut k, KEY_W, true);
+    set_key(&mut k, KEY_SPACE, true);
+    set_key(&mut k, KEY_LEFT, true);
+    assert(k.shield && k.thrust && k.fire && k.left && !k.right);
+    set_key(&mut k, KEY_S, false);
+    set_key(&mut k, KEY_UP, false);
+    assert(!k.shield && !k.thrust && k.fire);
+}
+
+unittest "a sound is as long as asked and no louder"
+{
+    Vec<i16> t = tone(440.0, 440.0, 100, 0.5, false);
+    assert(Vec::len(&t) == 2205);
+    // A square wave at 440 Hz crosses zero 88 times in a tenth of a second.
+    usize crossings = 0;
+    foreach (i in 1..Vec::len(&t))
+    {
+        assert(t[i] <= 6000 && t[i] >= -6000);
+        if ((t[i] < 0) != (t[i - 1] < 0)) { crossings += 1; }
+    }
+    assert(crossings >= 86 && crossings <= 88, "%d crossings", crossings);
+    assert(t[0] == 6000 && abs(t[2204]) < 10);
+    Vec<Vec<i16>> all = make_sounds();
+    assert(Vec::len(&all) == SOUNDS);
+    foreach (s in &all) { assert(Vec::len(s) > 0); }
+}

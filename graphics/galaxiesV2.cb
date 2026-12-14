@@ -1,0 +1,2221 @@
+// galaxiesV2.cb -- galaxies.cb again, with the graphics card doing the
+// work. Two spiral galaxies of 750,000 stars fall together, are drawn
+// out into bridges and tails, part, fall back and merge, in an SDL2
+// window drawn by OpenGL. Nothing to do but watch.
+//
+// The simulation is the one galaxies.cb has (Toomre and Toomre's method
+// of 1972: each galaxy a heavy centre with stars in orbit, the centres
+// pulling on each other and on every star, a star pulling on nothing).
+// What is new is where the sums are done:
+//
+//   on the processor, in CobaltC   the two centres' path (a dozen
+//                                  numbers a step), the stars' first
+//                                  places, the camera, the words
+//   on the card, in shaders        every star moved each step; every
+//                                  star's light added to the picture;
+//                                  the glow; the curve that turns
+//                                  light into brightness
+//
+// A shader is a small program in OpenGL's own language (GLSL) that the
+// card runs once for every star or every pixel, many at a time. Nine
+// are written out below as text and handed to the card's driver, which
+// compiles them when the program starts. The stars never come back to
+// the processor: they live in the card's memory, and each step the card
+// reads them from one buffer and writes them, moved, to another
+// ("transform feedback").
+//
+// The card's floats are of 32 bits, where galaxies.cb's are of 64.
+// `./galaxiesV2 check` moves the same stars both ways and says how far
+// apart they come to be.
+//
+//     cobc -o galaxiesV2 galaxiesV2.cb   (needs SDL2's and OpenGL's libraries,
+//                                         and a card with OpenGL 3.3)
+//     ./galaxiesV2                 watch
+//     ./galaxiesV2 7               the encounter that seed 7 gives
+//     ./galaxiesV2 7 900 a.ppm     seed 7 for 900 frames with no window
+//                                  shown, and save the picture
+//     ./galaxiesV2 stars 2000000   with so many stars, not 750,000 (any of
+//                                  the lines above may follow the number)
+//     ./galaxiesV2 tell 7          no card: what happens, in lines
+//     ./galaxiesV2 check           the card's work checked against the
+//                                  processor's, and timed
+//
+//     space              the next pair
+//     p                  pause
+//     esc, q             leave
+
+import std;
+
+// The libraries, by the paths Debian and Ubuntu give them. libGL here
+// is the dispatcher (libglvnd) that passes each call to the driver of
+// whichever card is in use.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+extern "/usr/lib/x86_64-linux-gnu/libGL.so.1";
+
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_GL_SetAttribute(i32 which, i32 value) : i32;
+unsafe extern fn SDL_GL_CreateContext(rawptr<u8> window) : rawptr<u8>;
+unsafe extern fn SDL_GL_DeleteContext(rawptr<u8> context);
+unsafe extern fn SDL_GL_SetSwapInterval(i32 interval) : i32;
+unsafe extern fn SDL_GL_SwapWindow(rawptr<u8> window);
+
+// OpenGL. Names of things on the card (shaders, buffers, textures) are
+// small numbers the card gives out.
+unsafe extern fn glGetError() : u32;
+unsafe extern fn glGetString(u32 which) : rawptr<u8>;
+unsafe extern fn glCreateShader(u32 kind) : u32;
+unsafe extern fn glShaderSource(u32 shader, i32 count, rawptr<rawptr<u8>> texts, rawptr<i32> lengths);
+unsafe extern fn glCompileShader(u32 shader);
+unsafe extern fn glGetShaderiv(u32 shader, u32 which, rawptr<i32> out);
+unsafe extern fn glGetShaderInfoLog(u32 shader, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glCreateProgram() : u32;
+unsafe extern fn glAttachShader(u32 program, u32 shader);
+unsafe extern fn glTransformFeedbackVaryings(u32 program, i32 count, rawptr<rawptr<u8>> names, u32 mode);
+unsafe extern fn glLinkProgram(u32 program);
+unsafe extern fn glGetProgramiv(u32 program, u32 which, rawptr<i32> out);
+unsafe extern fn glGetProgramInfoLog(u32 program, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glUseProgram(u32 program);
+unsafe extern fn glGetUniformLocation(u32 program, rawptr<u8> name) : i32;
+unsafe extern fn glUniform1i(i32 at, i32 x);
+unsafe extern fn glUniform4f(i32 at, f32 x, f32 y, f32 z, f32 w);
+unsafe extern fn glGenBuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glBindBuffer(u32 target, u32 buffer);
+unsafe extern fn glBufferData(u32 target, i64 bytes, rawptr<u8> data, u32 usage);
+unsafe extern fn glGetBufferSubData(u32 target, i64 from, i64 bytes, rawptr<u8> out);
+unsafe extern fn glBindBufferBase(u32 target, u32 index, u32 buffer);
+unsafe extern fn glGenVertexArrays(i32 n, rawptr<u32> out);
+unsafe extern fn glBindVertexArray(u32 list);
+unsafe extern fn glEnableVertexAttribArray(u32 index);
+unsafe extern fn glVertexAttribPointer(u32 index, i32 size, u32 kind, u8 normalised, i32 stride, rawptr<u8> offset);
+unsafe extern fn glBeginTransformFeedback(u32 mode);
+unsafe extern fn glEndTransformFeedback();
+unsafe extern fn glDrawArrays(u32 mode, i32 first, i32 count);
+unsafe extern fn glEnable(u32 what);
+unsafe extern fn glDisable(u32 what);
+unsafe extern fn glBlendFunc(u32 source, u32 target);
+unsafe extern fn glGenTextures(i32 n, rawptr<u32> out);
+unsafe extern fn glBindTexture(u32 target, u32 texture);
+unsafe extern fn glActiveTexture(u32 unit);
+unsafe extern fn glTexImage2D(u32 target, i32 level, i32 inner, i32 w, i32 h, i32 border, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexSubImage2D(u32 target, i32 level, i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexParameteri(u32 target, u32 which, i32 value);
+unsafe extern fn glGenFramebuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glBindFramebuffer(u32 target, u32 framebuffer);
+unsafe extern fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+unsafe extern fn glCheckFramebufferStatus(u32 target) : u32;
+unsafe extern fn glBlitFramebuffer(i32 x0, i32 y0, i32 x1, i32 y1, i32 u0, i32 v0, i32 u1, i32 v1, u32 mask, u32 filter);
+unsafe extern fn glViewport(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glClearColor(f32 r, f32 g, f32 b, f32 a);
+unsafe extern fn glClear(u32 mask);
+unsafe extern fn glReadPixels(i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> out);
+unsafe extern fn glFinish();
+
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_WINDOW_OPENGL = 2;
+const u32 SDL_WINDOW_HIDDEN = 8;
+const i32 SDL_GL_DOUBLEBUFFER = 5;
+const i32 SDL_GL_CONTEXT_MAJOR_VERSION = 17;
+const i32 SDL_GL_CONTEXT_MINOR_VERSION = 18;
+const i32 SDL_GL_CONTEXT_PROFILE_MASK = 21;
+const i32 SDL_GL_CONTEXT_PROFILE_CORE = 1;
+
+const u32 GL_POINTS = 0;
+const u32 GL_TRIANGLES = 4;
+const u32 GL_ONE = 1;
+const u32 GL_BLEND = 0x0BE2;
+const u32 GL_TEXTURE_2D = 0x0DE1;
+const u32 GL_UNSIGNED_BYTE = 0x1401;
+const u32 GL_FLOAT = 0x1406;
+const u32 GL_RGBA = 0x1908;
+const u32 GL_RENDERER = 0x1F01;
+const u32 GL_VERSION = 0x1F02;
+const u32 GL_NEAREST = 0x2600;
+const u32 GL_LINEAR = 0x2601;
+const u32 GL_TEXTURE_MAG_FILTER = 0x2800;
+const u32 GL_TEXTURE_MIN_FILTER = 0x2801;
+const u32 GL_TEXTURE_WRAP_S = 0x2802;
+const u32 GL_TEXTURE_WRAP_T = 0x2803;
+const u32 GL_COLOR_BUFFER_BIT = 0x4000;
+const u32 GL_RGBA8 = 0x8058;
+const u32 GL_BGRA = 0x80E1;
+const u32 GL_CLAMP_TO_EDGE = 0x812F;
+const u32 GL_TEXTURE0 = 0x84C0;
+const u32 GL_PROGRAM_POINT_SIZE = 0x8642;
+const u32 GL_RGBA16F = 0x881A;
+const u32 GL_STATIC_DRAW = 0x88E4;
+const u32 GL_DYNAMIC_COPY = 0x88EA;
+const u32 GL_ARRAY_BUFFER = 0x8892;
+const u32 GL_FRAGMENT_SHADER = 0x8B30;
+const u32 GL_VERTEX_SHADER = 0x8B31;
+const u32 GL_COMPILE_STATUS = 0x8B81;
+const u32 GL_LINK_STATUS = 0x8B82;
+const u32 GL_RASTERIZER_DISCARD = 0x8C89;
+const u32 GL_SEPARATE_ATTRIBS = 0x8C8D;
+const u32 GL_TRANSFORM_FEEDBACK_BUFFER = 0x8C8E;
+const u32 GL_READ_FRAMEBUFFER = 0x8CA8;
+const u32 GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const u32 GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const u32 GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const u32 GL_FRAMEBUFFER = 0x8D40;
+
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_KEYUP = 0x301;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+// SDL's code for a key that types a character is the character.
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_A = 97;
+const i32 KEY_D = 100;
+const i32 KEY_M = 109;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+const i32 KEY_RIGHT = 0x4000004F;
+const i32 KEY_LEFT = 0x40000050;
+const i32 KEY_UP = 0x40000052;
+
+// The picture; the window is twice the size, and SDL smooths the
+// stretch.
+const usize LW = 640;
+const usize LH = 400;
+const i32 WIDE = 640;
+const i32 HIGH = 400;
+const i32 ZOOM = 2;
+
+const f64 PI = 3.141592653589793;
+const usize STARS = 750000;
+const usize TELL_STARS = 120000;  // for `tell`, which moves them on the processor
+const f64 DT = 0.02;            // one step, in the simulation's time
+const f64 MYR = 47.0;           // million years to one of its time units
+const f64 HALO = 0.2;           // how spread out a centre's pull on a star is
+const f64 APART = 8.0;          // how far apart the two begin
+const u64 STEP_NS = 16666667;   // sixty steps a second
+
+struct Rng
+{
+    u64 s;
+}
+
+fn Rng::new(u64 seed) : Rng
+{
+    // Any state but zero will do, and no two seeds give the same one.
+    u64 s = seed ^ 0x9E3779B97F4A7C15;
+    Rng { .s = if (s == 0) { 1 } else { s } }
+}
+
+fn Rng::next(ref<Rng, exclusive> r) : u64
+{
+    u64 x = r.s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    r.s = x;
+    x
+}
+
+fn Rng::below(ref<Rng, exclusive> r, u32 n) : u32
+{
+    narrow<u32>((Rng::next(r) >> 16) % widen<u64>(n))
+}
+
+// A scrambling of n, the same every time: where the stars and the lumps
+// of the rocks are.
+fn scramble(u32 n) : u32
+{
+    u32 x = n;
+    x ^= x >> 16;
+    x = wrapping_mul(x, 0x7FEB352D: u32);
+    x ^= x >> 15;
+    x = wrapping_mul(x, 0x846CA68B: u32);
+    x ^ (x >> 16)
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Canvas
+{
+    Vec<u32> px;
+}
+
+fn Canvas::new() : Canvas
+{
+    Canvas { .px = Vec::filled(LW * LH, 0xFF000000: u32) }
+}
+
+fn plot(ref<Canvas, exclusive> c, i32 x, i32 y, u32 colour)
+{
+    if (x >= 0 && y >= 0 && x < WIDE && y < HIGH)
+    {
+        c.px[narrow<usize>(y) * LW + narrow<usize>(x)] = 0xFF000000 | colour;
+    }
+}
+
+fn fill(ref<Canvas, exclusive> c, i32 x, i32 y, i32 w, i32 h, u32 colour)
+{
+    foreach (py in max(y, 0)..min(y + h, HIGH))
+    {
+        foreach (px in max(x, 0)..min(x + w, WIDE))
+        {
+            c.px[narrow<usize>(py) * LW + narrow<usize>(px)] = 0xFF000000 | colour;
+        }
+    }
+}
+
+// A letter three pixels wide and five high: five digits, one a row, each
+// the row's three pixels as a number from 0 to 7.
+fn glyph(u8 ch) : str
+{
+    match (ch)
+    {
+        b'A' : "25755", b'B' : "65656", b'C' : "34443", b'D' : "65556", b'E' : "74647",
+        b'F' : "74644", b'G' : "34553", b'H' : "55755", b'I' : "72227", b'J' : "11156",
+        b'K' : "55655", b'L' : "44447", b'M' : "57555", b'N' : "65555", b'O' : "25552",
+        b'P' : "65644", b'Q' : "25563", b'R' : "65655", b'S' : "34216", b'T' : "72222",
+        b'U' : "55557", b'V' : "55552", b'W' : "55575", b'X' : "55255", b'Y' : "55222",
+        b'Z' : "71247", b'0' : "75557", b'1' : "26227", b'2' : "61247", b'3' : "61216",
+        b'4' : "55711", b'5' : "74616", b'6' : "34757", b'7' : "71222", b'8' : "75757",
+        b'9' : "75716", b':' : "02020", b'-' : "00700", b'!' : "22202", b'.' : "00002",
+        _    : "00000",
+    }
+}
+
+fn text_width(StringView s, i32 size) : i32
+{
+    narrow<i32>(StringView::len(s)) * 4 * size - size
+}
+
+fn text(ref<Canvas, exclusive> c, i32 x, i32 y, StringView s, i32 size, u32 colour)
+{
+    slice<u8, shared> letters = StringView::as_bytes(s);
+    foreach (i in 0..slice_len(letters))
+    {
+        slice<u8, shared> rows = StringView::as_bytes(glyph(letters[i]));
+        foreach (r in 0..5: usize)
+        {
+            u8 bits = rows[r] - b'0';
+            foreach (k in 0..3: i32)
+            {
+                if (((bits >> narrow<u32>(2 - k)) & 1) == 1)
+                {
+                    fill(c, x + (narrow<i32>(i) * 4 + k) * size, y + narrow<i32>(r) * size, size, size, colour);
+                }
+            }
+        }
+    }
+}
+
+fn centred(ref<Canvas, exclusive> c, i32 y, StringView s, i32 size, u32 colour)
+{
+    text(c, (WIDE - text_width(s, size)) / 2, y, s, size, colour);
+}
+
+// A colour between a and b, t parts of 256 of the way.
+fn blend(u32 a, u32 b, u32 t) : u32
+{
+    u32 r = (((a >> 16) & 255) * (256 - t) + ((b >> 16) & 255) * t) >> 8;
+    u32 g = (((a >> 8) & 255) * (256 - t) + ((b >> 8) & 255) * t) >> 8;
+    u32 bl = ((a & 255) * (256 - t) + (b & 255) * t) >> 8;
+    (r << 16) | (g << 8) | bl
+}
+
+// A number from 0 up to but not 1.
+fn unit(ref<Rng, exclusive> r) : f64
+{
+    to_float<f64>(Rng::next(r) >> 11) / 9007199254740992.0
+}
+
+// A galaxy's centre.
+struct Core
+{
+    f64 x;
+    f64 y;
+    f64 z;
+    f64 vx;
+    f64 vy;
+    f64 vz;
+    f64 mass;
+}
+
+struct Sim
+{
+    u64 seed;
+    f64 time;
+    Core a;
+    Core b;
+    f64 soft;           // how spread out the centres' pull on each other is
+    f64 drag;           // how strongly they are slowed when close
+    f64 merged_at;      // when they became one, or -1
+    Vec<f64> x;
+    Vec<f64> y;
+    Vec<f64> z;
+    Vec<f64> vx;
+    Vec<f64> vy;
+    Vec<f64> vz;
+    Vec<u32> tint;      // each star's colour, as bright as the star is
+    usize of_a;         // the first so many stars began in galaxy a
+}
+
+// The speed of a circular orbit r from a centre of mass m.
+fn round_speed(f64 m, f64 r) : f64
+{
+    f64 d2 = r * r + HALO * HALO;
+    sqrt(m * r * r / (d2 * sqrt(d2)))
+}
+
+fn separation(ref<Sim, shared> s) : f64
+{
+    f64 dx = s.b.x - s.a.x;
+    f64 dy = s.b.y - s.a.y;
+    f64 dz = s.b.z - s.a.z;
+    sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+// The energy of the two centres' motion about each other.
+fn energy(ref<Sim, shared> s) : f64
+{
+    f64 r = separation(s);
+    f64 ka = 0.5 * s.a.mass * (s.a.vx * s.a.vx + s.a.vy * s.a.vy + s.a.vz * s.a.vz);
+    f64 kb = 0.5 * s.b.mass * (s.b.vx * s.b.vx + s.b.vy * s.b.vy + s.b.vz * s.b.vz);
+    ka + kb - s.a.mass * s.b.mass / sqrt(r * r + s.soft * s.soft)
+}
+
+// A colour between two, with its brightness scaled by `bright`.
+fn star_tint(u32 from, u32 to, f64 t, f64 bright) : u32
+{
+    u32 c = blend(from, to, narrow<u32>(clamp(to_int<i32>(t * 256.0), 0, 256)));
+    u32 r = narrow<u32>(min(to_int<i32>(to_float<f64>((c >> 16) & 255) * bright), 255));
+    u32 g = narrow<u32>(min(to_int<i32>(to_float<f64>((c >> 8) & 255) * bright), 255));
+    u32 b = narrow<u32>(min(to_int<i32>(to_float<f64>(c & 255) * bright), 255));
+    (r << 16) | (g << 8) | b
+}
+
+// `count` stars about `c`: one in eight in a round bulge, the rest in a
+// thin disc with two spiral arms, each on a circular orbit. The disc is
+// tipped by `tilt` about its own x axis and then turned by `turn`.
+fn add_galaxy(ref<Sim, exclusive> s, ref<Rng, exclusive> rng, Core c, usize count, f64 tilt, f64 turn, u32 inner, u32 outer)
+{
+    f64 radius = 1.05 * sqrt(c.mass);
+    f64 ct = cos(tilt);
+    f64 st = sin(tilt);
+    f64 cn = cos(turn);
+    f64 sn = sin(turn);
+    foreach (k in 0..count)
+    {
+        f64 lx = 0.0;
+        f64 ly = 0.0;
+        f64 lz = 0.0;
+        f64 lvx = 0.0;
+        f64 lvy = 0.0;
+        f64 lvz = 0.0;
+        u32 tint = 0;
+        if (k % 8 == 0)
+        {
+            // The bulge: old yellow stars every way up.
+            f64 u = unit(rng);
+            f64 r = 0.03 + 0.3 * u * u;
+            f64 up = 2.0 * unit(rng) - 1.0;
+            f64 round = 2.0 * PI * unit(rng);
+            f64 flat = sqrt(1.0 - up * up);
+            lx = r * flat * cos(round);
+            ly = r * flat * sin(round);
+            lz = r * up * 0.7;
+            f64 v = round_speed(c.mass, sqrt(lx * lx + ly * ly + lz * lz));
+            lvx = -v * sin(round);
+            lvy = v * cos(round);
+            tint = star_tint(0xFFD890, 0xFFB060, u, 0.5 + 0.5 * unit(rng));
+        }
+        else
+        {
+            // The disc: denser toward the middle and along two arms.
+            f64 r = 0.0;
+            f64 round = 0.0;
+            f64 on_arm = 0.0;
+            while (true)
+            {
+                f64 u = unit(rng);
+                r = 0.05 + radius * u * u;
+                round = 2.0 * PI * unit(rng);
+                f64 swing = cos(round - 6.0 * sqrt(r));
+                on_arm = swing * swing;
+                if (unit(rng) < 0.25 + 0.75 * on_arm) { break; }
+            }
+            lx = r * cos(round);
+            ly = r * sin(round);
+            lz = (unit(rng) + unit(rng) - 1.0) * 0.04;
+            f64 v = round_speed(c.mass, r) * (0.97 + 0.06 * unit(rng));
+            lvx = -v * sin(round);
+            lvy = v * cos(round);
+            lvz = (unit(rng) - 0.5) * 0.04;
+            // Young blue stars out in the arms, and a few pink clouds.
+            f64 bright = 0.35 + 0.65 * unit(rng) * (0.5 + on_arm);
+            tint = if (on_arm > 0.8 && unit(rng) < 0.07) { star_tint(0xFF3C78, 0xFF3C78, 0.0, 1.0) }
+                   else { star_tint(inner, outer, r / radius + 0.3 * on_arm, bright) };
+        }
+        // Tip, then turn, the place and the motion alike.
+        f64 ty = ly * ct - lz * st;
+        f64 tz = ly * st + lz * ct;
+        f64 tvy = lvy * ct - lvz * st;
+        f64 tvz = lvy * st + lvz * ct;
+        Vec::push(&mut s.x, c.x + lx * cn - ty * sn);
+        Vec::push(&mut s.y, c.y + lx * sn + ty * cn);
+        Vec::push(&mut s.z, c.z + tz);
+        Vec::push(&mut s.vx, c.vx + lvx * cn - tvy * sn);
+        Vec::push(&mut s.vy, c.vy + lvx * sn + tvy * cn);
+        Vec::push(&mut s.vz, c.vz + tvz);
+        Vec::push(&mut s.tint, tint);
+    }
+}
+
+// Two centres on their way to a near miss: masses `ma` and `mb`,
+// `APART` apart, falling from rest far away (so with just the speed to
+// part again for ever, were nothing to slow them), on a path whose
+// nearest point would be `nearest` were they points. No stars yet.
+fn Sim::bare(f64 ma, f64 mb, f64 nearest, f64 from) : Sim
+{
+    f64 soft = 0.3;
+    f64 total = ma + mb;
+    f64 speed2 = 2.0 * total / sqrt(APART * APART + soft * soft);
+    f64 across = sqrt(2.0 * total * nearest) / APART;
+    f64 inward = sqrt(max(speed2 - across * across, 0.0));
+    f64 cf = cos(from);
+    f64 sf = sin(from);
+    // b from a: APART along `from`, moving inward and to the left.
+    f64 rx = APART * cf;
+    f64 ry = APART * sf;
+    f64 wx = -inward * cf - across * sf;
+    f64 wy = -inward * sf + across * cf;
+    Core a = Core { .x = -rx * mb / total, .y = -ry * mb / total, .z = 0.0, .vx = -wx * mb / total, .vy = -wy * mb / total,
+                    .vz = 0.0, .mass = ma };
+    Core b = Core { .x = rx * ma / total, .y = ry * ma / total, .z = 0.0, .vx = wx * ma / total, .vy = wy * ma / total, .vz = 0.0,
+                    .mass = mb };
+    Sim { .seed = 0, .time = 0.0, .a = a, .b = b, .soft = soft, .drag = 0.14, .merged_at = -1.0, .x = Vec::new(), .y = Vec::new(),
+          .z = Vec::new(), .vx = Vec::new(), .vy = Vec::new(), .vz = Vec::new(), .tint = Vec::new(), .of_a = 0 }
+}
+
+// The encounter that `seed` gives, with `stars` stars shared between
+// the two by mass.
+fn Sim::new(u64 seed, usize stars) : Sim
+{
+    Rng rng = Rng::new(seed);
+    // Seeds next to each other begin alike: the first few numbers are let go.
+    foreach (k in 0..16) { _ = Rng::next(&mut rng); }
+    f64 mb = 0.5 + 0.5 * unit(&mut rng);
+    f64 nearest = 1.3 + 0.6 * unit(&mut rng);
+    Sim s = Sim::bare(1.0, mb, nearest, 2.0 * PI * unit(&mut rng));
+    s.seed = seed;
+    s.of_a = to_int<usize>(to_float<f64>(stars) / (1.0 + mb));
+    // The first turns the way the two pass, which draws the longest
+    // tails; the second is tipped any way at all.
+    f64 tilt_a = 0.7 * unit(&mut rng);
+    f64 turn_a = 2.0 * PI * unit(&mut rng);
+    f64 tilt_b = 2.2 * unit(&mut rng);
+    f64 turn_b = 2.0 * PI * unit(&mut rng);
+    Core a = s.a;
+    Core b = s.b;
+    usize of_a = s.of_a;
+    add_galaxy(&mut s, &mut rng, a, of_a, tilt_a, turn_a, 0xFFC878, 0x5A84FF);
+    add_galaxy(&mut s, &mut rng, b, stars - of_a, tilt_b, turn_b, 0xFFDCA8, 0x40C8F0);
+    settle(&mut s);
+    s
+}
+
+const usize THREADS = 4;
+
+// A share of the stars moved one step: each one's speed changed by the
+// pull of both centres for DT, and then its place by its speed.
+fn push_stars(slice<f64, exclusive> x, slice<f64, exclusive> y, slice<f64, exclusive> z, slice<f64, exclusive> vx,
+              slice<f64, exclusive> vy, slice<f64, exclusive> vz, Core a, Core b)
+{
+    f64 h2 = HALO * HALO;
+    foreach (i in 0..slice_len(x))
+    {
+        f64 ax = x[i] - a.x;
+        f64 ay = y[i] - a.y;
+        f64 az = z[i] - a.z;
+        f64 da = ax * ax + ay * ay + az * az + h2;
+        f64 pa = DT * a.mass / (da * sqrt(da));
+        f64 bx = x[i] - b.x;
+        f64 by = y[i] - b.y;
+        f64 bz = z[i] - b.z;
+        f64 db = bx * bx + by * by + bz * bz + h2;
+        f64 pb = DT * b.mass / (db * sqrt(db));
+        vx[i] -= ax * pa + bx * pb;
+        vy[i] -= ay * pa + by * pb;
+        vz[i] -= az * pa + bz * pb;
+        x[i] += vx[i] * DT;
+        y[i] += vy[i] * DT;
+        z[i] += vz[i] * DT;
+    }
+}
+
+// The stars' speeds put half a step behind their places, which is where
+// the leapfrog step wants them: each is pulled backward for half of DT.
+fn settle(ref<Sim, exclusive> s)
+{
+    Core a = s.a;
+    Core b = s.b;
+    f64 h2 = HALO * HALO;
+    foreach (i in 0..Vec::len(&s.x))
+    {
+        f64 ax = s.x[i] - a.x;
+        f64 ay = s.y[i] - a.y;
+        f64 az = s.z[i] - a.z;
+        f64 da = ax * ax + ay * ay + az * az + h2;
+        f64 pa = 0.5 * DT * a.mass / (da * sqrt(da));
+        f64 bx = s.x[i] - b.x;
+        f64 by = s.y[i] - b.y;
+        f64 bz = s.z[i] - b.z;
+        f64 db = bx * bx + by * by + bz * bz + h2;
+        f64 pb = 0.5 * DT * b.mass / (db * sqrt(db));
+        s.vx[i] += ax * pa + bx * pb;
+        s.vy[i] += ay * pa + by * pb;
+        s.vz[i] += az * pa + bz * pb;
+    }
+}
+
+// The centres' speeds changed by their pull on each other for time `h`.
+fn kick_cores(ref<Sim, exclusive> s, f64 h)
+{
+    f64 dx = s.b.x - s.a.x;
+    f64 dy = s.b.y - s.a.y;
+    f64 dz = s.b.z - s.a.z;
+    f64 d2 = dx * dx + dy * dy + dz * dz + s.soft * s.soft;
+    f64 p = h / (d2 * sqrt(d2));
+    s.a.vx += dx * p * s.b.mass;
+    s.a.vy += dy * p * s.b.mass;
+    s.a.vz += dz * p * s.b.mass;
+    s.b.vx -= dx * p * s.a.mass;
+    s.b.vy -= dy * p * s.a.mass;
+    s.b.vz -= dz * p * s.a.mass;
+}
+
+// One step of DT. The stars, a quarter to a thread, are pulled and moved (a leapfrog step:
+// their speeds are half a step out of time with their places). The
+// centres are pulled for half the step, moved, and pulled again; then
+// the drag.
+fn Sim::step(ref<Sim, exclusive> s)
+{
+    Core a = s.a;
+    Core b = s.b;
+    {
+        // A quarter of the stars to each of four threads. Each part is
+        // given a name before it is lent: see the notes on speed.
+        Vec<slice<f64, exclusive>> xs = slice_parts(&mut s.x, THREADS);
+        Vec<slice<f64, exclusive>> ys = slice_parts(&mut s.y, THREADS);
+        Vec<slice<f64, exclusive>> zs = slice_parts(&mut s.z, THREADS);
+        Vec<slice<f64, exclusive>> vxs = slice_parts(&mut s.vx, THREADS);
+        Vec<slice<f64, exclusive>> vys = slice_parts(&mut s.vy, THREADS);
+        Vec<slice<f64, exclusive>> vzs = slice_parts(&mut s.vz, THREADS);
+        Vec<handle<void>> threads = Vec::new();
+        while (Vec::len(&xs) > 0)
+        {
+            slice<f64, exclusive> px = Vec::remove(&mut xs, 0);
+            slice<f64, exclusive> py = Vec::remove(&mut ys, 0);
+            slice<f64, exclusive> pz = Vec::remove(&mut zs, 0);
+            slice<f64, exclusive> pvx = Vec::remove(&mut vxs, 0);
+            slice<f64, exclusive> pvy = Vec::remove(&mut vys, 0);
+            slice<f64, exclusive> pvz = Vec::remove(&mut vzs, 0);
+            Vec::push(&mut threads, spawn(push_stars, px, py, pz, pvx, pvy, pvz, a, b));
+        }
+        foreach (t in threads) { join(t); }
+    }
+    Sim::step_centres(s);
+}
+
+// The centres' part of a step, which is all the processor does of one
+// when the card has the stars.
+fn Sim::step_centres(ref<Sim, exclusive> s)
+{
+    kick_cores(s, DT / 2.0);
+    s.a.x += s.a.vx * DT;
+    s.a.y += s.a.vy * DT;
+    s.a.z += s.a.vz * DT;
+    s.b.x += s.b.vx * DT;
+    s.b.y += s.b.vy * DT;
+    s.b.z += s.b.vz * DT;
+    kick_cores(s, DT / 2.0);
+
+    // Close together, each ploughs through the other's stars and is
+    // slowed: their speed past each other is cut, shared by mass so
+    // that the pair as a whole keeps its motion.
+    f64 r = separation(s);
+    f64 q = r / 1.5;
+    f64 cut = min(s.drag * DT / (1.0 + q * q * q * q), 0.5);
+    f64 total = s.a.mass + s.b.mass;
+    f64 wx = s.b.vx - s.a.vx;
+    f64 wy = s.b.vy - s.a.vy;
+    f64 wz = s.b.vz - s.a.vz;
+    s.a.vx += wx * cut * s.b.mass / total;
+    s.a.vy += wy * cut * s.b.mass / total;
+    s.a.vz += wz * cut * s.b.mass / total;
+    s.b.vx -= wx * cut * s.a.mass / total;
+    s.b.vy -= wy * cut * s.a.mass / total;
+    s.b.vz -= wz * cut * s.a.mass / total;
+    s.time += DT;
+    if (s.merged_at < 0.0 && r < 0.2 && sqrt(wx * wx + wy * wy + wz * wz) < 1.2) { s.merged_at = s.time; }
+}
+
+// How many stars are more than `far` from both centres.
+fn flung(ref<Sim, shared> s, f64 far) : usize
+{
+    slice<f64, shared> x = &s.x;
+    slice<f64, shared> y = &s.y;
+    slice<f64, shared> z = &s.z;
+    usize n = 0;
+    foreach (i in 0..slice_len(x))
+    {
+        f64 ax = x[i] - s.a.x;
+        f64 ay = y[i] - s.a.y;
+        f64 az = z[i] - s.a.z;
+        f64 bx = x[i] - s.b.x;
+        f64 by = y[i] - s.b.y;
+        f64 bz = z[i] - s.b.z;
+        if (ax * ax + ay * ay + az * az > far * far && bx * bx + by * by + bz * bz > far * far) { n += 1; }
+    }
+    n
+}
+
+// Where the camera is: how far round, how far tipped from looking
+// straight down on the centres' plane, and half the width it takes in.
+struct View
+{
+    f64 round;
+    f64 tip;
+    f64 half;
+}
+
+const f64 CAMERA = 16.0;        // how far the camera is from the middle
+
+// Where a point is in the picture: across, down, and how far off.
+fn project(View v, f64 x, f64 y, f64 z) : array<f64, 3>
+{
+    f64 x1 = x * cos(v.round) - y * sin(v.round);
+    f64 y1 = x * sin(v.round) + y * cos(v.round);
+    f64 y2 = y1 * cos(v.tip) - z * sin(v.tip);
+    f64 z2 = y1 * sin(v.tip) + z * cos(v.tip);
+    f64 off = CAMERA - z2;
+    f64 scale = to_float<f64>(WIDE / 2) * CAMERA / v.half;
+    [to_float<f64>(WIDE / 2) + scale * x1 / off, to_float<f64>(HIGH / 2) - scale * y2 / off, off]
+}
+
+// The stars of `s` let go: they are the card's now.
+fn shed(ref<Sim, exclusive> s)
+{
+    s.x = Vec::new();
+    s.y = Vec::new();
+    s.z = Vec::new();
+    s.vx = Vec::new();
+    s.vy = Vec::new();
+    s.vz = Vec::new();
+    s.tint = Vec::new();
+}
+
+// The show: the simulation, the camera, and where in its course it is.
+struct Show
+{
+    Sim sim;
+    View view;
+    u64 frames;
+    i32 closing;        // frames of fading out left, or -1
+    bool finished;
+}
+
+fn Show::new(u64 seed) : Show
+{
+    Show::with(seed, STARS)
+}
+
+fn Show::with(u64 seed, usize stars) : Show
+{
+    Sim sim = Sim::new(seed, stars);
+    f64 round = to_float<f64>(seed % 628) / 100.0;
+    Show { .sim = sim, .view = View { .round = round, .tip = 0.9, .half = 6.8 }, .frames = 0, .closing = -1, .finished = false }
+}
+
+// One frame: a step of the simulation, and the camera a little on.
+fn Show::frame(ref<Show, exclusive> s)
+{
+    // Stars that are here are moved here; the card's are the card's affair.
+    if (Vec::len(&s.sim.x) > 0) { Sim::step(&mut s.sim); }
+    else { Sim::step_centres(&mut s.sim); }
+    s.frames += 1;
+    s.view.round += 0.0016;
+    s.view.tip = 0.85 + 0.3 * sin(to_float<f64>(s.frames) * 0.0023);
+    // Wide enough for both, and never so near that the tails are lost.
+    f64 want = max(0.55 * separation(&s.sim) + 2.4, 3.9);
+    s.view.half += (want - s.view.half) * 0.012;
+    if (s.closing < 0)
+    {
+        bool settled = s.sim.merged_at >= 0.0 && s.sim.time > s.sim.merged_at + 9.0;
+        if (settled || s.sim.time > 110.0) { s.closing = 120; }
+    }
+    else if (s.closing > 0) { s.closing -= 1; }
+    else { s.finished = true; }
+}
+
+// How bright the picture is just now, in 256ths: it fades in at the
+// start and out at the end.
+fn Show::fade(ref<Show, shared> s) : u32
+{
+    u32 f = narrow<u32>(min(s.frames * 2, 256));
+    if (s.closing >= 0) { f = min(f, narrow<u32>(s.closing) * 256 / 120); }
+    f
+}
+
+// ------------------------------------------------------------ the shaders
+//
+// Each is GLSL, the card's language, kept here as lines of text. A
+// vertex shader runs once for each star (or corner); a fragment shader
+// runs once for each pixel a star or a shape covers.
+
+fn joined(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// A star moved one step: `push_stars` above, in the card's words. What
+// it gives out is not drawn but caught in a second pair of buffers.
+fn mover_vertex() : String
+{
+    joined(&["#version 330 core",
+             "layout(location = 0) in vec3 place;",
+             "layout(location = 1) in vec3 speed;",
+             "uniform vec4 a;        // a centre: where it is, and its mass",
+             "uniform vec4 b;",
+             "uniform vec4 step;     // DT, and HALO squared",
+             "out vec3 new_place;",
+             "out vec3 new_speed;",
+             "void main()",
+             "{",
+             "    vec3 from_a = place - a.xyz;",
+             "    vec3 from_b = place - b.xyz;",
+             "    float da = dot(from_a, from_a) + step.y;",
+             "    float db = dot(from_b, from_b) + step.y;",
+             "    vec3 pull = from_a * (a.w / (da * sqrt(da))) + from_b * (b.w / (db * sqrt(db)));",
+             "    new_speed = speed - step.x * pull;",
+             "    new_place = place + step.x * new_speed;",
+             "}"])
+}
+
+fn nothing_fragment() : String
+{
+    joined(&["#version 330 core", "void main() { }"])
+}
+
+// A star put in the picture: `project` above, in the card's words. The
+// card divides by the last of the four numbers itself, which is the
+// perspective.
+fn painter_vertex() : String
+{
+    joined(&["#version 330 core",
+             "layout(location = 0) in vec3 place;",
+             "layout(location = 2) in vec4 tint;     // blue, green, red as they lie in memory",
+             "uniform vec4 turn;     // cos and sin of the camera's way round, cos and sin of its tip",
+             "uniform vec4 lens;     // camera's distance over half the width seen; width over height; the distance; the gain",
+             "out vec3 light;",
+             "void main()",
+             "{",
+             "    float x1 = place.x * turn.x - place.y * turn.y;",
+             "    float y1 = place.x * turn.y + place.y * turn.x;",
+             "    float y2 = y1 * turn.z - place.z * turn.w;",
+             "    float off = lens.z - (y1 * turn.w + place.z * turn.z);",
+             "    gl_Position = off < 1.0 ? vec4(2.0, 2.0, 2.0, 1.0) : vec4(lens.x * x1, lens.x * lens.y * y2, 0.0, off);",
+             "    gl_PointSize = 2.0;",
+             "    light = tint.bgr * lens.w;",
+             "}"])
+}
+
+// A far star of the sky: a direction, turned with the camera and never
+// any nearer.
+fn heavens_vertex() : String
+{
+    joined(&["#version 330 core",
+             "layout(location = 0) in vec3 place;",
+             "layout(location = 2) in vec4 tint;",
+             "uniform vec4 turn;",
+             "uniform vec4 lens;     // how long the lens is, across and up; nothing; the gain",
+             "out vec3 light;",
+             "void main()",
+             "{",
+             "    float x1 = place.x * turn.x - place.y * turn.y;",
+             "    float y1 = place.x * turn.y + place.y * turn.x;",
+             "    float y2 = y1 * turn.z - place.z * turn.w;",
+             "    float z2 = y1 * turn.w + place.z * turn.z;",
+             "    gl_Position = z2 > -0.15 ? vec4(2.0, 2.0, 2.0, 1.0) : vec4(lens.x * x1, lens.y * y2, 0.0, -z2);",
+             "    gl_PointSize = 2.0;",
+             "    light = tint.bgr * lens.w;",
+             "}"])
+}
+
+// A star is a square of two pixels by two, and its light is shared
+// among the pixels by how near each is to where the star truly lies:
+// the four shares add up to the whole. The card adds what this gives to
+// what the pixel holds already.
+fn star_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 away = abs(gl_PointCoord - 0.5) * 2.0;",
+             "    colour = vec4(light * (1.0 - away.x) * (1.0 - away.y), 1.0);",
+             "}"])
+}
+
+// One triangle that covers the whole picture, for the shaders that work
+// on every pixel.
+fn whole_vertex() : String
+{
+    joined(&["#version 330 core",
+             "out vec2 uv;",
+             "void main()",
+             "{",
+             "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);",
+             "}"])
+}
+
+// The picture at a quarter of its size: each pixel the mean of sixteen.
+// (Four readings, each between four pixels, which the card averages.)
+fn shrinker_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;    // a pixel of `from`, across and up",
+             "void main()",
+             "{",
+             "    colour = 0.25 * (texture(from, uv + vec2(-reach.x, -reach.y)) + texture(from, uv + vec2(reach.x, -reach.y))",
+             "                     + texture(from, uv + vec2(-reach.x, reach.y)) + texture(from, uv + vec2(reach.x, reach.y)));",
+             "}"])
+}
+
+// A blur along one line: nine readings weighted as a bell curve.
+fn blurrer_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;    // one reading to the next",
+             "void main()",
+             "{",
+             "    vec4 sum = texture(from, uv) * 0.227027;",
+             "    sum += (texture(from, uv + reach.xy) + texture(from, uv - reach.xy)) * 0.1945946;",
+             "    sum += (texture(from, uv + 2.0 * reach.xy) + texture(from, uv - 2.0 * reach.xy)) * 0.1216216;",
+             "    sum += (texture(from, uv + 3.0 * reach.xy) + texture(from, uv - 3.0 * reach.xy)) * 0.054054;",
+             "    sum += (texture(from, uv + 4.0 * reach.xy) + texture(from, uv - 4.0 * reach.xy)) * 0.016216;",
+             "    colour = sum;",
+             "}"])
+}
+
+// The finished pixel: its own light and some of the glow about it,
+// turned to brightness by a curve like film's. The brightest of red,
+// green and blue goes through the curve and the other two keep their
+// share of it, so the colour stays; far past white it washes out. A
+// grain too fine to see keeps the faint glow from showing as bands.
+// Last, the words, from a picture of their own.
+fn finisher_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D scene;",
+             "uniform sampler2D glow;",
+             "uniform sampler2D wide_glow;",
+             "uniform sampler2D words;",
+             "uniform vec4 mix_of;   // how much of the glow, and of the wide glow",
+             "void main()",
+             "{",
+             "    vec3 c = texture(scene, uv).rgb + mix_of.x * texture(glow, uv).rgb + mix_of.y * texture(wide_glow, uv).rgb;",
+             "    float most = max(c.r, max(c.g, c.b));",
+             "    vec3 shown = vec3(0.0);",
+             "    if (most > 0.0)",
+             "    {",
+             "        c = mix(c, vec3(most), smoothstep(1.2, 9.0, most));",
+             "        shown = c * (pow(1.0 - exp(-most), 0.72) / most);",
+             "    }",
+             "    float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);",
+             "    shown += (grain - 0.5) / 255.0;",
+             "    colour = vec4(max(shown, texture(words, vec2(uv.x, 1.0 - uv.y)).rgb), 1.0);",
+             "}"])
+}
+
+// --------------------------------------------------------------- the card
+
+const i32 PW = WIDE * ZOOM;     // the picture the card makes: a pixel of it is a pixel of the window
+const i32 PH = HIGH * ZOOM;
+const i32 QW = PW / 4;          // the glow's
+const i32 QH = PH / 4;
+const i32 EW = PW / 16;         // the wide glow's
+const i32 EH = PH / 16;
+const usize SKY = 2600;
+const f64 EXPOSURE = 0.42;
+
+// The window and its OpenGL context: C's objects, destroyed in the
+// reverse of the order they were made. Everything made on the card goes
+// with the context.
+resource struct Card
+{
+    rawptr<u8> window;
+    rawptr<u8> context;
+}
+
+fn Card::drop(ref<Card, exclusive> self)
+{
+    unsafe
+    {
+        SDL_GL_DeleteContext(self.context);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+// A window with OpenGL 3.3 behind it. `hidden` is for the runs that
+// only save pictures: the card works just the same for a window that is
+// never shown.
+fn Card::open(bool hidden) : Result<Card, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        u32 flags = if (hidden) { SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN } else { SDL_WINDOW_OPENGL };
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Galaxies V2"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, PW, PH, flags);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> context = SDL_GL_CreateContext(window);
+        if (is_null(context))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        // A new picture each time the screen is ready for one, and no oftener.
+        SDL_GL_SetSwapInterval(if (hidden) { 0 } else { 1 });
+        Ok(Card { .window = window, .context = context })
+    }
+}
+
+// What the card calls itself and its OpenGL.
+fn card_name() : String
+{
+    String s = String::new();
+    unsafe
+    {
+        if (Ok(r) = String::from_c(glGetString(GL_RENDERER))) { String::append(&mut s, &r); }
+        String::append(&mut s, ", OpenGL ");
+        if (Ok(v) = String::from_c(glGetString(GL_VERSION))) { String::append(&mut s, &v); }
+    }
+    s
+}
+
+// A shader compiled by the card's driver, or what the driver said of it.
+fn shader(u32 kind, ref<String, shared> text) : Result<u32, String>
+{
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    rawptr<u8> start = rawptr_of(&bytes[0]);
+    i32 length = narrow<i32>(slice_len(bytes));
+    unsafe
+    {
+        u32 s = glCreateShader(kind);
+        glShaderSource(s, 1, rawptr_of(&start), rawptr_of(&length));
+        glCompileShader(s);
+        i32 fine = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetShaderInfoLog(s, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a shader would not compile: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(s)
+    }
+}
+
+// A vertex shader and a fragment shader joined into a program. With
+// `caught`, what the vertex shader gives out as new_place and new_speed
+// is caught in buffers.
+fn program(String vertex, String fragment, bool caught) : Result<u32, String>
+{
+    u32 v = shader(GL_VERTEX_SHADER, &vertex)?;
+    u32 f = shader(GL_FRAGMENT_SHADER, &fragment)?;
+    unsafe
+    {
+        u32 p = glCreateProgram();
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        if (caught)
+        {
+            array<rawptr<u8>, 2> names = [str_ptr("new_place"), str_ptr("new_speed")];
+            glTransformFeedbackVaryings(p, 2, rawptr_of(&names[0]), GL_SEPARATE_ATTRIBS);
+        }
+        glLinkProgram(p);
+        i32 fine = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetProgramInfoLog(p, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a program would not link: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+// Four numbers given to a program in use, under a name its shaders know.
+fn give(u32 p, str name, f64 x, f64 y, f64 z, f64 w)
+{
+    unsafe
+    {
+        glUniform4f(glGetUniformLocation(p, str_ptr(name)), to_float<f32>(x), to_float<f32>(y), to_float<f32>(z), to_float<f32>(w));
+    }
+}
+
+// Which texture unit a program reads under a name.
+fn give_unit(u32 p, str name, i32 unit)
+{
+    unsafe
+    {
+        glUniform1i(glGetUniformLocation(p, str_ptr(name)), unit);
+    }
+}
+
+fn new_buffer() : u32
+{
+    u32 b = 0;
+    unsafe
+    {
+        glGenBuffers(1, rawptr_of(&mut b));
+    }
+    b
+}
+
+// A picture on the card, w by h, of the kind `inner`, read smoothly
+// between its pixels or not.
+fn new_texture(i32 w, i32 h, u32 inner, bool smooth) : u32
+{
+    u32 t = 0;
+    unsafe
+    {
+        glGenTextures(1, rawptr_of(&mut t));
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(inner), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null_rawptr<u8>());
+        i32 how = narrow<i32>(if (smooth) { GL_LINEAR } else { GL_NEAREST });
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, narrow<i32>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, narrow<i32>(GL_CLAMP_TO_EDGE));
+    }
+    t
+}
+
+// Something to draw into that is a texture and not the window.
+fn new_target(u32 texture) : Result<u32, String>
+{
+    u32 f = 0;
+    unsafe
+    {
+        glGenFramebuffers(1, rawptr_of(&mut f));
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            return Err("the card will not draw into a texture of floats");
+        }
+    }
+    Ok(f)
+}
+
+// A list of what a shader is to be fed for each star: attribute `index`
+// from `buffer`, `size` numbers of the kind `kind` to a star.
+fn feed(u32 index, u32 buffer, i32 size, u32 kind)
+{
+    unsafe
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glEnableVertexAttribArray(index);
+        // Bytes are colours and come as 0 to 1.
+        glVertexAttribPointer(index, size, kind, if (kind == GL_UNSIGNED_BYTE) { 1 } else { 0 }, 0, null_rawptr<u8>());
+    }
+}
+
+fn new_list() : u32
+{
+    u32 a = 0;
+    unsafe
+    {
+        glGenVertexArrays(1, rawptr_of(&mut a));
+        glBindVertexArray(a);
+    }
+    a
+}
+
+fn fill_floats(u32 buffer, slice<f32, shared> data, u32 usage)
+{
+    unsafe
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, narrow<i64>(slice_len(data) * 4), reinterpret_ptr<u8>(rawptr_of(&data[0])), usage);
+    }
+}
+
+fn fill_colours(u32 buffer, slice<u32, shared> data)
+{
+    unsafe
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, narrow<i64>(slice_len(data) * 4), reinterpret_ptr<u8>(rawptr_of(&data[0])), GL_STATIC_DRAW);
+    }
+}
+
+// Everything of ours on the card, by the names the card gave.
+struct Gpu
+{
+    u32 mover;              // the programs
+    u32 painter;
+    u32 heavens;
+    u32 shrinker;
+    u32 blurrer;
+    u32 finisher;
+    array<u32, 2> place;    // the stars: two copies, read from one and written to the other
+    array<u32, 2> speed;
+    u32 tints;
+    array<u32, 2> stars;    // what the shaders are fed from each copy
+    usize now;              // which copy is the present
+    usize count;
+    u32 sky;
+    u32 whole;
+    u32 scene;              // every star's light, as floats: the texture, and the target that draws into it
+    u32 scene_to;
+    array<u32, 2> glow;     // a quarter the size, blurred
+    array<u32, 2> glow_to;
+    array<u32, 2> wide;     // a sixteenth the size, blurred: the wide glow
+    array<u32, 2> wide_to;
+    u32 words;
+    u32 done;               // the finished picture, as bytes
+    u32 done_to;
+}
+
+// The far stars: directions scattered over a sphere, most of them
+// faint, in two buffers as the stars of the galaxies are.
+fn sky_stars() : Vec<f32>
+{
+    Vec<f32> at = Vec::new();
+    foreach (k in 0..narrow<u32>(SKY))
+    {
+        f64 up = to_float<f64>(scramble(k * 3) % 20001) / 10000.0 - 1.0;
+        f64 about = to_float<f64>(scramble(k * 3 + 1) % 62832) / 10000.0;
+        f64 flat = sqrt(1.0 - up * up);
+        Vec::push(&mut at, to_float<f32>(flat * cos(about)));
+        Vec::push(&mut at, to_float<f32>(flat * sin(about)));
+        Vec::push(&mut at, to_float<f32>(up));
+    }
+    at
+}
+
+fn sky_tints() : Vec<u32>
+{
+    Vec<u32> tints = Vec::new();
+    foreach (k in 0..narrow<u32>(SKY))
+    {
+        // The cube of a number from 0 to 1: few are bright.
+        f64 u = to_float<f64>(scramble(k * 3 + 2) % 1000) / 1000.0;
+        Vec::push(&mut tints, star_tint(0x9AB0FF, 0xFFE0C0, to_float<f64>(scramble(k + 9000) % 256) / 256.0, 0.12 + 0.88 * u * u * u));
+    }
+    tints
+}
+
+fn Gpu::new() : Result<Gpu, String>
+{
+    u32 mover = program(mover_vertex(), nothing_fragment(), true)?;
+    u32 painter = program(painter_vertex(), star_fragment(), false)?;
+    u32 heavens = program(heavens_vertex(), star_fragment(), false)?;
+    u32 shrinker = program(whole_vertex(), shrinker_fragment(), false)?;
+    u32 blurrer = program(whole_vertex(), blurrer_fragment(), false)?;
+    u32 finisher = program(whole_vertex(), finisher_fragment(), false)?;
+
+    array<u32, 2> place = [new_buffer(), new_buffer()];
+    array<u32, 2> speed = [new_buffer(), new_buffer()];
+    u32 tints = new_buffer();
+    array<u32, 2> stars = [0; 2];
+    foreach (i in 0..2: usize)
+    {
+        stars[i] = new_list();
+        feed(0, place[i], 3, GL_FLOAT);
+        feed(1, speed[i], 3, GL_FLOAT);
+        feed(2, tints, 4, GL_UNSIGNED_BYTE);
+    }
+
+    u32 sky = new_list();
+    u32 sky_at = new_buffer();
+    u32 sky_tint = new_buffer();
+    fill_floats(sky_at, &sky_stars(), GL_STATIC_DRAW);
+    fill_colours(sky_tint, &sky_tints());
+    feed(0, sky_at, 3, GL_FLOAT);
+    feed(2, sky_tint, 4, GL_UNSIGNED_BYTE);
+    u32 whole = new_list();
+
+    u32 scene = new_texture(PW, PH, GL_RGBA16F, true);
+    u32 scene_to = new_target(scene)?;
+    array<u32, 2> glow = [new_texture(QW, QH, GL_RGBA16F, true), new_texture(QW, QH, GL_RGBA16F, true)];
+    array<u32, 2> glow_to = [new_target(glow[0])?, new_target(glow[1])?];
+    array<u32, 2> wide = [new_texture(EW, EH, GL_RGBA16F, true), new_texture(EW, EH, GL_RGBA16F, true)];
+    array<u32, 2> wide_to = [new_target(wide[0])?, new_target(wide[1])?];
+    u32 words = new_texture(WIDE, HIGH, GL_RGBA8, false);
+    u32 done = new_texture(PW, PH, GL_RGBA8, false);
+    u32 done_to = new_target(done)?;
+    unsafe
+    {
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        if (glGetError() != 0) { return Err("the card refused something while being set up"); }
+    }
+    Ok(Gpu { .mover = mover, .painter = painter, .heavens = heavens, .shrinker = shrinker, .blurrer = blurrer, .finisher = finisher,
+             .place = place, .speed = speed, .tints = tints, .stars = stars, .now = 0, .count = 0, .sky = sky, .whole = whole,
+             .scene = scene, .scene_to = scene_to, .glow = glow, .glow_to = glow_to, .wide = wide, .wide_to = wide_to,
+             .words = words, .done = done, .done_to = done_to })
+}
+
+// The stars of `s` sent to the card, as 32-bit floats: places, speeds
+// and colours. The second copy is given room and nothing else.
+fn Gpu::load(ref<Gpu, exclusive> g, ref<Sim, shared> s)
+{
+    usize n = Vec::len(&s.x);
+    g.count = n;
+    g.now = 0;
+    if (n == 0) { return; }
+    Vec<f32> place = Vec::new();
+    Vec<f32> speed = Vec::new();
+    Vec::reserve(&mut place, n * 3);
+    Vec::reserve(&mut speed, n * 3);
+    foreach (i in 0..n)
+    {
+        Vec::push(&mut place, to_float<f32>(s.x[i]));
+        Vec::push(&mut place, to_float<f32>(s.y[i]));
+        Vec::push(&mut place, to_float<f32>(s.z[i]));
+        Vec::push(&mut speed, to_float<f32>(s.vx[i]));
+        Vec::push(&mut speed, to_float<f32>(s.vy[i]));
+        Vec::push(&mut speed, to_float<f32>(s.vz[i]));
+    }
+    fill_floats(g.place[0], &place, GL_DYNAMIC_COPY);
+    fill_floats(g.speed[0], &speed, GL_DYNAMIC_COPY);
+    fill_floats(g.place[1], &place, GL_DYNAMIC_COPY);
+    fill_floats(g.speed[1], &speed, GL_DYNAMIC_COPY);
+    fill_colours(g.tints, &s.tint);
+}
+
+// Every star moved one step by the card, pulled by centres `a` and `b`:
+// read from the present copy, caught in the other, which is then the
+// present. Nothing is drawn.
+fn Gpu::move_stars(ref<Gpu, exclusive> g, Core a, Core b)
+{
+    if (g.count == 0) { return; }
+    usize next = 1 - g.now;
+    unsafe
+    {
+        glUseProgram(g.mover);
+        give(g.mover, "a", a.x, a.y, a.z, a.mass);
+        give(g.mover, "b", b.x, b.y, b.z, b.mass);
+        give(g.mover, "step", DT, HALO * HALO, 0.0, 0.0);
+        glBindVertexArray(g.stars[g.now]);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, g.place[next]);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 1, g.speed[next]);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArrays(GL_POINTS, 0, narrow<i32>(g.count));
+        glEndTransformFeedback();
+        glDisable(GL_RASTERIZER_DISCARD);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 1, 0);
+    }
+    g.now = next;
+}
+
+// The stars' places fetched back from the card: x, y, z for each. Only
+// the check does this.
+fn Gpu::places(ref<Gpu, shared> g) : Vec<f32>
+{
+    Vec<f32> out = Vec::filled(max(g.count * 3, 1), to_float<f32>(0.0));
+    unsafe
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, g.place[g.now]);
+        glGetBufferSubData(GL_ARRAY_BUFFER, 0, narrow<i64>(g.count * 12), reinterpret_ptr<u8>(rawptr_of(&mut out[0])));
+    }
+    out
+}
+
+// One shader run over every pixel of a target w by h, reading `from`.
+fn Gpu::pass(ref<Gpu, shared> g, u32 p, u32 from, u32 to, i32 w, i32 h, f64 reach_x, f64 reach_y)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, to);
+        glViewport(0, 0, w, h);
+        glUseProgram(p);
+        give(p, "reach", reach_x, reach_y, 0.0, 0.0);
+        give_unit(p, "from", 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, from);
+        glBindVertexArray(g.whole);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+// The picture made, in the texture `done`: the sky and the stars' light
+// added up for camera `v`, each star's light times `gain` (and the
+// sky's times `sky`); the two glows; the curve; and `words` laid over.
+fn Gpu::paint(ref<Gpu, shared> g, View v, f64 gain, f64 sky, ref<Canvas, shared> words)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, g.scene_to);
+        glViewport(0, 0, PW, PH);
+        glClearColor(to_float<f32>(0.0), to_float<f32>(0.0), to_float<f32>(0.0), to_float<f32>(1.0));
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        if (sky > 0.0)
+        {
+            glUseProgram(g.heavens);
+            give(g.heavens, "turn", cos(v.round), sin(v.round), cos(v.tip), sin(v.tip));
+            give(g.heavens, "lens", 540.0 / to_float<f64>(WIDE / 2), 540.0 / to_float<f64>(HIGH / 2), 0.0, sky);
+            glBindVertexArray(g.sky);
+            glDrawArrays(GL_POINTS, 0, narrow<i32>(SKY));
+        }
+        if (g.count > 0)
+        {
+            glUseProgram(g.painter);
+            give(g.painter, "turn", cos(v.round), sin(v.round), cos(v.tip), sin(v.tip));
+            give(g.painter, "lens", CAMERA / v.half, to_float<f64>(WIDE) / to_float<f64>(HIGH), CAMERA, gain);
+            glBindVertexArray(g.stars[g.now]);
+            glDrawArrays(GL_POINTS, 0, narrow<i32>(g.count));
+        }
+        glDisable(GL_BLEND);
+    }
+
+    // The glow: a quarter the size, blurred along and then up, twice.
+    f64 qx = 1.0 / to_float<f64>(QW);
+    f64 qy = 1.0 / to_float<f64>(QH);
+    Gpu::pass(g, g.shrinker, g.scene, g.glow_to[0], QW, QH, 1.0 / to_float<f64>(PW), 1.0 / to_float<f64>(PH));
+    Gpu::pass(g, g.blurrer, g.glow[0], g.glow_to[1], QW, QH, qx, 0.0);
+    Gpu::pass(g, g.blurrer, g.glow[1], g.glow_to[0], QW, QH, 0.0, qy);
+    // The wide glow: that again at a quarter of the size.
+    f64 ex = 1.0 / to_float<f64>(EW);
+    f64 ey = 1.0 / to_float<f64>(EH);
+    Gpu::pass(g, g.shrinker, g.glow[0], g.wide_to[0], EW, EH, qx, qy);
+    Gpu::pass(g, g.blurrer, g.wide[0], g.wide_to[1], EW, EH, ex, 0.0);
+    Gpu::pass(g, g.blurrer, g.wide[1], g.wide_to[0], EW, EH, 0.0, ey);
+    Gpu::pass(g, g.blurrer, g.glow[0], g.glow_to[1], QW, QH, qx * 1.5, 0.0);
+    Gpu::pass(g, g.blurrer, g.glow[1], g.glow_to[0], QW, QH, 0.0, qy * 1.5);
+
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, g.done_to);
+        glViewport(0, 0, PW, PH);
+        glUseProgram(g.finisher);
+        give(g.finisher, "mix_of", 0.9, 0.7, 0.0, 0.0);
+        give_unit(g.finisher, "scene", 0);
+        give_unit(g.finisher, "glow", 1);
+        give_unit(g.finisher, "wide_glow", 2);
+        give_unit(g.finisher, "words", 3);
+        glActiveTexture(GL_TEXTURE0 + 3);
+        glBindTexture(GL_TEXTURE_2D, g.words);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WIDE, HIGH, GL_BGRA, GL_UNSIGNED_BYTE, reinterpret_ptr<u8>(rawptr_of(&words.px[0])));
+        glActiveTexture(GL_TEXTURE0 + 2);
+        glBindTexture(GL_TEXTURE_2D, g.wide[0]);
+        glActiveTexture(GL_TEXTURE0 + 1);
+        glBindTexture(GL_TEXTURE_2D, g.glow[0]);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g.scene);
+        glBindVertexArray(g.whole);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+// The finished picture copied to the window and shown.
+fn Card::show(ref<Card, shared> c, ref<Gpu, shared> g)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g.done_to);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        SDL_GL_SwapWindow(c.window);
+    }
+}
+
+// The finished picture fetched back, top row first, a pixel as 0xRRGGBB.
+fn Gpu::picture(ref<Gpu, shared> g) : Vec<u32>
+{
+    usize w = narrow<usize>(PW);
+    usize h = narrow<usize>(PH);
+    Vec<u8> bytes = Vec::filled(w * h * 4, 0: u8);
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g.done_to);
+        glReadPixels(0, 0, PW, PH, GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+    }
+    Vec<u32> px = Vec::filled(w * h, 0: u32);
+    slice<u8, shared> from = &bytes;
+    slice<u32, exclusive> to = &mut px;
+    foreach (y in 0..h)
+    {
+        // The card's first row is the bottom one.
+        usize row = (h - 1 - y) * w * 4;
+        foreach (x in 0..w)
+        {
+            usize at = row + x * 4;
+            to[y * w + x] = (widen<u32>(from[at]) << 16) | (widen<u32>(from[at + 1]) << 8) | widen<u32>(from[at + 2]);
+        }
+    }
+    px
+}
+
+// The light itself fetched back, before the glow and the curve: red,
+// green, blue and nothing for each pixel, bottom row first. Only the
+// check does this.
+fn Gpu::light(ref<Gpu, shared> g) : Vec<f32>
+{
+    Vec<f32> out = Vec::filled(narrow<usize>(PW * PH * 4), to_float<f32>(0.0));
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g.scene_to);
+        glReadPixels(0, 0, PW, PH, GL_RGBA, GL_FLOAT, reinterpret_ptr<u8>(rawptr_of(&mut out[0])));
+    }
+    out
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+enum Input
+{
+    Leave,
+    Down(i32),
+    Up(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four, and for a
+// key its code at byte 20 (SDL_KeyboardEvent.keysym.sym).
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN) { return Input::Down(read_le<i32>(e, 20)); }
+    if (kind == SDL_KEYUP) { return Input::Up(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// `galaxiesV2 tell SEED`: the encounter with no window, a line every 250
+// steps.
+fn tell(u64 seed)
+{
+    Sim s = Sim::new(seed, TELL_STARS);
+    printf("seed %d: masses 1 and %f, %d and %d stars\n", seed, s.b.mass, s.of_a, TELL_STARS - s.of_a);
+    f64 closest = separation(&s);
+    foreach (n in 0..6001: u32)
+    {
+        if (n % narrow<u32>(arg_number(2, 250)) == 0)
+        {
+            printf("%5d million years: centres %6.2f apart, %5d stars flung beyond 3, %5d beyond 8\n", to_int<u64>(s.time * MYR),
+                   separation(&s), flung(&s, 3.0), flung(&s, 8.0));
+        }
+        Sim::step(&mut s);
+        closest = min(closest, separation(&s));
+        if (s.merged_at >= 0.0 && s.time > s.merged_at + 16.0) { break; }
+    }
+    printf("centres closest %f; merged at %d million years\n", closest, to_int<i64>(s.merged_at * MYR));
+}
+
+// The picture: the card's, with a line of words laid over it.
+fn draw(ref<Show, shared> s, ref<Gpu, shared> g, ref<Canvas, exclusive> c)
+{
+    View v = s.view;
+    u32 fade = Show::fade(s);
+    f64 lit = to_float<f64>(fade) / 256.0;
+    // Moving in spreads the same stars over more pixels, so each is
+    // made brighter, though by less than as much: the picture is
+    // allowed to thin a little as it grows. And the more stars there
+    // are, the less each is given.
+    f64 wide = 6.8 / v.half;
+    f64 gain = EXPOSURE * powf(wide, 1.3) * lit * 120000.0 / to_float<f64>(max(g.count, 1));
+
+    slice<u32, exclusive> px = &mut c.px;
+    foreach (i in 0..slice_len(px)) { px[i] = 0; }
+    String words = String::new();
+    String::appendf(&mut words, "%d MILLION YEARS", to_int<u64>(s.sim.time * MYR));
+    text(c, 12, HIGH - 20, &words, 2, blend(0x000000, 0x8494BC, fade));
+    String count = String::new();
+    String::appendf(&mut count, "TWO GALAXIES   %d STARS", g.count);
+    text(c, 12, HIGH - 32, &count, 1, blend(0x000000, 0x5A6890, fade));
+    if (s.frames < 300)
+    {
+        u32 shown = narrow<u32>(min(min(s.frames, 300 - s.frames) * 4, 256));
+        centred(c, 30, "WHEN GALAXIES MEET", 3, blend(0x000000, 0xC8D4FF, shown));
+    }
+    Gpu::paint(g, v, gain, 1.6 * lit, c);
+}
+
+// `galaxiesV2 check [SEED [STARS]]`: the card's work set against the
+// processor's, and timed with STARS stars. Whether all of it agreed.
+fn check(u64 seed, usize stars) : bool
+{
+    Card card = match (Card::open(true))
+    {
+        Ok(c) : c,
+        Err(e) : {
+            eprintf("galaxiesV2: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Gpu g = match (Gpu::new())
+    {
+        Ok(g) : g,
+        Err(e) : {
+            eprintf("galaxiesV2: %s\n", &e);
+            exit(1)
+        },
+    };
+    printf("card: %s\n", &card_name());
+    bool good = true;
+
+    // 1. The same 100,000 stars moved 1,500 steps, through the first
+    //    near pass, by the card (32-bit floats) and by the processor (64).
+    Sim s = Sim::new(seed, 100000);
+    Gpu::load(&mut g, &s);
+    foreach (n in 0..1501: u32)
+    {
+        if (n % 250 == 0)
+        {
+            Vec<f32> got = Gpu::places(&g);
+            f64 worst = 0.0;
+            f64 sum = 0.0;
+            usize beyond = 0;
+            foreach (i in 0..Vec::len(&s.x))
+            {
+                f64 dx = to_float<f64>(got[i * 3]) - s.x[i];
+                f64 dy = to_float<f64>(got[i * 3 + 1]) - s.y[i];
+                f64 dz = to_float<f64>(got[i * 3 + 2]) - s.z[i];
+                f64 d = sqrt(dx * dx + dy * dy + dz * dz);
+                worst = max(worst, d);
+                sum += d;
+                if (d > 0.01) { beyond += 1; }
+            }
+            printf("step %4d, centres %5.2f apart: card and processor differ by %.6f on average, %.6f at most; %d stars by more than 0.01\n",
+                   n, separation(&s), sum / 100000.0, worst, beyond);
+            // A hundredth is a pixel of the picture at its widest. A star
+            // that passes close by a centre is thrown off one way or
+            // another by the least difference, so a few must part
+            // company; one in a hundred would be too many.
+            if (sum / 100000.0 > 0.001 || beyond > 1000) { good = false; }
+        }
+        Gpu::move_stars(&mut g, s.a, s.b);
+        Sim::step(&mut s);
+    }
+
+    // 2. One white star alone: its light falls where `project` says,
+    //    and all of it arrives.
+    Sim one = Sim::bare(1.0, 0.5, 1.5, 0.3);
+    Vec::push(&mut one.x, 1.7);
+    Vec::push(&mut one.y, -2.2);
+    Vec::push(&mut one.z, 0.6);
+    Vec::push(&mut one.vx, 0.0);
+    Vec::push(&mut one.vy, 0.0);
+    Vec::push(&mut one.vz, 0.0);
+    Vec::push(&mut one.tint, 0xFFFFFF);
+    Gpu::load(&mut g, &one);
+    View v = View { .round = 0.7, .tip = 0.9, .half = 5.0 };
+    Canvas blank = Canvas::new();
+    Gpu::paint(&g, v, 1.0, 0.0, &blank);
+    Vec<f32> light = Gpu::light(&g);
+    f64 all = 0.0;
+    f64 most = 0.0;
+    usize best = 0;
+    foreach (i in 0..narrow<usize>(PW * PH))
+    {
+        f64 here = to_float<f64>(light[i * 4]);
+        all += here;
+        if (here > most)
+        {
+            most = here;
+            best = i;
+        }
+    }
+    array<f64, 3> want = project(v, 1.7, -2.2, 0.6);
+    f64 got_x = to_float<f64>(best % narrow<usize>(PW)) + 0.5;
+    f64 got_y = to_float<f64>(PH) - (to_float<f64>(best / narrow<usize>(PW)) + 0.5);
+    printf("one star: wanted at %.2f, %.2f of the window; brightest pixel's middle %.1f, %.1f; light arrived %.4f of 1\n",
+           want[0] * to_float<f64>(ZOOM), want[1] * to_float<f64>(ZOOM), got_x, got_y, all);
+    if (abs(got_x - want[0] * to_float<f64>(ZOOM)) > 1.0 || abs(got_y - want[1] * to_float<f64>(ZOOM)) > 1.0) { good = false; }
+    if (abs(all - 1.0) > 0.002) { good = false; }
+
+    // 3. A whole picture of the real thing: neither black nor white all over.
+    Show show = Show::with(seed, stars);
+    Gpu::load(&mut g, &show.sim);
+    shed(&mut show.sim);
+    Canvas canvas = Canvas::new();
+    foreach (n in 0..300)
+    {
+        Gpu::move_stars(&mut g, show.sim.a, show.sim.b);
+        Show::frame(&mut show);
+    }
+    draw(&show, &g, &mut canvas);
+    Vec<u32> px = Gpu::picture(&g);
+    usize dark = 0;
+    usize white = 0;
+    foreach (p in &px)
+    {
+        if (*p & 0xF0F0F0 == 0) { dark += 1; }
+        if (*p == 0xFFFFFF) { white += 1; }
+    }
+    printf("a picture of %d stars: %d of %d pixels dark, %d full white\n", g.count, dark, Vec::len(&px), white);
+    if (dark < Vec::len(&px) / 2 || dark > Vec::len(&px) * 99 / 100 || white > Vec::len(&px) / 50) { good = false; }
+
+    // 4. How long the card takes: a step and a picture, waited for.
+    unsafe
+    {
+        glFinish();
+    }
+    u64 began = monotonic_ns();
+    foreach (n in 0..200)
+    {
+        Gpu::move_stars(&mut g, show.sim.a, show.sim.b);
+        Show::frame(&mut show);
+    }
+    unsafe
+    {
+        glFinish();
+    }
+    u64 moved = monotonic_ns() - began;
+    began = monotonic_ns();
+    foreach (n in 0..200) { draw(&show, &g, &mut canvas); }
+    unsafe
+    {
+        glFinish();
+    }
+    u64 drawn = monotonic_ns() - began;
+    printf("%d stars: %.2f ms to move them a step, %.2f ms to make a picture\n", g.count, to_float<f64>(moved) / 2.0e8,
+           to_float<f64>(drawn) / 2.0e8);
+    unsafe
+    {
+        u32 e = glGetError();
+        if (e != 0)
+        {
+            printf("the card reported error 0x%x\n", e);
+            good = false;
+        }
+    }
+    printf("%s\n", if (good) { "all agreed" } else { "SOMETHING DID NOT AGREE" });
+    good
+}
+
+fn main()
+{
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "tell")
+            {
+                tell(arg_number(1, 1));
+                return;
+            }
+            if (word == "check")
+            {
+                if (!check(arg_number(1, 3), narrow<usize>(arg_number(2, widen<u64>(STARS))))) { exit(1); }
+                return;
+            }
+        }
+    }
+    // `stars N` first, and the rest follows as it would without.
+    usize stars = STARS;
+    usize first = 0;
+    if (arg_count() > 1)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "stars")
+            {
+                stars = narrow<usize>(clamp(arg_number(1, widen<u64>(STARS)), 1000, 8000000));
+                first = 2;
+            }
+        }
+    }
+    u64 seed = arg_number(first, os_random_u64() % 100000);
+    u64 frames_wanted = arg_number(first + 1, 0);
+    Option<String> save_to = None;
+    if (arg_count() > first + 2)
+    {
+        if (Ok(path) = arg(first + 2)) { save_to = Some(path); }
+    }
+
+    // A fourth argument N saves a picture every N frames as well, as
+    // a.ppm.N.ppm: for looking through a whole encounter afterwards.
+    u64 every = arg_number(first + 3, 0);
+
+    // With a count of frames the window is never shown.
+    Card card = match (Card::open(frames_wanted > 0))
+    {
+        Ok(c) : c,
+        Err(e) : {
+            eprintf("galaxiesV2: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Gpu gpu = match (Gpu::new())
+    {
+        Ok(g) : g,
+        Err(e) : {
+            eprintf("galaxiesV2: %s\n", &e);
+            exit(1)
+        },
+    };
+    Show show = Show::with(seed, stars);
+    Gpu::load(&mut gpu, &show.sim);
+    shed(&mut show.sim);
+    Canvas canvas = Canvas::new();
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 owed = 0;
+    u64 frames = 0;
+    u64 began = monotonic_ns();
+
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave   : { leaving = true; },
+                Input::Down(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_SPACE) { show.finished = true; }
+                },
+                Input::Up(key) : {},
+                Input::Other   : {},
+            }
+        }
+        if (show.finished)
+        {
+            seed = (seed + 1) % 100000;
+            show = Show::with(seed, stars);
+            Gpu::load(&mut gpu, &show.sim);
+            shed(&mut show.sim);
+            last = monotonic_ns();
+        }
+
+        u64 now = monotonic_ns();
+        owed += now - last;
+        last = now;
+        // With a count of frames, one step a picture. Otherwise the
+        // clock says how many steps are due, two at most: a card that
+        // cannot draw sixty pictures a second draws thirty and the
+        // story keeps its pace.
+        u64 due = if (frames_wanted > 0) { 1 } else { min(owed / STEP_NS, 2) };
+        if (frames_wanted > 0 || owed > STEP_NS * 4) { owed = 0; }
+        else { owed -= due * STEP_NS; }
+        if (paused) { due = 0; }
+        foreach (k in 0..due)
+        {
+            if (!show.finished)
+            {
+                // The card moves the stars, the processor the two centres.
+                Gpu::move_stars(&mut gpu, show.sim.a, show.sim.b);
+                Show::frame(&mut show);
+            }
+            frames += 1;
+        }
+        if (frames_wanted > 0 && frames >= frames_wanted) { leaving = true; }
+
+        draw(&show, &gpu, &mut canvas);
+        Card::show(&card, &gpu);
+        if (every > 0 && frames % every == 0 && due > 0)
+        {
+            if (Some(path) = &save_to)
+            {
+                String name = String::new();
+                String::appendf(&mut name, "%s.%d.ppm", path, frames);
+                _ = save(&name, &Gpu::picture(&gpu), narrow<usize>(PW));
+            }
+        }
+        if (due == 0) { sleep_ms(1); }
+    }
+
+    if (Some(path) = save_to)
+    {
+        if (Err(e) = save(&path, &Gpu::picture(&gpu), narrow<usize>(PW)))
+        {
+            eprintf("galaxiesV2: %s: %s\n", &path, FileError::text(&e));
+            exit(1);
+        }
+    }
+    if (frames_wanted > 0)
+    {
+        unsafe
+        {
+            glFinish();
+        }
+        printf("seed %d: %d frames in %d ms, %d million years, centres %f apart\n", seed, frames, (monotonic_ns() - began) / 1000000,
+               to_int<u64>(show.sim.time * MYR), separation(&show.sim));
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+// The separation at the first near pass: the least before it grows again.
+fn first_pass(ref<Sim, exclusive> s) : f64
+{
+    f64 least = separation(s);
+    foreach (n in 0..4000)
+    {
+        Sim::step(s);
+        f64 now = separation(s);
+        if (now > least + 0.01) { return least; }
+        least = min(least, now);
+    }
+    least
+}
+
+unittest "two centres alone keep their energy, their turning and their middle, and pass as near as the sums say"
+{
+    Sim s = Sim::bare(1.0, 0.5, 1.5, 0.3);
+    s.drag = 0.0;
+    // Falling from rest far away: no energy to spare.
+    assert(abs(energy(&s)) < 1.0e-12 && separation(&s) == APART);
+    f64 turning = (s.b.x - s.a.x) * (s.b.vy - s.a.vy) - (s.b.y - s.a.y) * (s.b.vx - s.a.vx);
+    // Square root of 2 (m1 + m2) q, for q = 1.5.
+    assert(abs(turning - sqrt(2.0 * 1.5 * 1.5)) < 1.0e-9, "turning %f", turning);
+    f64 least = APART;
+    foreach (n in 0..1500)
+    {
+        Sim::step(&mut s);
+        least = min(least, separation(&s));
+        assert(abs(energy(&s)) < 2.0e-4, "energy %f at step %d", energy(&s), n);
+        f64 now = (s.b.x - s.a.x) * (s.b.vy - s.a.vy) - (s.b.y - s.a.y) * (s.b.vx - s.a.vx);
+        assert(abs(now - turning) < 1.0e-9);
+        // The pair's middle and its motion stay where they were: nowhere.
+        assert(abs(s.a.mass * s.a.x + s.b.mass * s.b.x) < 1.0e-9 && abs(s.a.mass * s.a.vy + s.b.mass * s.b.vy) < 1.0e-9);
+    }
+    // Where the inward speed is nothing, r * r = q * sqrt(r * r + soft * soft):
+    // for q = 1.5 and soft = 0.3, r = 1.5286.
+    assert(abs(least - 1.5286) < 0.003, "nearest %f", least);
+    // And having passed, with nothing to slow them they part for good.
+    assert(separation(&s) > 8.0 && s.merged_at < 0.0);
+}
+
+unittest "with the drag, every pair swings past, comes back and merges"
+{
+    foreach (seed in 1..25: u64)
+    {
+        Sim s = Sim::new(seed, 0);
+        assert(s.b.mass >= 0.5 && s.b.mass < 1.0 && s.a.mass == 1.0);
+        f64 pass = first_pass(&mut s);
+        assert(pass > 1.2 && pass < 2.0, "seed %d passes at %f", seed, pass);
+        f64 widest = 0.0;
+        while (s.merged_at < 0.0)
+        {
+            Sim::step(&mut s);
+            widest = max(widest, separation(&s));
+            assert(s.time < 110.0, "seed %d has not merged", seed);
+            assert(abs(s.a.mass * s.a.x + s.b.mass * s.b.x) < 1.0e-9);
+        }
+        // They part again before they merge, and it takes a while.
+        assert(widest > 2.0 && widest < APART && s.merged_at > 20.0, "seed %d: out to %f, merged at %f", seed, widest, s.merged_at);
+        foreach (n in 0..500) { Sim::step(&mut s); }
+        assert(separation(&s) < 0.3);
+    }
+}
+
+unittest "a star on a circle about a centre stays on it and comes round on time"
+{
+    foreach (which in 0..3: usize)
+    {
+        f64 r = if (which == 0) { 0.15 } else if (which == 1) { 0.5 } else { 1.2 };
+        // The second centre is a speck, far off.
+        Sim s = Sim::bare(1.0, 1.0e-12, 1.5, 0.0);
+        s.drag = 0.0;
+        f64 v = round_speed(1.0, r);
+        Vec::push(&mut s.x, s.a.x + r);
+        Vec::push(&mut s.y, s.a.y);
+        Vec::push(&mut s.z, s.a.z);
+        Vec::push(&mut s.vx, s.a.vx);
+        Vec::push(&mut s.vy, s.a.vy + v);
+        Vec::push(&mut s.vz, 0.0);
+        Vec::push(&mut s.tint, 0xFFFFFF);
+        settle(&mut s);
+        usize steps = to_int<usize>(2.0 * PI * r / v / DT + 0.5);
+        foreach (n in 0..steps)
+        {
+            Sim::step(&mut s);
+            f64 now = sqrt((s.x[0] - s.a.x) * (s.x[0] - s.a.x) + (s.y[0] - s.a.y) * (s.y[0] - s.a.y));
+            assert(abs(now - r) < 0.02 * r + 0.002, "radius %f became %f", r, now);
+        }
+        // Once round: back where it began, to within a step or two's travel.
+        assert(abs(s.x[0] - s.a.x - r) < 0.05 * r + 0.01 && abs(s.y[0] - s.a.y) < 3.0 * v * DT, "after a turn at %f", r);
+        assert(s.z[0] == 0.0);
+    }
+    // At the middle the pull is spread out; far off it is a point's.
+    assert(abs(round_speed(1.0, 100.0) - 0.1) < 1.0e-5 && round_speed(1.0, 0.01) < 0.12 && round_speed(4.0, 1.0) == 2.0 * round_speed(1.0, 1.0));
+}
+
+unittest "a galaxy is a turning disc about its centre, and the same seed is the same pair"
+{
+    Sim s = Sim::new(5, 8000);
+    assert(Vec::len(&s.x) == 8000 && Vec::len(&s.vz) == 8000 && Vec::len(&s.tint) == 8000);
+    // Shared by mass.
+    assert(abs(to_float<f64>(s.of_a) - 8000.0 / (1.0 + s.b.mass)) < 1.0);
+    foreach (half in 0..2: usize)
+    {
+        Core c = if (half == 0) { s.a } else { s.b };
+        usize from = if (half == 0) { 0 } else { s.of_a };
+        usize to = if (half == 0) { s.of_a } else { 8000 };
+        f64 reach = 1.05 * sqrt(c.mass) + 0.06;
+        // The turning of all the stars together, about the centre.
+        f64 lx = 0.0;
+        f64 ly = 0.0;
+        f64 lz = 0.0;
+        foreach (i in from..to)
+        {
+            f64 x = s.x[i] - c.x;
+            f64 y = s.y[i] - c.y;
+            f64 z = s.z[i] - c.z;
+            f64 vx = s.vx[i] - c.vx;
+            f64 vy = s.vy[i] - c.vy;
+            f64 vz = s.vz[i] - c.vz;
+            f64 r = sqrt(x * x + y * y + z * z);
+            assert(r > 0.02 && r <= reach, "a star %f from its centre", r);
+            // Bound to its centre everywhere, and away from the very
+            // middle (where the disc is as thick as it is wide) moving
+            // at the circular speed there, to a tenth.
+            f64 speed = sqrt(vx * vx + vy * vy + vz * vz);
+            assert(0.5 * speed * speed < c.mass / sqrt(r * r + HALO * HALO));
+            if (r > 0.15) { assert(abs(speed - round_speed(c.mass, r)) < 0.1 * round_speed(c.mass, r) + 0.03); }
+            assert(s.tint[i] != 0);
+            lx += y * vz - z * vy;
+            ly += z * vx - x * vz;
+            lz += x * vy - y * vx;
+        }
+        // Seven in eight turn one way about one axis: the sum is nearly
+        // as long as if all did.
+        f64 total = sqrt(lx * lx + ly * ly + lz * lz) / to_float<f64>(to - from);
+        assert(total > 0.25, "a galaxy's turning is %f a star", total);
+    }
+    Sim again = Sim::new(5, 8000);
+    Sim other = Sim::new(6, 8000);
+    foreach (n in 0..50)
+    {
+        Sim::step(&mut s);
+        Sim::step(&mut again);
+    }
+    bool differs = other.b.mass != s.b.mass;
+    foreach (i in 0..8000) { assert(s.x[i] == again.x[i] && s.vy[i] == again.vy[i]); }
+    assert(differs && s.time == again.time && abs(s.time - 1.0) < 1.0e-9);
+}
+
+unittest "the near pass draws stars out into tails, and not before"
+{
+    Sim s = Sim::new(3, 20000);
+    foreach (n in 0..350) { Sim::step(&mut s); }
+    assert(flung(&s, 3.0) == 0 && separation(&s) < 4.0);
+    foreach (n in 0..650) { Sim::step(&mut s); }
+    // A billion years on, some hundreds are more than 3 from either centre.
+    usize out = flung(&s, 3.0);
+    assert(out > 200 && out < 6000, "%d stars flung", out);
+    // Nothing has gone off to a silly distance or become not a number.
+    foreach (i in 0..20000) { assert(abs(s.x[i]) < 200.0 && abs(s.y[i]) < 200.0 && abs(s.z[i]) < 200.0); }
+}
+
+unittest "a point is put in the picture where the camera's place says"
+{
+    View v = View { .round = 0.0, .tip = 0.0, .half = 8.0 };
+    array<f64, 3> at = project(v, 0.0, 0.0, 0.0);
+    assert(at[0] == 320.0 && at[1] == 200.0 && at[2] == CAMERA);
+    // Looking straight down: 8 across is the picture's edge, and y is up.
+    at = project(v, 8.0, 0.0, 0.0);
+    assert(abs(at[0] - 640.0) < 1.0e-9 && at[1] == 200.0);
+    at = project(v, 0.0, 4.0, 0.0);
+    assert(at[0] == 320.0 && abs(at[1] - 40.0) < 1.0e-9);
+    // Nearer the camera is larger.
+    at = project(v, 4.0, 0.0, 8.0);
+    assert(abs(at[0] - 640.0) < 1.0e-9 && at[2] == 8.0);
+    // A quarter turn of the camera takes the x axis to up the picture.
+    v.round = PI / 2.0;
+    at = project(v, 4.0, 0.0, 0.0);
+    assert(abs(at[0] - 320.0) < 1.0e-9 && abs(at[1] - 40.0) < 1.0e-9);
+    // Tipped right over, the z axis is down the picture and y points away.
+    v.round = 0.0;
+    v.tip = PI / 2.0;
+    at = project(v, 0.0, 0.0, 4.0);
+    assert(abs(at[1] - 360.0) < 1.0e-9 && abs(at[2] - CAMERA) < 1.0e-9);
+    at = project(v, 0.0, 4.0, 0.0);
+    assert(abs(at[1] - 200.0) < 1.0e-9 && abs(at[2] - 12.0) < 1.0e-9);
+}
+
+unittest "the show fades in, runs to the merger, fades out and says it is finished"
+{
+    Show s = Show::with(2, 1500);
+    assert(Show::fade(&s) == 0 && !s.finished && s.closing < 0);
+    foreach (n in 0..128) { Show::frame(&mut s); }
+    assert(Show::fade(&s) == 256 && abs(s.sim.time - 128.0 * DT) < 1.0e-9);
+    u64 frames = 128;
+    u32 lowest = 256;
+    while (!s.finished)
+    {
+        Show::frame(&mut s);
+        frames += 1;
+        // The camera stays above the plane and takes in between 3.9 and 7.
+        assert(s.view.tip > 0.5 && s.view.tip < 1.2 && s.view.half > 3.8 && s.view.half < 7.0);
+        if (s.closing >= 0) { lowest = min(lowest, Show::fade(&s)); }
+        assert(frames < 6000);
+    }
+    // Nine time units after the merger, then two seconds of fading.
+    assert(s.sim.merged_at > 0.0 && s.sim.time > s.sim.merged_at + 9.0 && s.sim.time < s.sim.merged_at + 9.0 + 125.0 * DT);
+    assert(lowest == 0 && frames > 1500, "%d frames", frames);
+}
+
+unittest "a key event's bytes are read where SDL2 puts them"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 1;           // SDL_QUIT, 0x100
+    assert(match (decode(&e)) { Input::Leave : true, _ : false });
+    e[1] = 3;           // SDL_KEYDOWN, 0x300; space is 32
+    e[20] = 32;
+    assert(match (decode(&e)) { Input::Down(k) : k == KEY_SPACE, _ : false });
+    e[0] = 1;           // SDL_KEYUP, 0x301
+    assert(match (decode(&e)) { Input::Up(k) : k == KEY_SPACE, _ : false });
+    e[1] = 4;           // a mouse movement, 0x400, is nothing here
+    assert(match (decode(&e)) { Input::Other : true, _ : false });
+}
+
+unittest "with its stars given to the card, the show runs the same course"
+{
+    Show with = Show::with(5, 800);
+    Show without = Show::with(5, 800);
+    shed(&mut without.sim);
+    assert(Vec::len(&without.sim.x) == 0 && without.sim.of_a == with.sim.of_a);
+    foreach (n in 0..2500)
+    {
+        Show::frame(&mut with);
+        Show::frame(&mut without);
+    }
+    // The centres feel no star, so nothing of their path may differ.
+    assert(with.sim.a.x == without.sim.a.x && with.sim.b.vy == without.sim.b.vy && with.sim.time == without.sim.time);
+    assert(with.sim.merged_at == without.sim.merged_at && with.view.half == without.view.half);
+}
+
+unittest "the far stars are directions, most of them faint, and each shader is whole"
+{
+    Vec<f32> at = sky_stars();
+    Vec<u32> tints = sky_tints();
+    assert(Vec::len(&at) == SKY * 3 && Vec::len(&tints) == SKY);
+    usize faint = 0;
+    foreach (k in 0..SKY)
+    {
+        f64 x = to_float<f64>(at[k * 3]);
+        f64 y = to_float<f64>(at[k * 3 + 1]);
+        f64 z = to_float<f64>(at[k * 3 + 2]);
+        assert(abs(x * x + y * y + z * z - 1.0) < 1.0e-5);
+        if ((tints[k] >> 8) & 255 < 100) { faint += 1; }
+    }
+    assert(faint > SKY * 3 / 5 && faint < SKY);
+    // Lines joined with a new line after each, the version first.
+    String text = joined(&["a", "bc"]);
+    assert(text == "a\nbc\n");
+    Vec<String> shaders = Vec::new();
+    Vec::push(&mut shaders, mover_vertex());
+    Vec::push(&mut shaders, nothing_fragment());
+    Vec::push(&mut shaders, painter_vertex());
+    Vec::push(&mut shaders, heavens_vertex());
+    Vec::push(&mut shaders, star_fragment());
+    Vec::push(&mut shaders, whole_vertex());
+    Vec::push(&mut shaders, shrinker_fragment());
+    Vec::push(&mut shaders, blurrer_fragment());
+    Vec::push(&mut shaders, finisher_fragment());
+    foreach (s in &shaders)
+    {
+        assert(StringView::starts_with(s, "#version 330 core\n") && StringView::ends_with(s, "}\n"));
+    }
+}
