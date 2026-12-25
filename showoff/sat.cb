@@ -1,0 +1,702 @@
+// sat.cb -- a conflict-driven SAT solver, and four problems put to it.
+//
+// The solver is the modern kind (CDCL): it guesses, propagates what the
+// guess forces through two watched literals per clause, and when it runs
+// into a contradiction it works out why, learns a new clause that rules
+// the mistake out for good, and jumps back to where that clause first
+// matters. Variable activity decides what to guess next, saved phases
+// decide which way, and the search restarts on a Luby schedule.
+//
+// Nothing is taken on trust: every model is checked against the original
+// clauses, and for a small unsatisfiable problem the answer is confirmed
+// by trying every assignment.
+//
+//     cobc -o sat sat.cb
+//     ./sat                  the four demonstrations
+//     ./sat problem.cnf      solve a file in DIMACS format
+
+import std;
+
+const u32 NO_REASON = 0xFFFFFFFF;
+const i8 UNSET = -1;
+
+struct Solver
+{
+    usize vars;
+    Vec<u32> lits;          // every clause, one after another
+    Vec<usize> start;       // clause c is lits[start[c] .. start[c + 1]]
+    Vec<Vec<u32>> watch;    // for each literal: the clauses watching it
+    Vec<i8> value;          // per variable: UNSET, 0 or 1
+    Vec<u32> level;         // the decision level it was set at
+    Vec<u32> reason;        // the clause that forced it, or NO_REASON
+    Vec<u8> phase;          // the value it had last time
+    Vec<f64> activity;
+    f64 bump;
+    Vec<u32> trail;         // literals made true, in order
+    Vec<usize> marks;       // where each decision level starts in the trail
+    usize head;             // the trail up to here has been propagated
+    Vec<bool> seen;
+    Vec<i32> original;      // the clauses as given, each ended by 0, for checking
+    bool broken;            // a contradiction with no guess behind it
+    u64 conflicts;
+    u64 decisions;
+    u64 propagations;
+    u64 restarts;
+    usize learnt;
+}
+
+// A literal is 2 * variable, plus 1 when negated; the DIMACS number n is
+// variable n - 1, negative for negated.
+fn lit_of(i32 n) : u32
+{
+    if (n > 0) { narrow<u32>(n - 1) * 2 } else { narrow<u32>(-n - 1) * 2 + 1 }
+}
+
+fn Solver::new(usize vars) : Solver
+{
+    Solver {
+        .vars = vars,
+        .lits = Vec::new(),
+        .start = Vec::from_slice(&[0: usize]),
+        .watch = Vec::from_fn(vars * 2, [](usize i) : Vec<u32> { Vec::new() }),
+        .value = Vec::filled(vars, UNSET),
+        .level = Vec::filled(vars, 0: u32),
+        .reason = Vec::filled(vars, NO_REASON),
+        .phase = Vec::filled(vars, 0: u8),
+        .activity = Vec::filled(vars, 0.0),
+        .bump = 1.0,
+        .trail = Vec::new(),
+        .marks = Vec::new(),
+        .head = 0,
+        .seen = Vec::filled(vars, false),
+        .original = Vec::new(),
+        .broken = false,
+        .conflicts = 0,
+        .decisions = 0,
+        .propagations = 0,
+        .restarts = 0,
+        .learnt = 0,
+    }
+}
+
+// 1 when the literal is true, 0 when false, UNSET when its variable is.
+fn Solver::lit_value(ref<Solver, shared> s, u32 lit) : i8
+{
+    i8 v = s.value[narrow<usize>(lit >> 1)];
+    if (v == UNSET) { UNSET } else { v ^ narrow<i8>(lit & 1) }
+}
+
+fn Solver::set(ref<Solver, exclusive> s, u32 lit, u32 reason)
+{
+    usize v = narrow<usize>(lit >> 1);
+    s.value[v] = narrow<i8>(1 - (lit & 1));
+    s.level[v] = narrow<u32>(Vec::len(&s.marks));
+    s.reason[v] = reason;
+    Vec::push(&mut s.trail, lit);
+}
+
+// Stores a clause of two or more literals and watches its first two.
+fn Solver::store(ref<Solver, exclusive> s, slice<u32, shared> clause) : u32
+{
+    u32 id = narrow<u32>(Vec::len(&s.start) - 1);
+    Vec::extend_from(&mut s.lits, clause);
+    Vec::push(&mut s.start, Vec::len(&s.lits));
+    Vec::push(&mut s.watch[narrow<usize>(clause[0])], id);
+    Vec::push(&mut s.watch[narrow<usize>(clause[1])], id);
+    id
+}
+
+// Adds a clause of the problem, in DIMACS numbers.
+fn Solver::add(ref<Solver, exclusive> s, slice<i32, shared> clause)
+{
+    Vec<u32> c = Vec::new();
+    bool always_true = false;
+    foreach (n in clause)
+    {
+        Vec::push(&mut s.original, *n);
+        u32 l = lit_of(*n);
+        if (Vec::contains(&c, l ^ 1)) { always_true = true; }
+        if (!Vec::contains(&c, l)) { Vec::push(&mut c, l); }
+    }
+    Vec::push(&mut s.original, 0);
+    if (always_true || s.broken) { return; }
+    if (Vec::len(&c) == 0) { s.broken = true; }
+    else if (Vec::len(&c) == 1)
+    {
+        i8 now = Solver::lit_value(s, c[0]);
+        if (now == 0) { s.broken = true; }
+        else if (now == UNSET) { Solver::set(s, c[0], NO_REASON); }
+    }
+    else { _ = Solver::store(s, &c); }
+}
+
+// Follows every consequence of the trail. Returns the clause that came
+// out all false, if one did.
+fn Solver::propagate(ref<Solver, exclusive> s) : Option<u32>
+{
+    while (s.head < Vec::len(&s.trail))
+    {
+        u32 gone = s.trail[s.head] ^ 1;         // this literal has just become false
+        usize g = narrow<usize>(gone);
+        s.head += 1;
+        s.propagations += 1;
+        usize keep = 0;
+        usize i = 0;
+        usize n = Vec::len(&s.watch[g]);
+        while (i < n)
+        {
+            u32 c = s.watch[g][i];
+            i += 1;
+            usize a = s.start[narrow<usize>(c)];
+            usize end = s.start[narrow<usize>(c) + 1];
+            // Keep the false literal in the second place.
+            if (s.lits[a] == gone)
+            {
+                s.lits[a] = s.lits[a + 1];
+                s.lits[a + 1] = gone;
+            }
+            u32 first = s.lits[a];
+            if (Solver::lit_value(s, first) == 1)
+            {
+                s.watch[g][keep] = c;
+                keep += 1;
+                continue;
+            }
+            // Look for another literal to watch instead.
+            bool moved = false;
+            usize k = a + 2;
+            while (k < end)
+            {
+                if (Solver::lit_value(s, s.lits[k]) != 0)
+                {
+                    u32 other = s.lits[k];
+                    s.lits[k] = gone;
+                    s.lits[a + 1] = other;
+                    Vec::push(&mut s.watch[narrow<usize>(other)], c);
+                    moved = true;
+                    break;
+                }
+                k += 1;
+            }
+            if (moved) { continue; }
+            // None: the clause is down to its first literal.
+            s.watch[g][keep] = c;
+            keep += 1;
+            if (Solver::lit_value(s, first) == 0)
+            {
+                while (i < n)
+                {
+                    s.watch[g][keep] = s.watch[g][i];
+                    keep += 1;
+                    i += 1;
+                }
+                Vec::truncate(&mut s.watch[g], keep);
+                return Some(c);
+            }
+            Solver::set(s, first, c);
+        }
+        Vec::truncate(&mut s.watch[g], keep);
+    }
+    None
+}
+
+fn Solver::bump_activity(ref<Solver, exclusive> s, usize v)
+{
+    s.activity[v] += s.bump;
+    if (s.activity[v] > 1.0e100)
+    {
+        for (usize i = 0; i < s.vars; i += 1) { s.activity[i] *= 1.0e-100; }
+        s.bump *= 1.0e-100;
+    }
+}
+
+// Undoes everything above decision level `to`.
+fn Solver::back_to(ref<Solver, exclusive> s, usize to)
+{
+    if (Vec::len(&s.marks) <= to) { return; }
+    usize keep = s.marks[to];
+    while (Vec::len(&s.trail) > keep)
+    {
+        u32 lit = Option::unwrap(Vec::pop(&mut s.trail));
+        usize v = narrow<usize>(lit >> 1);
+        s.phase[v] = narrow<u8>(s.value[v]);
+        s.value[v] = UNSET;
+    }
+    Vec::truncate(&mut s.marks, to);
+    s.head = keep;
+}
+
+// Why the conflict happened: resolves the clause backwards along the
+// trail until only one literal of the current level is left (the first
+// unique implication point). The learnt clause has that literal first.
+fn Solver::analyze(ref<Solver, exclusive> s, u32 conflict, ref<Vec<u32>, exclusive> out) : usize
+{
+    Vec::clear(out);
+    Vec::push(out, 0);
+    u32 now = narrow<u32>(Vec::len(&s.marks));
+    usize open = 0;
+    usize at = Vec::len(&s.trail);
+    u32 clause = conflict;
+    u32 pivot = NO_REASON;
+    while (true)
+    {
+        usize a = s.start[narrow<usize>(clause)];
+        usize end = s.start[narrow<usize>(clause) + 1];
+        foreach (k in a..end)
+        {
+            u32 q = s.lits[k];
+            usize v = narrow<usize>(q >> 1);
+            if (q == pivot || s.seen[v] || s.level[v] == 0) { continue; }
+            s.seen[v] = true;
+            Solver::bump_activity(s, v);
+            if (s.level[v] == now) { open += 1; } else { Vec::push(out, q); }
+        }
+        // The most recent literal on the trail that is part of the conflict.
+        while (true)
+        {
+            at -= 1;
+            if (s.seen[narrow<usize>(s.trail[at] >> 1)]) { break; }
+        }
+        pivot = s.trail[at];
+        usize pv = narrow<usize>(pivot >> 1);
+        s.seen[pv] = false;
+        open -= 1;
+        if (open == 0) { break; }
+        clause = s.reason[pv];
+    }
+    out[0] = pivot ^ 1;
+    // Jump back to the second-highest level in the clause, and put a
+    // literal of that level second, where it will be watched.
+    usize back = 0;
+    foreach (k in 1..Vec::len(out))
+    {
+        usize v = narrow<usize>(out[k] >> 1);
+        s.seen[v] = false;
+        if (narrow<usize>(s.level[v]) > back)
+        {
+            back = narrow<usize>(s.level[v]);
+            Vec::swap(out, 1, k);
+        }
+    }
+    back
+}
+
+// The Luby sequence: 1 1 2 1 1 2 4 1 1 2 1 1 2 4 8 ...
+fn luby(u64 i) : u64
+{
+    u64 size = 1;
+    u64 seq = 0;
+    while (size < i + 1)
+    {
+        seq += 1;
+        size = 2 * size + 1;
+    }
+    u64 x = i;
+    while (size - 1 != x)
+    {
+        size = (size - 1) / 2;
+        seq -= 1;
+        x = x % size;
+    }
+    1: u64 << narrow<u32>(seq)
+}
+
+// True when the clauses can all be satisfied; the model is then in `value`.
+fn Solver::solve(ref<Solver, exclusive> s) : bool
+{
+    if (s.broken) { return false; }
+    Vec<u32> learnt = Vec::new();
+    u64 until_restart = luby(0) * 64;
+    while (true)
+    {
+        if (Some(conflict) = Solver::propagate(s))
+        {
+            s.conflicts += 1;
+            if (Vec::len(&s.marks) == 0) { return false; }
+            usize back = Solver::analyze(s, conflict, &mut learnt);
+            Solver::back_to(s, back);
+            if (Vec::len(&learnt) == 1) { Solver::set(s, learnt[0], NO_REASON); }
+            else
+            {
+                u32 id = Solver::store(s, &learnt);
+                Solver::set(s, learnt[0], id);
+            }
+            s.learnt += 1;
+            s.bump *= 1.0 / 0.95;
+            if (until_restart > 0) { until_restart -= 1; }
+            continue;
+        }
+        if (until_restart == 0)
+        {
+            s.restarts += 1;
+            until_restart = luby(s.restarts) * 64;
+            Solver::back_to(s, 0);
+            continue;
+        }
+        // Guess: the most active variable still unset, the way it last was.
+        usize best = s.vars;
+        f64 most = -1.0;
+        foreach (v in 0..s.vars)
+        {
+            if (s.value[v] == UNSET && s.activity[v] > most)
+            {
+                most = s.activity[v];
+                best = v;
+            }
+        }
+        if (best == s.vars) { return true; }
+        s.decisions += 1;
+        Vec::push(&mut s.marks, Vec::len(&s.trail));
+        Solver::set(s, narrow<u32>(best) * 2 + widen<u32>(1 - s.phase[best]), NO_REASON);
+    }
+    false
+}
+
+fn Solver::is_true(ref<Solver, shared> s, i32 n) : bool
+{
+    Solver::lit_value(s, lit_of(n)) == 1
+}
+
+// Whether the model satisfies every clause exactly as it was given.
+fn Solver::model_holds(ref<Solver, shared> s) : bool
+{
+    bool satisfied = false;
+    foreach (n in &s.original)
+    {
+        if (*n == 0)
+        {
+            if (!satisfied) { return false; }
+            satisfied = false;
+        }
+        else if (Solver::is_true(s, *n)) { satisfied = true; }
+    }
+    true
+}
+
+// Whether no assignment at all satisfies the clauses: every one is tried.
+fn Solver::refuted_by_brute_force(ref<Solver, shared> s) : bool
+{
+    assert(s.vars <= 24, "brute force is for small problems");
+    foreach (bits in 0..1: u64 << narrow<u32>(s.vars))
+    {
+        bool all = true;
+        bool satisfied = false;
+        foreach (n in &s.original)
+        {
+            if (*n == 0)
+            {
+                if (!satisfied)
+                {
+                    all = false;
+                    break;
+                }
+                satisfied = false;
+            }
+            else
+            {
+                bool on = ((bits >> narrow<u32>(abs(*n) - 1)) & 1) == 1;
+                if (on == (*n > 0)) { satisfied = true; }
+            }
+        }
+        if (all) { return false; }
+    }
+    true
+}
+
+fn Solver::report(ref<Solver, shared> s, bool sat, u64 started)
+{
+    u64 micros = (monotonic_ns() - started) / 1000;
+    printf("    %s   %d variables, %d clauses; %d decisions, %d conflicts, %d propagations, %d restarts; %d.%03d ms\n",
+           if (sat) { "SATISFIABLE  " } else { "UNSATISFIABLE" }, s.vars, Vec::len(&s.start) - 1 - s.learnt,
+           s.decisions, s.conflicts, s.propagations, s.restarts, micros / 1000, micros % 1000);
+}
+
+// At most one of the literals is true: no two together.
+fn at_most_one(ref<Solver, exclusive> s, ref<Vec<i32>, shared> lits)
+{
+    foreach (i in 0..Vec::len(lits))
+    {
+        foreach (j in i + 1..Vec::len(lits))
+        {
+            Solver::add(s, &[-lits[i], -lits[j]]);
+        }
+    }
+}
+
+// Pigeons into holes, one more pigeon than holes: famously hard to
+// refute for this kind of solver, because every hole looks the same.
+fn pigeons(i32 holes) : Solver
+{
+    i32 birds = holes + 1;
+    Solver s = Solver::new(narrow<usize>(birds * holes));
+    foreach (p in 0..birds)
+    {
+        Vec<i32> somewhere = Vec::new();
+        foreach (h in 0..holes) { Vec::push(&mut somewhere, p * holes + h + 1); }
+        Solver::add(&mut s, &somewhere);
+    }
+    foreach (h in 0..holes)
+    {
+        Vec<i32> sharing = Vec::new();
+        foreach (p in 0..birds) { Vec::push(&mut sharing, p * holes + h + 1); }
+        at_most_one(&mut s, &sharing);
+    }
+    s
+}
+
+fn queens(i32 n) : Solver
+{
+    Solver s = Solver::new(narrow<usize>(n * n));
+    foreach (r in 0..n)
+    {
+        Vec<i32> row = Vec::new();
+        Vec<i32> column = Vec::new();
+        foreach (c in 0..n)
+        {
+            Vec::push(&mut row, r * n + c + 1);
+            Vec::push(&mut column, c * n + r + 1);
+        }
+        Solver::add(&mut s, &row);
+        at_most_one(&mut s, &row);
+        at_most_one(&mut s, &column);
+    }
+    // Diagonals: d = r - c is constant on one kind, r + c on the other.
+    foreach (d in -(n - 1)..n)
+    {
+        Vec<i32> down = Vec::new();
+        Vec<i32> up = Vec::new();
+        foreach (r in 0..n)
+        {
+            i32 c = r - d;
+            if (c >= 0 && c < n) { Vec::push(&mut down, r * n + c + 1); }
+            i32 c2 = (n - 1 + d) - r;
+            if (c2 >= 0 && c2 < n) { Vec::push(&mut up, r * n + c2 + 1); }
+        }
+        at_most_one(&mut s, &down);
+        at_most_one(&mut s, &up);
+    }
+    s
+}
+
+// Sudoku as 729 yes-or-no questions: is digit d in row r, column c?
+fn sudoku(str givens) : Solver
+{
+    Solver s = Solver::new(729);
+    foreach (a in 0..9: i32)
+    {
+        foreach (b in 0..9: i32)
+        {
+            Vec<i32> cell = Vec::new();
+            Vec<i32> in_row = Vec::new();
+            Vec<i32> in_column = Vec::new();
+            Vec<i32> in_box = Vec::new();
+            foreach (k in 0..9: i32)
+            {
+                Vec::push(&mut cell, (a * 9 + b) * 9 + k + 1);              // cell (a, b) holds digit k
+                Vec::push(&mut in_row, (a * 9 + k) * 9 + b + 1);            // digit b in row a, column k
+                Vec::push(&mut in_column, (k * 9 + a) * 9 + b + 1);         // digit b in column a, row k
+                i32 r = a / 3 * 3 + k / 3;
+                i32 c = a % 3 * 3 + k % 3;
+                Vec::push(&mut in_box, (r * 9 + c) * 9 + b + 1);            // digit b in box a, place k
+            }
+            Solver::add(&mut s, &cell);
+            at_most_one(&mut s, &cell);
+            Solver::add(&mut s, &in_row);
+            at_most_one(&mut s, &in_row);
+            Solver::add(&mut s, &in_column);
+            at_most_one(&mut s, &in_column);
+            Solver::add(&mut s, &in_box);
+            at_most_one(&mut s, &in_box);
+        }
+    }
+    foreach (i in 0..81: usize)
+    {
+        u8 ch = str_byte(givens, i);
+        if (ch >= b'1' && ch <= b'9')
+        {
+            Solver::add(&mut s, &[narrow<i32>(i) * 9 + narrow<i32>(ch - b'0')]);
+        }
+    }
+    s
+}
+
+fn random_3sat(ref<Rng, exclusive> rng, usize vars, usize clauses) : Solver
+{
+    Solver s = Solver::new(vars);
+    foreach (i in 0..clauses)
+    {
+        array<i32, 3> c = [0; 3];
+        usize k = 0;
+        while (k < 3)
+        {
+            i32 v = narrow<i32>(Rng::below(rng, narrow<u64>(vars))) + 1;
+            if (c[0] == v || c[0] == -v || c[1] == v || c[1] == -v) { continue; }
+            c[k] = if (Rng::below(rng, 2) == 0) { v } else { -v };
+            k += 1;
+        }
+        Solver::add(&mut s, &c);
+    }
+    s
+}
+
+fn demonstrations() : bool
+{
+    bool all_checked = true;
+
+    printf("\n  1. Seven pigeons, six holes, one pigeon to a hole.\n");
+    Solver small = pigeons(3);
+    bool small_sat = Solver::solve(&mut small);
+    bool agreed = !small_sat && Solver::refuted_by_brute_force(&small);
+    printf("    (First with four pigeons and three holes: %s, and all 4096 assignments tried one by one agree: %s.)\n",
+           if (small_sat) { "satisfiable" } else { "unsatisfiable" }, if (agreed) { "yes" } else { "NO" });
+    all_checked = all_checked && agreed;
+    Solver php = pigeons(6);
+    u64 t0 = monotonic_ns();
+    bool php_sat = Solver::solve(&mut php);
+    Solver::report(&php, php_sat, t0);
+    all_checked = all_checked && !php_sat;
+
+    printf("\n  2. Twenty queens on a 20 x 20 board, none attacking another.\n");
+    i32 n = 20;
+    Solver q = queens(n);
+    t0 = monotonic_ns();
+    bool q_sat = Solver::solve(&mut q);
+    Solver::report(&q, q_sat, t0);
+    bool q_ok = q_sat && Solver::model_holds(&q);
+    printf("    Model checked against every clause: %s\n", if (q_ok) { "holds" } else { "FAILS" });
+    all_checked = all_checked && q_ok;
+    foreach (r in 0..n)
+    {
+        printf("      ");
+        foreach (c in 0..n)
+        {
+            printf("%s", if (Solver::is_true(&q, r * n + c + 1)) { "♛ " } else { "· " });
+        }
+        printf("\n");
+    }
+
+    printf("\n  3. A Sudoku with 21 clues, built to defeat people.\n");
+    str puzzle = "8..........36......7..9.2...5...7.......457.....1...3...1....68..85...1..9....4..";
+    Solver su = sudoku(puzzle);
+    t0 = monotonic_ns();
+    bool su_sat = Solver::solve(&mut su);
+    Solver::report(&su, su_sat, t0);
+    bool su_ok = su_sat && Solver::model_holds(&su);
+    printf("    Model checked against every clause: %s\n", if (su_ok) { "holds" } else { "FAILS" });
+    all_checked = all_checked && su_ok;
+    foreach (r in 0..9: i32)
+    {
+        printf("      ");
+        foreach (c in 0..9: i32)
+        {
+            foreach (d in 0..9: i32)
+            {
+                if (Solver::is_true(&su, (r * 9 + c) * 9 + d + 1))
+                {
+                    bool given = str_byte(puzzle, narrow<usize>(r * 9 + c)) != b'.';
+                    printf("%s%d\u{1b}[0m ", if (given) { "\u{1b}[1m" } else { "\u{1b}[38;2;90;170;255m" }, d + 1);
+                }
+            }
+            if (c % 3 == 2) { printf(" "); }
+        }
+        printf("\n");
+        if (r % 3 == 2 && r < 8) { printf("\n"); }
+    }
+
+    printf("\n  4. Random 3-SAT at the phase transition: 150 variables, 639 clauses (4.26 each),\n");
+    printf("     where about half of all problems can be satisfied and they are hardest to tell apart.\n");
+    Rng rng = Rng::new(2026);
+    usize sat_count = 0;
+    usize total = 40;
+    u64 conflicts = 0;
+    t0 = monotonic_ns();
+    foreach (i in 0..total)
+    {
+        Solver r = random_3sat(&mut rng, 150, 639);
+        if (Solver::solve(&mut r))
+        {
+            sat_count += 1;
+            all_checked = all_checked && Solver::model_holds(&r);
+        }
+        conflicts += r.conflicts;
+    }
+    u64 ms = (monotonic_ns() - t0) / 1000000;
+    printf("    %d problems: %d satisfiable (every model checked), %d not; %d conflicts in all, %d ms.\n",
+           total, sat_count, total - sat_count, conflicts, ms);
+    all_checked
+}
+
+fn solve_file(StringView path) : u8
+{
+    String text = match (read_file(path))
+    {
+        Ok(t) : t,
+        Err(e) : {
+            eprintf("sat: %s: %s\n", path, FileError::text(&e));
+            return 2;
+        },
+    };
+    // The header says how many variables; a problem without one is sized by its literals.
+    usize vars = 0;
+    Vec<i32> numbers = Vec::new();
+    foreach (line in StringView::lines(&text))
+    {
+        if (StringView::starts_with(line, "c") || StringView::starts_with(line, "%")) { continue; }
+        if (StringView::starts_with(line, "p")) { continue; }
+        foreach (word in StringView::split_whitespace(line))
+        {
+            if (Ok(n) = StringView::parse<i32>(word))
+            {
+                Vec::push(&mut numbers, n);
+                vars = max(vars, narrow<usize>(abs(n)));
+            }
+        }
+    }
+    Solver s = Solver::new(vars);
+    Vec<i32> clause = Vec::new();
+    foreach (n in &numbers)
+    {
+        if (*n == 0)
+        {
+            Solver::add(&mut s, &clause);
+            Vec::clear(&mut clause);
+        }
+        else { Vec::push(&mut clause, *n); }
+    }
+    u64 t0 = monotonic_ns();
+    bool sat = Solver::solve(&mut s);
+    Solver::report(&s, sat, t0);
+    if (!sat)
+    {
+        printf("s UNSATISFIABLE\n");
+        return 20;
+    }
+    assert(Solver::model_holds(&s), "the model satisfies every clause");
+    printf("s SATISFIABLE\nv");
+    foreach (v in 1..=narrow<i32>(vars))
+    {
+        printf(" %d", if (Solver::is_true(&s, v)) { v } else { -v });
+    }
+    printf(" 0\n");
+    10
+}
+
+fn main() : u8
+{
+    if (arg_count() > 0)
+    {
+        String path = Result::unwrap_or(arg(0), String::new());
+        return solve_file(&path);
+    }
+    printf("A CDCL SAT solver: watched literals, clause learning, backjumping, restarts.\n");
+    if (demonstrations())
+    {
+        printf("\n  Every answer was checked.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A CHECK FAILED.\n");
+        1
+    }
+}

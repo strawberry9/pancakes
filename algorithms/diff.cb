@@ -1,0 +1,626 @@
+// diff.cb -- the shortest edit script between two files (Myers, 1986), in linear space.
+//
+// What is the smallest set of lines to delete from one file and insert
+// into it to get another? The textbook answer fills a table with one
+// cell for every pair of lines, which for two files of 400,000 lines
+// is 160 billion cells. Myers' algorithm, the one behind diff and git,
+// looks at the problem as a walk across that table from one corner to
+// the other, where a diagonal step (two equal lines) is free and a step
+// right or down (a deletion or an insertion) costs one. It asks, for
+// D = 0, 1, 2, ...: how far can a walk with D paid steps get along each
+// diagonal? Only the furthest point per diagonal is kept, so the work
+// is proportional to (lines) x (differences), and little when the
+// files are alike.
+//
+// The refinement that makes the memory linear: run the search from
+// both corners at once; where the two meet is the middle of a best
+// walk (the "middle snake"). Split there and solve each half the same
+// way. Nothing but two arrays of furthest points is ever stored.
+//
+// The output is a unified diff, the format patch reads.
+//
+//     cobc -o diff diff.cb
+//     ./diff                   the demonstration
+//     ./diff OLD NEW           a unified diff; exit status 0 same, 1 different, 2 trouble
+//     cobc --unittest --run diff.cb
+
+import std;
+
+// ---------------------------------------------------------- the algorithm
+
+// What to do: which elements of the first sequence go, and which of the
+// second are new. Everything else pairs up, in order.
+struct Edits
+{
+    Vec<bool> removed;
+    Vec<bool> added;
+}
+
+// A run of equal elements in the middle of a shortest walk, from
+// (x, y) to (u, v), counted from the corner of the box being solved.
+struct Snake
+{
+    usize x;
+    usize y;
+    usize u;
+    usize v;
+}
+
+// Diagonal k is the set of points with x - y = k. A walk with d paid
+// steps inside an n by m box can only be on the diagonals between these.
+fn lowest(i64 d, i64 m) : i64
+{
+    -d + 2 * max(0, d - m)
+}
+
+fn highest(i64 d, i64 n) : i64
+{
+    d - 2 * max(0, d - n)
+}
+
+// The furthest x on diagonal k after one more paid step, given the
+// furthest points `v` reached with one step fewer on the diagonals
+// from `lo` to `hi`: a step down from diagonal k + 1 keeps x, a step
+// right from k - 1 adds one.
+fn step(slice<i64, shared> v, i64 off, i64 k, i64 lo, i64 hi) : i64
+{
+    bool from_above = k + 1 >= lo && k + 1 <= hi;
+    bool from_left = k - 1 >= lo && k - 1 <= hi;
+    i64 down = if (from_above) { v[narrow<usize>(off + k + 1)] } else { -1 };
+    i64 right = if (from_left) { v[narrow<usize>(off + k - 1)] + 1 } else { -1 };
+    max(down, right)
+}
+
+// The middle snake of the box a x b, both non-empty. `vf` and `vb` are
+// working space: the furthest points of the forward and backward searches.
+fn middle_snake(slice<u32, shared> a, slice<u32, shared> b, slice<i64, exclusive> vf, slice<i64, exclusive> vb) : Snake
+{
+    i64 n = narrow<i64>(slice_len(a));
+    i64 m = narrow<i64>(slice_len(b));
+    i64 delta = n - m;
+    bool odd = (delta & 1) != 0;
+    i64 off = narrow<i64>(slice_len(vf) / 2);
+    // Before any step both searches stand at their corner: as if they
+    // had come down from diagonal 1 at x = 0.
+    vf[narrow<usize>(off + 1)] = 0;
+    vb[narrow<usize>(off + 1)] = 0;
+    i64 d = 0;
+    while (true)
+    {
+        i64 lo = if (d == 0) { 1 } else { lowest(d - 1, m) };
+        i64 hi = if (d == 0) { 1 } else { highest(d - 1, n) };
+        // Forward, from the top left.
+        i64 k = lowest(d, m);
+        while (k <= highest(d, n))
+        {
+            i64 x = step(vf, off, k, lo, hi);
+            i64 y = x - k;
+            i64 x0 = x;
+            while (x < n && y < m && a[narrow<usize>(x)] == b[narrow<usize>(y)])
+            {
+                x += 1;
+                y += 1;
+            }
+            vf[narrow<usize>(off + k)] = x;
+            // The backward search, one step behind, on the same diagonal: have they met?
+            i64 kb = delta - k;
+            if (odd && d > 0 && kb >= lo && kb <= hi && x + vb[narrow<usize>(off + kb)] >= n)
+            {
+                return Snake { .x = narrow<usize>(x0), .y = narrow<usize>(x0 - k), .u = narrow<usize>(x), .v = narrow<usize>(y) };
+            }
+            k += 2;
+        }
+        // Backward, from the bottom right, in coordinates counted from that corner.
+        k = lowest(d, m);
+        while (k <= highest(d, n))
+        {
+            i64 x = step(vb, off, k, lo, hi);
+            i64 y = x - k;
+            i64 x0 = x;
+            while (x < n && y < m && a[narrow<usize>(n - 1 - x)] == b[narrow<usize>(m - 1 - y)])
+            {
+                x += 1;
+                y += 1;
+            }
+            vb[narrow<usize>(off + k)] = x;
+            i64 kf = delta - k;
+            if (!odd && kf >= lowest(d, m) && kf <= highest(d, n) && x + vf[narrow<usize>(off + kf)] >= n)
+            {
+                return Snake { .x = narrow<usize>(n - x), .y = narrow<usize>(m - y), .u = narrow<usize>(n - x0), .v = narrow<usize>(m - (x0 - k)) };
+            }
+            k += 2;
+        }
+        d += 1;
+    }
+    Snake { .x = 0, .y = 0, .u = 0, .v = 0 }
+}
+
+struct Work
+{
+    Vec<i64> vf;
+    Vec<i64> vb;
+}
+
+// Solves the box a[alo..ahi] x b[blo..bhi]: equal ends are stepped
+// over, an empty side settles the rest at once, and otherwise the
+// middle snake splits the box in two.
+fn solve(slice<u32, shared> a, slice<u32, shared> b, usize a_from, usize a_to, usize b_from, usize b_to, ref<Edits, exclusive> e,
+    ref<Work, exclusive> w)
+{
+    usize alo = a_from;
+    usize ahi = a_to;
+    usize blo = b_from;
+    usize bhi = b_to;
+    while (alo < ahi && blo < bhi && a[alo] == b[blo])
+    {
+        alo += 1;
+        blo += 1;
+    }
+    while (alo < ahi && blo < bhi && a[ahi - 1] == b[bhi - 1])
+    {
+        ahi -= 1;
+        bhi -= 1;
+    }
+    if (alo == ahi)
+    {
+        foreach (j in blo..bhi) { e.added[j] = true; }
+        return;
+    }
+    if (blo == bhi)
+    {
+        foreach (i in alo..ahi) { e.removed[i] = true; }
+        return;
+    }
+    Snake s = middle_snake(&a[alo..ahi], &b[blo..bhi], &mut w.vf, &mut w.vb);
+    solve(a, b, alo, alo + s.x, blo, blo + s.y, e, w);
+    solve(a, b, alo + s.u, ahi, blo + s.v, bhi, e, w);
+}
+
+// A shortest edit script from `a` to `b`.
+fn diff(slice<u32, shared> a, slice<u32, shared> b) : Edits
+{
+    usize n = slice_len(a);
+    usize m = slice_len(b);
+    Edits e = Edits { .removed = Vec::filled(n, false), .added = Vec::filled(m, false) };
+    Work w = Work { .vf = Vec::filled(2 * (n + m) + 4, 0: i64), .vb = Vec::filled(2 * (n + m) + 4, 0: i64) };
+    solve(a, b, 0, n, 0, m, &mut e, &mut w);
+    e
+}
+
+fn Edits::size(ref<Edits, shared> e) : usize
+{
+    usize count = 0;
+    foreach (r in &e.removed)
+    {
+        if (*r) { count += 1; }
+    }
+    foreach (r in &e.added)
+    {
+        if (*r) { count += 1; }
+    }
+    count
+}
+
+// Whether the script really turns a into b: what is kept of a, in
+// order, is exactly what is not new in b.
+fn Edits::sound(ref<Edits, shared> e, slice<u32, shared> a, slice<u32, shared> b) : bool
+{
+    if (Vec::len(&e.removed) != slice_len(a) || Vec::len(&e.added) != slice_len(b)) { return false; }
+    usize j = 0;
+    foreach (i in 0..slice_len(a))
+    {
+        if (e.removed[i]) { continue; }
+        while (j < slice_len(b) && e.added[j]) { j += 1; }
+        if (j == slice_len(b) || a[i] != b[j]) { return false; }
+        j += 1;
+    }
+    while (j < slice_len(b) && e.added[j]) { j += 1; }
+    j == slice_len(b)
+}
+
+// The size of the smallest script, by the textbook table (two rows of
+// it at a time): n + m less twice the longest common subsequence.
+fn smallest_by_table(slice<u32, shared> a, slice<u32, shared> b) : usize
+{
+    usize m = slice_len(b);
+    Vec<u32> above = Vec::filled(m + 1, 0: u32);
+    Vec<u32> row = Vec::filled(m + 1, 0: u32);
+    foreach (i in 0..slice_len(a))
+    {
+        foreach (j in 0..m) { row[j + 1] = if (a[i] == b[j]) { above[j] + 1 } else { max(above[j + 1], row[j]) }; }
+        foreach (j in 0..m + 1) { above[j] = row[j]; }
+    }
+    slice_len(a) + m - 2 * widen<usize>(above[m])
+}
+
+// ------------------------------------------------------------------ files
+
+// A text and where its lines start. A line includes its newline, so a
+// last line without one is a different line from the same words with one.
+struct Doc
+{
+    String text;
+    Vec<usize> starts;      // one more entry than there are lines
+}
+
+fn Doc::new(String text) : Doc
+{
+    Vec<usize> starts = Vec::from_slice(&[0: usize]);
+    usize n = StringView::len(&text);
+    foreach (i, c in StringView::as_bytes(&text))
+    {
+        if (*c == b'\n' && i + 1 < n) { Vec::push(&mut starts, i + 1); }
+    }
+    if (n > 0) { Vec::push(&mut starts, n); }
+    Doc { .text = text, .starts = starts }
+}
+
+fn Doc::lines(ref<Doc, shared> d) : usize
+{
+    Vec::len(&d.starts) - 1
+}
+
+fn Doc::line(ref<Doc, shared> d, usize i) : StringView from d
+{
+    &d.text[d.starts[i]..d.starts[i + 1]]
+}
+
+// Each line as a number, equal lines getting equal numbers, in both documents alike.
+fn Doc::numbers(ref<Doc, shared> d, ref<HashMap<String, u32>, exclusive> known) : Vec<u32>
+{
+    Vec<u32> out = Vec::new();
+    foreach (i in 0..Doc::lines(d))
+    {
+        u32 fresh = narrow<u32>(HashMap::len(known));
+        Vec::push(&mut out, *HashMap::entry(known, Doc::line(d, i), fresh));
+    }
+    out
+}
+
+// One line of output: the mark, the line, and the note that diff adds
+// when the line has no newline.
+fn put(ref<String, exclusive> out, u8 mark, StringView line)
+{
+    String::push_ascii(out, mark);
+    String::append(out, line);
+    if (!StringView::ends_with(line, "\n")) { String::append(out, "\n\\ No newline at end of file\n"); }
+}
+
+// "-12,7" and the like: the first line and how many, written as diff
+// writes them (no count when it is 1; the line before when it is 0).
+fn span(ref<String, exclusive> out, u8 mark, usize first, usize count)
+{
+    String::push_ascii(out, mark);
+    if (count == 1) { String::appendf(out, "%d", first + 1); }
+    else { String::appendf(out, "%d,%d", if (count == 0) { first } else { first + 1 }, count); }
+}
+
+// The edit script as a unified diff with `context` unchanged lines
+// around each change. Empty when there is nothing to change.
+fn unified(ref<Doc, shared> a, ref<Doc, shared> b, ref<Edits, shared> e, StringView name_a, StringView name_b, usize context) : String
+{
+    // The script as a list of steps: ' ' (both move on), '-' or '+'.
+    Vec<u8> kind = Vec::new();
+    Vec<usize> at_a = Vec::new();
+    Vec<usize> at_b = Vec::new();
+    usize i = 0;
+    usize j = 0;
+    usize n = Doc::lines(a);
+    usize m = Doc::lines(b);
+    while (i < n || j < m)
+    {
+        Vec::push(&mut at_a, i);
+        Vec::push(&mut at_b, j);
+        if (i < n && e.removed[i])
+        {
+            Vec::push(&mut kind, b'-');
+            i += 1;
+        }
+        else if (j < m && e.added[j])
+        {
+            Vec::push(&mut kind, b'+');
+            j += 1;
+        }
+        else
+        {
+            Vec::push(&mut kind, b' ');
+            i += 1;
+            j += 1;
+        }
+    }
+    String out = "";
+    usize steps = Vec::len(&kind);
+    usize s = 0;
+    while (s < steps)
+    {
+        if (kind[s] == b' ')
+        {
+            s += 1;
+            continue;
+        }
+        // A hunk: from `context` lines before this change to `context`
+        // lines after the last change that is within reach of it.
+        usize from = if (s > context) { s - context } else { 0 };
+        usize last = s;
+        usize t = s + 1;
+        while (t < steps && t <= last + 2 * context)
+        {
+            if (kind[t] != b' ') { last = t; }
+            t += 1;
+        }
+        usize to = min(last + context + 1, steps);
+        usize count_a = 0;
+        usize count_b = 0;
+        foreach (q in from..to)
+        {
+            if (kind[q] != b'+') { count_a += 1; }
+            if (kind[q] != b'-') { count_b += 1; }
+        }
+        if (StringView::len(&out) == 0) { String::appendf(&mut out, "--- %s\n+++ %s\n", name_a, name_b); }
+        String::append(&mut out, "@@ ");
+        span(&mut out, b'-', at_a[from], count_a);
+        String::append(&mut out, " ");
+        span(&mut out, b'+', at_b[from], count_b);
+        String::append(&mut out, " @@\n");
+        foreach (q in from..to)
+        {
+            if (kind[q] == b'+') { put(&mut out, b'+', Doc::line(b, at_b[q])); } else { put(&mut out, kind[q], Doc::line(a, at_a[q])); }
+        }
+        s = to;
+    }
+    out
+}
+
+fn diff_docs(ref<Doc, shared> a, ref<Doc, shared> b) : Edits
+{
+    HashMap<String, u32> known = HashMap::new();
+    Vec<u32> na = Doc::numbers(a, &mut known);
+    Vec<u32> nb = Doc::numbers(b, &mut known);
+    diff(&na, &nb)
+}
+
+fn diff_files(StringView path_a, StringView path_b) : u8
+{
+    Result<String, FileError> text_a = read_file(path_a);
+    Result<String, FileError> text_b = read_file(path_b);
+    if (Result::is_err(&text_a) || Result::is_err(&text_b))
+    {
+        eprintf("diff: cannot read %s as text\n", if (Result::is_err(&text_a)) { path_a } else { path_b });
+        return 2;
+    }
+    Doc a = Doc::new(Result::unwrap(text_a));
+    Doc b = Doc::new(Result::unwrap(text_b));
+    Edits e = diff_docs(&a, &b);
+    String out = unified(&a, &b, &e, path_a, path_b, 3);
+    printf("%s", &out);
+    if (StringView::len(&out) == 0) { 0 } else { 1 }
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn letters(StringView word) : Vec<u32>
+{
+    Vec<u32> out = Vec::new();
+    foreach (c in StringView::as_bytes(word)) { Vec::push(&mut out, widen<u32>(*c)); }
+    out
+}
+
+fn random_sequence(ref<Rng, exclusive> r, usize n, u64 alphabet) : Vec<u32>
+{
+    Vec<u32> out = Vec::new();
+    foreach (i in 0..n) { Vec::push(&mut out, narrow<u32>(Rng::below(r, alphabet))); }
+    out
+}
+
+// A copy of `a` with `edits` random deletions, insertions and replacements.
+fn edited(ref<Rng, exclusive> r, slice<u32, shared> a, usize edits) : Vec<u32>
+{
+    Vec<bool> touch = Vec::filled(slice_len(a), false);
+    if (slice_len(a) == 0) { return Vec::new(); }
+    foreach (i in 0..edits) { touch[narrow<usize>(Rng::below(r, widen<u64>(slice_len(a))))] = true; }
+    Vec<u32> out = Vec::new();
+    foreach (i in 0..slice_len(a))
+    {
+        if (!touch[i])
+        {
+            Vec::push(&mut out, a[i]);
+            continue;
+        }
+        u64 what = Rng::below(r, 3);
+        if (what == 0) { continue; }                                    // deleted
+        Vec::push(&mut out, 0x80000000 | narrow<u32>(Rng::below(r, 1000000)));    // something new
+        if (what == 1) { Vec::push(&mut out, a[i]); }                   // inserted before; else replaced
+    }
+    out
+}
+
+fn ms(u64 from, u64 to) : String
+{
+    sprintf("%d.%d", (to - from) / 1000000, (to - from) / 100000 % 10)
+}
+
+fn main() : u8
+{
+    if (arg_count() == 2)
+    {
+        String path_a = match (arg(0)) { Ok(p) : p, Err(e) : "" };
+        String path_b = match (arg(1)) { Ok(p) : p, Err(e) : "" };
+        return diff_files(&path_a, &path_b);
+    }
+    if (arg_count() != 0)
+    {
+        eprintf("usage: diff [OLD NEW]\n");
+        return 2;
+    }
+    u32 failures = 0;
+    Rng r = Rng::new(1986);
+
+    printf("1. The example in Myers' paper: ABCABBA into CBABAC\n");
+    Vec<u32> a = letters("ABCABBA");
+    Vec<u32> b = letters("CBABAC");
+    Edits e = diff(&a, &b);
+    String script = "  ";
+    usize i = 0;
+    usize j = 0;
+    while (i < 7 || j < 6)
+    {
+        if (i < 7 && e.removed[i])
+        {
+            String::appendf(&mut script, " -%s", &"ABCABBA"[i..i + 1]);
+            i += 1;
+        }
+        else if (j < 6 && e.added[j])
+        {
+            String::appendf(&mut script, " +%s", &"CBABAC"[j..j + 1]);
+            j += 1;
+        }
+        else
+        {
+            String::appendf(&mut script, "  %s", &"ABCABBA"[i..i + 1]);
+            i += 1;
+            j += 1;
+        }
+    }
+    printf("%s\n   %d changes, the fewest possible  %s\n", &script, Edits::size(&e),
+        check(Edits::size(&e) == 5 && Edits::sound(&e, &a, &b) && smallest_by_table(&a, &b) == 5, &mut failures));
+
+    printf("\n2. Two versions of a small program\n\n");
+    Doc old = Doc::new("fn area(w, h)\n{\n    return w * h;\n}\n\nfn main()\n{\n    print(area(3, 4));\n}\n");
+    Doc new = Doc::new("fn area(w, h)\n{\n    // width times height\n    return w * h;\n}\n\nfn perimeter(w, h)\n{\n    return 2 * (w + h);\n}\n\nfn main()\n{\n    print(area(3, 4));\n    print(perimeter(3, 4));\n}\n");
+    Edits changes = diff_docs(&old, &new);
+    String text = unified(&old, &new, &changes, "old", "new", 3);
+    printf("%s\n", &text);
+    printf("   %d lines added, none removed  %s\n", Edits::size(&changes), check(Edits::size(&changes) == 7, &mut failures));
+
+    printf("\n3. Against the textbook table, on 3,000 pairs of sequences up to 300 long\n");
+    usize smallest = 0;
+    usize valid = 0;
+    foreach (round in 0..3000)
+    {
+        u64 alphabet = 1 + Rng::below(&mut r, if (round % 2 == 0) { 3 } else { 40 });
+        Vec<u32> x = random_sequence(&mut r, narrow<usize>(Rng::below(&mut r, 300)), alphabet);
+        Vec<u32> y = if (round % 3 == 0) { edited(&mut r, &x, narrow<usize>(Rng::below(&mut r, 12))) }
+            else { random_sequence(&mut r, narrow<usize>(Rng::below(&mut r, 300)), alphabet) };
+        Edits found = diff(&x, &y);
+        if (Edits::sound(&found, &x, &y)) { valid += 1; }
+        if (Edits::size(&found) == smallest_by_table(&x, &y)) { smallest += 1; }
+    }
+    printf("   %d scripts turn the first into the second, %d are as short as the table says is possible  %s\n", valid, smallest,
+        check(valid == 3000 && smallest == 3000, &mut failures));
+
+    printf("\n4. Large inputs\n");
+    Vec<u32> big = random_sequence(&mut r, 400000, 50000);
+    Vec<u32> changed = edited(&mut r, &big, 2000);
+    u64 t0 = monotonic_ns();
+    Edits found = diff(&big, &changed);
+    u64 t1 = monotonic_ns();
+    printf("   400,000 lines with 2,000 random edits: %d changes found in %s ms  %s\n", Edits::size(&found), &ms(t0, t1),
+        check(Edits::sound(&found, &big, &changed) && Edits::size(&found) <= 4000, &mut failures));
+    printf("   (the table for this pair would have 160 billion cells; the search kept %d numbers)\n", 2 * (2 * (400000 + Vec::len(&changed)) + 4));
+    Vec<u32> p = random_sequence(&mut r, 6000, 6);
+    Vec<u32> q = random_sequence(&mut r, 6000, 6);
+    u64 t2 = monotonic_ns();
+    Edits hard = diff(&p, &q);
+    u64 t3 = monotonic_ns();
+    usize by_table = smallest_by_table(&p, &q);
+    u64 t4 = monotonic_ns();
+    printf("   two unrelated sequences of 6,000 over six symbols: %d changes in %s ms; the table agrees, in %s ms  %s\n", Edits::size(&hard),
+        &ms(t2, t3), &ms(t3, t4), check(Edits::sound(&hard, &p, &q) && Edits::size(&hard) == by_table, &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "small cases by hand"
+{
+    Vec<u32> none = Vec::new();
+    Vec<u32> abc = letters("abc");
+    assert(Edits::size(&diff(&none, &none)) == 0 && Edits::size(&diff(&abc, &abc)) == 0);
+    assert(Edits::size(&diff(&abc, &none)) == 3 && Edits::size(&diff(&none, &abc)) == 3);
+    Edits e = diff(&letters("abc"), &letters("axc"));
+    assert(Vec::eq(&e.removed, &Vec::from_slice(&[false, true, false])) && Vec::eq(&e.added, &Vec::from_slice(&[false, true, false])));
+    e = diff(&letters("kitten"), &letters("sitting"));
+    assert(Edits::size(&e) == 5 && Edits::sound(&e, &letters("kitten"), &letters("sitting")));
+    assert(Edits::size(&diff(&letters("a"), &letters("b"))) == 2 && Edits::size(&diff(&letters("ab"), &letters("ba"))) == 2);
+    // A script that is not one is refused.
+    e = diff(&letters("abc"), &letters("axc"));
+    e.added[1] = false;
+    assert(!Edits::sound(&e, &letters("abc"), &letters("axc")));
+}
+
+unittest "every pair of strings over two letters up to length 7 has a shortest script"
+{
+    foreach (n in 0: usize..8)
+    {
+        foreach (m in 0: usize..8)
+        {
+            foreach (ca in 0: usize..(1: usize) << narrow<u32>(n))
+            {
+                foreach (cb in 0: usize..(1: usize) << narrow<u32>(m))
+                {
+                    Vec<u32> a = Vec::new();
+                    Vec<u32> b = Vec::new();
+                    foreach (i in 0..n) { Vec::push(&mut a, narrow<u32>((ca >> narrow<u32>(i)) & 1)); }
+                    foreach (i in 0..m) { Vec::push(&mut b, narrow<u32>((cb >> narrow<u32>(i)) & 1)); }
+                    Edits e = diff(&a, &b);
+                    assert(Edits::sound(&e, &a, &b) && Edits::size(&e) == smallest_by_table(&a, &b));
+                }
+            }
+        }
+    }
+}
+
+unittest "random pairs of every shape"
+{
+    Rng r = Rng::new(86);
+    foreach (round in 0..4000)
+    {
+        u64 alphabet = 1 + Rng::below(&mut r, 6);
+        // Long and thin, short and wide, and everything between.
+        usize n = narrow<usize>(Rng::below(&mut r, if (round % 5 == 0) { 3 } else { 120 }));
+        usize m = narrow<usize>(Rng::below(&mut r, if (round % 5 == 1) { 3 } else { 120 }));
+        Vec<u32> a = random_sequence(&mut r, n, alphabet);
+        Vec<u32> b = if (round % 4 == 0 && n > 0) { edited(&mut r, &a, 1 + narrow<usize>(Rng::below(&mut r, 5))) }
+            else { random_sequence(&mut r, m, alphabet) };
+        Edits e = diff(&a, &b);
+        assert(Edits::sound(&e, &a, &b), "round %d", round);
+        assert(Edits::size(&e) == smallest_by_table(&a, &b), "round %d", round);
+    }
+}
+
+unittest "unified output"
+{
+    Doc a = Doc::new("one\ntwo\nthree\n");
+    Doc b = Doc::new("one\n2\nthree\n");
+    Edits e = diff_docs(&a, &b);
+    assert(unified(&a, &b, &e, "a", "b", 3) == "--- a\n+++ b\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n");
+    assert(unified(&a, &a, &diff_docs(&a, &a), "a", "a", 3) == "");
+    // No newline at the end of the new file; one line of context.
+    Doc c = Doc::new("one\ntwo\nthree");
+    e = diff_docs(&a, &c);
+    assert(unified(&a, &c, &e, "a", "c", 1) == "--- a\n+++ c\n@@ -2,2 +2,2 @@\n two\n-three\n+three\n\\ No newline at end of file\n");
+    // From nothing, and to nothing.
+    Doc empty = Doc::new("");
+    assert(Doc::lines(&empty) == 0 && Doc::lines(&a) == 3 && Doc::lines(&c) == 3);
+    e = diff_docs(&empty, &a);
+    assert(unified(&empty, &a, &e, "e", "a", 3) == "--- e\n+++ a\n@@ -0,0 +1,3 @@\n+one\n+two\n+three\n");
+    e = diff_docs(&a, &empty);
+    assert(unified(&a, &empty, &e, "a", "e", 3) == "--- a\n+++ e\n@@ -1,3 +0,0 @@\n-one\n-two\n-three\n");
+    // Two changes far apart make two hunks; close together, one.
+    Doc long_a = Doc::new("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
+    Doc long_b = Doc::new("1\nx\n3\n4\n5\n6\n7\n8\n9\n10\ny\n12\n");
+    e = diff_docs(&long_a, &long_b);
+    assert(unified(&long_a, &long_b, &e, "a", "b", 1) == "--- a\n+++ b\n@@ -1,3 +1,3 @@\n 1\n-2\n+x\n 3\n@@ -10,3 +10,3 @@\n 10\n-11\n+y\n 12\n");
+    assert(StringView::starts_with(&unified(&long_a, &long_b, &e, "a", "b", 5), "--- a\n+++ b\n@@ -1,12 +1,12 @@\n"));
+}

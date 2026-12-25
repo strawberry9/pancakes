@@ -1,0 +1,462 @@
+// sand.cb -- a falling-sand world in the terminal.
+//
+// Sand piles, water levels out, oil floats on water, plants drink water
+// and grow, lightning sets fire to wood, oil and plants, fire turns to
+// smoke and water puts it out. Every cell is one byte and one rule; the
+// picture is drawn two cells per character with half blocks in 24-bit
+// colour.
+//
+//     cobc -o sand sand.cb
+//     ./sand                 600 frames
+//     ./sand 2000 20         2000 frames, 20 ms per frame
+//     ./sand 300 0 7         as fast as it goes, world seed 7
+
+import std;
+
+const i32 W = 100;
+const i32 H = 56;
+
+const u8 EMPTY = 0;
+const u8 SAND = 1;
+const u8 WATER = 2;
+const u8 STONE = 3;
+const u8 WOOD = 4;
+const u8 FIRE = 5;
+const u8 SMOKE = 6;
+const u8 PLANT = 7;
+const u8 OIL = 8;
+
+struct World
+{
+    Vec<u8> cell;
+    Vec<u8> life;     // fire and smoke: frames left
+    Vec<u8> moved;    // set when a cell was already handled this frame
+    Rng rng;
+    u64 tick;
+}
+
+struct Rgb
+{
+    u8 r;
+    u8 g;
+    u8 b;
+}
+
+fn at(i32 x, i32 y) : usize
+{
+    narrow<usize>(y * W + x)
+}
+
+fn inside(i32 x, i32 y) : bool
+{
+    x >= 0 && x < W && y >= 0 && y < H
+}
+
+// What is at (x, y); everything outside the world is stone.
+fn get(ref<World, shared> w, i32 x, i32 y) : u8
+{
+    if (inside(x, y)) { w.cell[at(x, y)] } else { STONE }
+}
+
+fn put(ref<World, exclusive> w, i32 x, i32 y, u8 c, u8 life)
+{
+    if (inside(x, y))
+    {
+        usize i = at(x, y);
+        w.cell[i] = c;
+        w.life[i] = life;
+    }
+}
+
+fn chance(ref<World, exclusive> w, u64 one_in) : bool
+{
+    Rng::below(&mut w.rng, one_in) == 0
+}
+
+fn side(ref<World, exclusive> w) : i32
+{
+    if (Rng::below(&mut w.rng, 2) == 0) { -1 } else { 1 }
+}
+
+// Moves the cell at (x, y) to (nx, ny), and what was there back.
+fn swap_to(ref<World, exclusive> w, i32 x, i32 y, i32 nx, i32 ny)
+{
+    usize a = at(x, y);
+    usize b = at(nx, ny);
+    u8 c = w.cell[a];
+    u8 l = w.life[a];
+    w.cell[a] = w.cell[b];
+    w.life[a] = w.life[b];
+    w.cell[b] = c;
+    w.life[b] = l;
+    w.moved[b] = 1;
+}
+
+// How heavy a cell is: a cell sinks through anything lighter.
+fn weight(u8 c) : i32
+{
+    if (c == EMPTY) { 0 }
+    else if (c == SMOKE) { 1 }
+    else if (c == FIRE) { 1 }
+    else if (c == OIL) { 2 }
+    else if (c == WATER) { 3 }
+    else if (c == SAND) { 4 }
+    else { 100 }
+}
+
+fn try_sink(ref<World, exclusive> w, i32 x, i32 y, i32 nx, i32 ny) : bool
+{
+    if (!inside(nx, ny)) { return false; }
+    u8 me = w.cell[at(x, y)];
+    u8 other = w.cell[at(nx, ny)];
+    if (weight(other) < weight(me))
+    {
+        swap_to(w, x, y, nx, ny);
+        return true;
+    }
+    false
+}
+
+fn step_powder(ref<World, exclusive> w, i32 x, i32 y)
+{
+    if (try_sink(w, x, y, x, y + 1)) { return; }
+    i32 d = side(w);
+    if (try_sink(w, x, y, x + d, y + 1)) { return; }
+    _ = try_sink(w, x, y, x - d, y + 1);
+}
+
+fn step_liquid(ref<World, exclusive> w, i32 x, i32 y)
+{
+    if (try_sink(w, x, y, x, y + 1)) { return; }
+    i32 d = side(w);
+    if (try_sink(w, x, y, x + d, y + 1)) { return; }
+    if (try_sink(w, x, y, x - d, y + 1)) { return; }
+    // Run sideways until something is in the way.
+    i32 cx = x;
+    i32 reach = 1 + narrow<i32>(Rng::below(&mut w.rng, 4));
+    while (reach > 0 && try_sink(w, cx, y, cx + d, y))
+    {
+        cx += d;
+        reach -= 1;
+    }
+}
+
+fn burns(u8 c) : u64
+{
+    // One chance in this many, each frame, that fire beside it lights it.
+    if (c == OIL) { 2 }
+    else if (c == PLANT) { 5 }
+    else if (c == WOOD) { 14 }
+    else { 0 }
+}
+
+fn step_fire(ref<World, exclusive> w, i32 x, i32 y)
+{
+    usize i = at(x, y);
+    array<i32, 4> dx = [1, -1, 0, 0];
+    array<i32, 4> dy = [0, 0, 1, -1];
+    foreach (k in 0..4: usize)
+    {
+        i32 nx = x + dx[k];
+        i32 ny = y + dy[k];
+        u8 n = get(w, nx, ny);
+        if (n == WATER)
+        {
+            // Water wins: the fire becomes a puff of steam.
+            w.cell[i] = SMOKE;
+            w.life[i] = 20;
+            put(w, nx, ny, SMOKE, 30);
+            return;
+        }
+        u64 odds = burns(n);
+        if (odds != 0 && chance(w, odds))
+        {
+            u8 fuel = if (n == WOOD) { 70 } else { 22 };
+            u8 extra = narrow<u8>(Rng::below(&mut w.rng, 30));
+            put(w, nx, ny, FIRE, fuel + extra);
+        }
+    }
+    if (w.life[i] <= 1)
+    {
+        if (chance(w, 2))
+        {
+            w.cell[i] = SMOKE;
+            w.life[i] = 50;
+        }
+        else
+        {
+            w.cell[i] = EMPTY;
+        }
+        return;
+    }
+    w.life[i] -= 1;
+    // Flames lick upward into free air.
+    if (get(w, x, y - 1) == EMPTY && chance(w, 4))
+    {
+        u8 flame = 6 + narrow<u8>(Rng::below(&mut w.rng, 6));
+        put(w, x, y - 1, FIRE, flame);
+    }
+}
+
+fn step_smoke(ref<World, exclusive> w, i32 x, i32 y)
+{
+    usize i = at(x, y);
+    if (w.life[i] <= 1)
+    {
+        w.cell[i] = EMPTY;
+        return;
+    }
+    w.life[i] -= 1;
+    i32 d = side(w);
+    if (get(w, x, y - 1) == EMPTY) { swap_to(w, x, y, x, y - 1); }
+    else if (get(w, x + d, y - 1) == EMPTY) { swap_to(w, x, y, x + d, y - 1); }
+    else if (get(w, x + d, y) == EMPTY) { swap_to(w, x, y, x + d, y); }
+}
+
+fn step_plant(ref<World, exclusive> w, i32 x, i32 y)
+{
+    // A plant drinks a neighbouring drop of water and becomes it.
+    i32 nx = x + narrow<i32>(Rng::below(&mut w.rng, 3)) - 1;
+    i32 ny = y + narrow<i32>(Rng::below(&mut w.rng, 3)) - 1;
+    if (get(w, nx, ny) == WATER && chance(w, 12))
+    {
+        put(w, nx, ny, PLANT, 0);
+    }
+}
+
+fn step(ref<World, exclusive> w)
+{
+    for (usize i = 0; i < Vec::len(&w.moved); i += 1)
+    {
+        w.moved[i] = 0;
+    }
+    bool left_first = (w.tick & 1) == 0;
+    i32 y = H - 1;
+    while (y >= 0)
+    {
+        foreach (k in 0..W)
+        {
+            i32 x = if (left_first) { k } else { W - 1 - k };
+            usize i = at(x, y);
+            if (w.moved[i] != 0) { continue; }
+            u8 c = w.cell[i];
+            if (c == SAND) { step_powder(w, x, y); }
+            else if (c == WATER || c == OIL) { step_liquid(w, x, y); }
+            else if (c == FIRE) { step_fire(w, x, y); }
+            else if (c == SMOKE) { step_smoke(w, x, y); }
+            else if (c == PLANT) { step_plant(w, x, y); }
+        }
+        y -= 1;
+    }
+    w.tick += 1;
+}
+
+fn rect(ref<World, exclusive> w, i32 x0, i32 y0, i32 x1, i32 y1, u8 c)
+{
+    foreach (y in y0..=y1)
+    {
+        foreach (x in x0..=x1)
+        {
+            put(w, x, y, c, 0);
+        }
+    }
+}
+
+fn build(ref<World, exclusive> w)
+{
+    // A stone basin on the left, a wooden tower in the middle, a planted
+    // ledge on the right.
+    rect(w, 4, 40, 5, 53, STONE);
+    rect(w, 34, 40, 35, 53, STONE);
+    rect(w, 4, 54, 35, 55, STONE);
+    rect(w, 10, 26, 28, 26, STONE);
+
+    rect(w, 46, 30, 47, 55, WOOD);
+    rect(w, 62, 30, 63, 55, WOOD);
+    rect(w, 44, 30, 65, 31, WOOD);
+    rect(w, 46, 42, 63, 42, WOOD);
+    rect(w, 54, 18, 55, 29, WOOD);
+    rect(w, 50, 18, 59, 18, WOOD);
+
+    rect(w, 72, 36, 97, 37, STONE);
+    rect(w, 72, 30, 72, 36, STONE);
+    rect(w, 97, 30, 97, 36, STONE);
+    rect(w, 74, 34, 95, 35, PLANT);
+    foreach (k in 0..6: i32)
+    {
+        i32 x = 76 + k * 4;
+        i32 h = 2 + narrow<i32>(Rng::below(&mut w.rng, 5));
+        rect(w, x, 34 - h, x, 34, PLANT);
+    }
+}
+
+// The sources that pour into the world, and the weather.
+fn pour(ref<World, exclusive> w)
+{
+    f64 t = to_float<f64>(w.tick);
+    u64 phase = (w.tick / 400) % 3;
+    // Sand drifts across the left half.
+    i32 sx = 20 + to_int<i32>(sin(t / 37.0) * 13.0);
+    foreach (k in -1..=1: i32)
+    {
+        if (chance(w, 2)) { put(w, sx + k, 0, SAND, 0); }
+    }
+    // Rain on the right, heavier in the second phase.
+    u64 drops = if (phase == 1) { 5 } else { 2 };
+    foreach (k in 0..drops)
+    {
+        i32 rx = 68 + narrow<i32>(Rng::below(&mut w.rng, 31));
+        if (get(w, rx, 0) == EMPTY) { put(w, rx, 0, WATER, 0); }
+    }
+    // An oil leak over the tower in the first phase, water in the others.
+    i32 ox = 55 + to_int<i32>(cos(t / 23.0) * 8.0);
+    if (phase == 0)
+    {
+        if (chance(w, 2)) { put(w, ox, 2, OIL, 0); }
+    }
+    else if (chance(w, 3))
+    {
+        put(w, ox, 2, WATER, 0);
+    }
+    // Lightning.
+    if (w.tick % 400 == 230 || w.tick % 400 == 290)
+    {
+        i32 lx = 48 + narrow<i32>(Rng::below(&mut w.rng, 14));
+        i32 ly = 0;
+        while (ly < H && (get(w, lx, ly) == EMPTY || get(w, lx, ly) == SMOKE))
+        {
+            put(w, lx, ly, FIRE, 5);
+            ly += 1;
+            if (chance(w, 3)) { lx += side(w); }
+        }
+        rect(w, lx - 1, ly - 2, lx + 1, ly, FIRE);
+        foreach (yy in ly - 2..=ly)
+        {
+            foreach (xx in lx - 1..=lx + 1)
+            {
+                if (inside(xx, yy)) { w.life[at(xx, yy)] = 60; }
+            }
+        }
+    }
+}
+
+// A little per-cell grain so that sand and wood are not flat colour.
+fn grain(i32 x, i32 y) : u32
+{
+    u32 h = wrapping_mul(narrow<u32>(x) + 7, 73856093) ^ wrapping_mul(narrow<u32>(y) + 3, 19349663);
+    (h >> 7) & 15
+}
+
+fn shade(u32 base, u32 g, u32 k) : u8
+{
+    narrow<u8>(min(255, base + g * k))
+}
+
+fn colour(ref<World, shared> w, i32 x, i32 y) : Rgb
+{
+    usize i = at(x, y);
+    u8 c = w.cell[i];
+    u32 g = grain(x, y);
+    u32 l = widen<u32>(w.life[i]);
+    if (c == SAND) { Rgb { .r = shade(196, g, 3), .g = shade(160, g, 3), .b = shade(84, g, 2) } }
+    else if (c == WATER) { Rgb { .r = 30, .g = shade(100, g, 2), .b = shade(200, g, 3) } }
+    else if (c == STONE) { Rgb { .r = shade(84, g, 2), .g = shade(86, g, 2), .b = shade(96, g, 2) } }
+    else if (c == WOOD) { Rgb { .r = shade(96, g, 2), .g = shade(58, g, 1), .b = 28 } }
+    else if (c == FIRE) { Rgb { .r = 255, .g = shade(70, l % 16, 11), .b = shade(10, g, 2) } }
+    else if (c == SMOKE) { Rgb { .r = shade(38, l, 1), .g = shade(38, l, 1), .b = shade(44, l, 1) } }
+    else if (c == PLANT) { Rgb { .r = 30, .g = shade(130, g, 5), .b = 44 } }
+    else if (c == OIL) { Rgb { .r = shade(52, g, 1), .g = shade(30, g, 1), .b = shade(58, g, 2) } }
+    else
+    {
+        // The sky: darker toward the top.
+        u32 d = narrow<u32>(y) / 4;
+        Rgb { .r = narrow<u8>(8 + d / 2), .g = narrow<u8>(10 + d / 2), .b = narrow<u8>(22 + d) }
+    }
+}
+
+fn pack(Rgb c) : u32
+{
+    (widen<u32>(c.r) << 16) | (widen<u32>(c.g) << 8) | widen<u32>(c.b)
+}
+
+fn draw(ref<World, shared> w, ref<String, exclusive> out)
+{
+    String::clear(out);
+    String::append(out, "\u{1b}[H");
+    i32 y = 0;
+    while (y < H)
+    {
+        u32 last_top = 0xFFFFFFFF;
+        u32 last_bottom = 0xFFFFFFFF;
+        foreach (x in 0..W)
+        {
+            Rgb top = colour(w, x, y);
+            Rgb bottom = colour(w, x, y + 1);
+            if (pack(top) != last_top)
+            {
+                String::appendf(out, "\u{1b}[38;2;%d;%d;%dm", top.r, top.g, top.b);
+                last_top = pack(top);
+            }
+            if (pack(bottom) != last_bottom)
+            {
+                String::appendf(out, "\u{1b}[48;2;%d;%d;%dm", bottom.r, bottom.g, bottom.b);
+                last_bottom = pack(bottom);
+            }
+            String::append(out, "▀");
+        }
+        String::append(out, "\u{1b}[0m\n");
+        y += 2;
+    }
+}
+
+fn census(ref<World, shared> w, u8 kind) : usize
+{
+    usize n = 0;
+    foreach (c in &w.cell)
+    {
+        if (*c == kind) { n += 1; }
+    }
+    n
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    u64 frames = arg_number(0, 600);
+    u64 delay = arg_number(1, 33);
+    u64 seed = arg_number(2, 2026);
+    usize cells = narrow<usize>(W * H);
+    World w = World {
+        .cell = Vec::filled(cells, EMPTY),
+        .life = Vec::filled(cells, 0),
+        .moved = Vec::filled(cells, 0),
+        .rng = Rng::new(seed),
+        .tick = 0,
+    };
+    build(&mut w);
+    String out = String::new();
+    printf("\u{1b}[2J\u{1b}[?25l");
+    foreach (f in 0..frames)
+    {
+        pour(&mut w);
+        step(&mut w);
+        draw(&w, &mut out);
+        printf("%s", &out);
+        printf(" frame %d/%d   sand %d  water %d  oil %d  plant %d  fire %d   \n", f + 1, frames,
+               census(&w, SAND), census(&w, WATER), census(&w, OIL), census(&w, PLANT), census(&w, FIRE));
+        flush_stdout();
+        if (delay > 0) { sleep_ms(delay); }
+    }
+    printf("\u{1b}[?25h");
+}

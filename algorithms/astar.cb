@@ -1,0 +1,538 @@
+// astar.cb -- shortest paths: Dijkstra's algorithm, A*, and a search from both ends.
+//
+// Dijkstra's algorithm settles nodes in order of their distance from
+// the start, so the first time it reaches the goal it has the shortest
+// way there; a binary heap hands it the nearest unsettled node. It
+// looks in every direction equally.
+//
+// A* is the same loop with one change: nodes are taken in order of
+// distance so far plus a guess of the distance still to go. When the
+// guess never overestimates, the answer is still the shortest path,
+// and the search leans toward the goal instead of spreading in a disc.
+//
+// The third search runs Dijkstra from the start and, on the reversed
+// graph, from the goal, a step at a time from whichever is behind, and
+// stops when the two frontiers together cannot beat the best meeting
+// found. Two small discs cover less ground than one large one.
+//
+// The map is a grid with walls and three kinds of ground that cost 1,
+// 3 or 8 to step onto. All three searches must agree with each other
+// and, on small maps, with Bellman-Ford, which is slow, simple and
+// uses no heap at all.
+//
+//     cobc -o astar astar.cb
+//     ./astar
+//     cobc --unittest --run astar.cb
+
+import std;
+
+const u32 NONE = 0xFFFFFFFF;
+const u64 FAR = 0xFFFFFFFFFFFFFFFF;
+
+// --------------------------------------------------------------- the heap
+
+// A binary min-heap of (key, node) pairs, each packed into one u64 with
+// the key in the high bits, so one comparison orders them.
+struct Heap
+{
+    Vec<u64> items;
+}
+
+fn Heap::push(ref<Heap, exclusive> h, u64 key, u32 node)
+{
+    u64 item = (key << 24) | widen<u64>(node);
+    Vec::push(&mut h.items, item);
+    usize i = Vec::len(&h.items) - 1;
+    while (i > 0)
+    {
+        usize parent = (i - 1) / 2;
+        if (h.items[parent] <= item) { break; }
+        h.items[i] = h.items[parent];
+        i = parent;
+    }
+    h.items[i] = item;
+}
+
+fn Heap::pop(ref<Heap, exclusive> h) : Option<u64>
+{
+    usize n = Vec::len(&h.items);
+    if (n == 0) { return None; }
+    u64 top = h.items[0];
+    u64 last = h.items[n - 1];
+    _ = Vec::pop(&mut h.items);
+    n -= 1;
+    if (n > 0)
+    {
+        // The last item sinks from the root to where it belongs.
+        usize i = 0;
+        while (true)
+        {
+            usize child = 2 * i + 1;
+            if (child >= n) { break; }
+            if (child + 1 < n && h.items[child + 1] < h.items[child]) { child += 1; }
+            if (h.items[child] >= last) { break; }
+            h.items[i] = h.items[child];
+            i = child;
+        }
+        h.items[i] = last;
+    }
+    Some(top)
+}
+
+fn Heap::least_key(ref<Heap, shared> h) : u64
+{
+    if (Vec::len(&h.items) == 0) { FAR } else { h.items[0] >> 24 }
+}
+
+// -------------------------------------------------------------- the graph
+
+// A directed graph in compressed rows: the edges out of node v are
+// to[first[v] .. first[v + 1]], with their weights beside them.
+struct Graph
+{
+    usize nodes;
+    Vec<u32> first;
+    Vec<u32> to;
+    Vec<u32> weight;
+}
+
+struct Map
+{
+    usize width;
+    usize height;
+    Vec<u8> cost;       // per cell: 0 for a wall, else what a step onto it costs
+}
+
+fn Map::at(ref<Map, shared> m, usize x, usize y) : u32
+{
+    narrow<u32>(y * m.width + x)
+}
+
+// Walls scattered at random, and ground in patches of one kind.
+fn Map::random(usize width, usize height, u64 seed) : Map
+{
+    Rng r = Rng::new(seed);
+    usize patch = 6;
+    usize pw = width / patch + 1;
+    Vec<u8> kinds = Vec::new();
+    foreach (i in 0..pw * (height / patch + 1))
+    {
+        u64 roll = Rng::below(&mut r, 10);
+        Vec::push(&mut kinds, if (roll < 5) { 1: u8 } else if (roll < 8) { 3 } else { 8 });
+    }
+    Vec<u8> cost = Vec::new();
+    foreach (y in 0..height)
+    {
+        foreach (x in 0..width)
+        {
+            bool wall = Rng::below(&mut r, 100) < 24;
+            Vec::push(&mut cost, if (wall) { 0: u8 } else { kinds[(y / patch) * pw + x / patch] });
+        }
+    }
+    cost[0] = 1;
+    cost[width * height - 1] = 1;
+    Map { .width = width, .height = height, .cost = cost }
+}
+
+// The graph of a map: an edge from each open cell to each open
+// neighbour, weighing what the neighbour costs to step onto. With
+// `reversed`, every edge is turned round (and keeps its weight).
+fn Map::graph(ref<Map, shared> m, bool reversed) : Graph
+{
+    usize n = m.width * m.height;
+    assert(n < 16777216, "a node's number fits the 24 bits the heap gives it");
+    Vec<u32> first = Vec::new();
+    Vec<u32> to = Vec::new();
+    Vec<u32> weight = Vec::new();
+    foreach (y in 0..m.height)
+    {
+        foreach (x in 0..m.width)
+        {
+            Vec::push(&mut first, narrow<u32>(Vec::len(&to)));
+            usize here = y * m.width + x;
+            if (m.cost[here] == 0) { continue; }
+            foreach (d in 0..4)
+            {
+                // Left, right, up, down; a move off the edge wraps to a huge number and is skipped.
+                usize nx = if (d == 0) { wrapping_sub(x, 1) } else if (d == 1) { x + 1 } else { x };
+                usize ny = if (d == 2) { wrapping_sub(y, 1) } else if (d == 3) { y + 1 } else { y };
+                if (nx >= m.width || ny >= m.height) { continue; }
+                usize there = ny * m.width + nx;
+                if (m.cost[there] == 0) { continue; }
+                Vec::push(&mut to, narrow<u32>(there));
+                Vec::push(&mut weight, widen<u32>(if (reversed) { m.cost[here] } else { m.cost[there] }));
+            }
+        }
+    }
+    Vec::push(&mut first, narrow<u32>(Vec::len(&to)));
+    Graph { .nodes = n, .first = first, .to = to, .weight = weight }
+}
+
+// ------------------------------------------------------------ the searches
+
+struct Found
+{
+    u64 cost;           // FAR when there is no way
+    Vec<u32> path;      // the nodes from start to goal
+    usize settled;      // how many nodes the search finished with
+    Vec<bool> seen;     // which ones, for drawing
+}
+
+fn walk_back(slice<u32, shared> parent, u32 from) : Vec<u32>
+{
+    Vec<u32> path = Vec::new();
+    u32 v = from;
+    while (v != NONE)
+    {
+        Vec::push(&mut path, v);
+        v = parent[widen<usize>(v)];
+    }
+    path
+}
+
+// Dijkstra's algorithm when `guess_scale` is 0; A* otherwise, with the
+// guess for a cell being its distance from the goal in steps (across
+// plus down) times `guess_scale`, the cheapest step there is. That
+// never overestimates, and it never drops by more than an edge's weight
+// along the edge, which is what lets a settled node stay settled.
+fn search(ref<Graph, shared> g, u32 start, u32 goal, usize width, u64 guess_scale) : Found
+{
+    Vec<u64> dist = Vec::filled(g.nodes, FAR);
+    Vec<u32> parent = Vec::filled(g.nodes, NONE);
+    Vec<bool> done = Vec::filled(g.nodes, false);
+    Heap heap = Heap { .items = Vec::new() };
+    usize gx = widen<usize>(goal) % width;
+    usize gy = widen<usize>(goal) / width;
+    dist[widen<usize>(start)] = 0;
+    Heap::push(&mut heap, 0, start);
+    usize settled = 0;
+    while (Some(item) = Heap::pop(&mut heap))
+    {
+        usize v = narrow<usize>(item & 0xFFFFFF);
+        if (done[v]) { continue; }       // an older, longer entry for a node since settled
+        done[v] = true;
+        settled += 1;
+        if (v == widen<usize>(goal)) { break; }
+        foreach (e in widen<usize>(g.first[v])..widen<usize>(g.first[v + 1]))
+        {
+            usize w = widen<usize>(g.to[e]);
+            u64 through = dist[v] + widen<u64>(g.weight[e]);
+            if (through < dist[w])
+            {
+                dist[w] = through;
+                parent[w] = narrow<u32>(v);
+                u64 guess = 0;
+                if (guess_scale > 0)
+                {
+                    usize wx = w % width;
+                    usize wy = w / width;
+                    usize steps = (if (wx > gx) { wx - gx } else { gx - wx }) + (if (wy > gy) { wy - gy } else { gy - wy });
+                    guess = widen<u64>(steps) * guess_scale;
+                }
+                Heap::push(&mut heap, through + guess, narrow<u32>(w));
+            }
+        }
+    }
+    u64 cost = dist[widen<usize>(goal)];
+    Vec<u32> path = if (cost == FAR) { Vec::new() } else { walk_back(&parent, goal) };
+    Vec::reverse(&mut path);
+    Found { .cost = cost, .path = path, .settled = settled, .seen = done }
+}
+
+// One side of the two-ended search.
+struct Side
+{
+    Vec<u64> dist;
+    Vec<u32> parent;
+    Vec<bool> done;
+    Heap heap;
+}
+
+fn Side::new(usize nodes, u32 origin) : Side
+{
+    Side s = Side { .dist = Vec::filled(nodes, FAR), .parent = Vec::filled(nodes, NONE), .done = Vec::filled(nodes, false),
+        .heap = Heap { .items = Vec::new() } };
+    s.dist[widen<usize>(origin)] = 0;
+    Heap::push(&mut s.heap, 0, origin);
+    s
+}
+
+// Settles one node of `mine`, on the graph `g`, and notes any meeting
+// with `theirs` that beats the best so far.
+fn Side::step(ref<Side, exclusive> mine, ref<Side, shared> theirs, ref<Graph, shared> g, ref<u64, exclusive> best,
+    ref<u32, exclusive> meet) : bool
+{
+    usize v = 0;
+    while (true)
+    {
+        match (Heap::pop(&mut mine.heap))
+        {
+            Some(item) : v = narrow<usize>(item & 0xFFFFFF),
+            None       : { return false; },
+        }
+        if (!mine.done[v]) { break; }
+    }
+    mine.done[v] = true;
+    foreach (e in widen<usize>(g.first[v])..widen<usize>(g.first[v + 1]))
+    {
+        usize w = widen<usize>(g.to[e]);
+        u64 through = mine.dist[v] + widen<u64>(g.weight[e]);
+        if (through < mine.dist[w])
+        {
+            mine.dist[w] = through;
+            mine.parent[w] = narrow<u32>(v);
+            Heap::push(&mut mine.heap, through, narrow<u32>(w));
+        }
+        // A node both sides have reached is a way through: is it the best yet?
+        if (theirs.dist[w] != FAR && mine.dist[w] + theirs.dist[w] < *best)
+        {
+            *best = mine.dist[w] + theirs.dist[w];
+            *meet = narrow<u32>(w);
+        }
+    }
+    true
+}
+
+fn search_both_ends(ref<Graph, shared> forward, ref<Graph, shared> backward, u32 start, u32 goal) : Found
+{
+    usize n = forward.nodes;
+    Side a = Side::new(n, start);
+    Side b = Side::new(n, goal);
+    u64 best = if (start == goal) { 0 } else { FAR };
+    u32 meet = start;
+    usize settled = 0;
+    while (true)
+    {
+        u64 ka = Heap::least_key(&a.heap);
+        u64 kb = Heap::least_key(&b.heap);
+        // Nothing unsettled on either side can make a path shorter than
+        // the two nearest frontiers put together.
+        if (ka == FAR || kb == FAR || ka + kb >= best) { break; }
+        bool moved = if (ka <= kb) { Side::step(&mut a, &b, forward, &mut best, &mut meet) }
+            else { Side::step(&mut b, &a, backward, &mut best, &mut meet) };
+        if (!moved) { break; }
+        settled += 1;
+    }
+    Vec<u32> path = Vec::new();
+    if (best != FAR)
+    {
+        path = walk_back(&a.parent, meet);
+        Vec::reverse(&mut path);
+        u32 v = b.parent[widen<usize>(meet)];
+        while (v != NONE)
+        {
+            Vec::push(&mut path, v);
+            v = b.parent[widen<usize>(v)];
+        }
+    }
+    Vec<bool> seen = Vec::new();
+    foreach (i in 0..n) { Vec::push(&mut seen, a.done[i] || b.done[i]); }
+    Found { .cost = best, .path = path, .settled = settled, .seen = seen }
+}
+
+// Bellman-Ford: every edge relaxed, round after round, until a round
+// changes nothing. No heap, no order, nothing clever: the reference.
+fn bellman_ford(ref<Graph, shared> g, u32 start) : Vec<u64>
+{
+    Vec<u64> dist = Vec::filled(g.nodes, FAR);
+    dist[widen<usize>(start)] = 0;
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        foreach (v in 0..g.nodes)
+        {
+            if (dist[v] == FAR) { continue; }
+            foreach (e in widen<usize>(g.first[v])..widen<usize>(g.first[v + 1]))
+            {
+                usize w = widen<usize>(g.to[e]);
+                if (dist[v] + widen<u64>(g.weight[e]) < dist[w])
+                {
+                    dist[w] = dist[v] + widen<u64>(g.weight[e]);
+                    changed = true;
+                }
+            }
+        }
+    }
+    dist
+}
+
+// Whether `path` really is a walk from start to goal along edges of
+// the graph whose weights add up to `cost`.
+fn path_is_sound(ref<Graph, shared> g, ref<Found, shared> f, u32 start, u32 goal) : bool
+{
+    if (f.cost == FAR) { return Vec::len(&f.path) == 0; }
+    if (Vec::len(&f.path) == 0 || f.path[0] != start || f.path[$ - 1] != goal) { return false; }
+    u64 total = 0;
+    foreach (i in 1..Vec::len(&f.path))
+    {
+        usize v = widen<usize>(f.path[i - 1]);
+        bool stepped = false;
+        foreach (e in widen<usize>(g.first[v])..widen<usize>(g.first[v + 1]))
+        {
+            if (g.to[e] == f.path[i])
+            {
+                total += widen<u64>(g.weight[e]);
+                stepped = true;
+                break;
+            }
+        }
+        if (!stepped) { return false; }
+    }
+    total == f.cost
+}
+
+// ------------------------------------------------------------------ demos
+
+fn draw(ref<Map, shared> m, ref<Found, shared> f)
+{
+    Vec<bool> on_path = Vec::filled(m.width * m.height, false);
+    foreach (v in &f.path) { on_path[widen<usize>(*v)] = true; }
+    foreach (y in 0..m.height)
+    {
+        String line = "   ";
+        foreach (x in 0..m.width)
+        {
+            usize i = y * m.width + x;
+            u8 glyph = if (on_path[i]) { b'@' } else if (m.cost[i] == 0) { b'#' } else if (!f.seen[i]) { b' ' }
+                else if (m.cost[i] == 1) { b'.' } else if (m.cost[i] == 3) { b':' } else { b'%' };
+            String::push_ascii(&mut line, glyph);
+        }
+        printf("%s\n", &line);
+    }
+}
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+
+    // A map small enough to look at: find one where the corners are joined.
+    u64 seed = 1;
+    Map small = Map::random(72, 20, seed);
+    Graph sg = Map::graph(&small, false);
+    u32 s_goal = narrow<u32>(small.width * small.height - 1);
+    Found plain = search(&sg, 0, s_goal, small.width, 0);
+    while (plain.cost == FAR)
+    {
+        seed += 1;
+        small = Map::random(72, 20, seed);
+        sg = Map::graph(&small, false);
+        plain = search(&sg, 0, s_goal, small.width, 0);
+    }
+    Found guided = search(&sg, 0, s_goal, small.width, 1);
+    printf("1. From the top left to the bottom right, by A*\n");
+    printf("   # wall   @ the path   . : %% ground costing 1, 3, 8 that the search looked at   blank: never looked at\n\n");
+    draw(&small, &guided);
+    printf("\n   cost %d in %d steps; A* settled %d cells where Dijkstra settled %d  %s\n", guided.cost, Vec::len(&guided.path) - 1,
+        guided.settled, plain.settled, check(guided.cost == plain.cost && path_is_sound(&sg, &guided, 0, s_goal), &mut failures));
+
+    // Many small maps, every pair of ends judged by Bellman-Ford.
+    printf("\n2. Against Bellman-Ford on 200 small maps, 20 pairs of ends each\n");
+    Rng r = Rng::new(77);
+    usize agreed = 0;
+    usize tried = 0;
+    usize no_way = 0;
+    foreach (round in 0: u64..200)
+    {
+        Map m = Map::random(12 + narrow<usize>(Rng::below(&mut r, 20)), 8 + narrow<usize>(Rng::below(&mut r, 16)), 1000 + round);
+        Graph g = Map::graph(&m, false);
+        Graph back = Map::graph(&m, true);
+        foreach (pair in 0..20)
+        {
+            u32 from = narrow<u32>(Rng::below(&mut r, widen<u64>(g.nodes)));
+            u32 to = narrow<u32>(Rng::below(&mut r, widen<u64>(g.nodes)));
+            if (m.cost[widen<usize>(from)] == 0 || m.cost[widen<usize>(to)] == 0) { continue; }
+            u64 want = bellman_ford(&g, from)[widen<usize>(to)];
+            Found d = search(&g, from, to, m.width, 0);
+            Found a = search(&g, from, to, m.width, 1);
+            Found b = search_both_ends(&g, &back, from, to);
+            tried += 1;
+            if (want == FAR) { no_way += 1; }
+            if (d.cost == want && a.cost == want && b.cost == want && path_is_sound(&g, &d, from, to) && path_is_sound(&g, &a, from, to)
+                && path_is_sound(&g, &b, from, to))
+            {
+                agreed += 1;
+            }
+        }
+    }
+    printf("   %d of %d agree on the cost, each with a path that adds up to it (%d had no way through)  %s\n", agreed, tried, no_way,
+        check(agreed == tried, &mut failures));
+
+    // A big map, for the difference in work: two points 750 cells apart in its middle.
+    printf("\n3. A map of 1500 by 1500 cells, between two points 750 cells apart in the middle of it\n");
+    seed = 5;
+    Map big = Map::random(1500, 1500, seed);
+    u32 b_start = Map::at(&big, 375, 750);
+    u32 b_goal = Map::at(&big, 1125, 750);
+    big.cost[widen<usize>(b_start)] = 1;
+    big.cost[widen<usize>(b_goal)] = 1;
+    Graph bg = Map::graph(&big, false);
+    Graph bback = Map::graph(&big, true);
+    u64 t0 = monotonic_ns();
+    Found d = search(&bg, b_start, b_goal, big.width, 0);
+    u64 t1 = monotonic_ns();
+    Found a = search(&bg, b_start, b_goal, big.width, 1);
+    u64 t2 = monotonic_ns();
+    Found b = search_both_ends(&bg, &bback, b_start, b_goal);
+    u64 t3 = monotonic_ns();
+    printf("   %d cells, %d edges\n", bg.nodes, Vec::len(&bg.to));
+    printf("   %-18s %10s %12s %8s\n", "", "cost", "settled", "ms");
+    printf("   %-18s %10d %12d %8d  %s\n", "Dijkstra", d.cost, d.settled, (t1 - t0) / 1000000,
+        check(d.cost != FAR && path_is_sound(&bg, &d, b_start, b_goal), &mut failures));
+    printf("   %-18s %10d %12d %8d  %s\n", "A*", a.cost, a.settled, (t2 - t1) / 1000000,
+        check(a.cost == d.cost && path_is_sound(&bg, &a, b_start, b_goal), &mut failures));
+    printf("   %-18s %10d %12d %8d  %s\n", "from both ends", b.cost, b.settled, (t3 - t2) / 1000000,
+        check(b.cost == d.cost && path_is_sound(&bg, &b, b_start, b_goal), &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "the heap gives back what it was given, least first"
+{
+    Rng r = Rng::new(4);
+    Heap h = Heap { .items = Vec::new() };
+    Vec<u64> keys = Vec::new();
+    foreach (i in 0: u32..5000)
+    {
+        u64 k = Rng::below(&mut r, 100000);
+        Vec::push(&mut keys, (k << 24) | widen<u64>(i));
+        Heap::push(&mut h, k, i);
+    }
+    Vec::sort(&mut keys);
+    foreach (want in &keys) { assert(Heap::pop(&mut h) == Some(*want)); }
+    assert(Heap::pop(&mut h) == None && Heap::least_key(&h) == FAR);
+}
+
+unittest "a map drawn by hand"
+{
+    // S . # .        costs: the swamp (8) in the middle row is worth going round.
+    // 8 . # .
+    // . . . G
+    Map m = Map { .width = 4, .height = 3, .cost = Vec::from_slice(&[1: u8, 1, 0, 1, 8, 1, 0, 1, 1, 1, 1, 1]) };
+    Graph g = Map::graph(&m, false);
+    Graph back = Map::graph(&m, true);
+    Found d = search(&g, 0, 11, 4, 0);
+    assert(d.cost == 5 && Vec::eq(&d.path, &Vec::from_slice(&[0: u32, 1, 5, 9, 10, 11])));
+    assert(search(&g, 0, 11, 4, 1).cost == 5 && search_both_ends(&g, &back, 0, 11).cost == 5);
+    // Stepping onto the swamp costs 8, stepping off it does not.
+    assert(search(&g, 0, 4, 4, 0).cost == 8 && search(&g, 4, 0, 4, 0).cost == 1);
+    assert(search_both_ends(&g, &back, 0, 4).cost == 8 && search_both_ends(&g, &back, 4, 0).cost == 1);
+    // Walled in: the top right corner's only neighbours are a wall and each other.
+    Map shut = Map { .width = 3, .height = 2, .cost = Vec::from_slice(&[1: u8, 0, 1, 1, 0, 1]) };
+    Graph sg = Map::graph(&shut, false);
+    Graph sback = Map::graph(&shut, true);
+    assert(search(&sg, 0, 2, 3, 0).cost == FAR && search(&sg, 0, 2, 3, 1).cost == FAR && search_both_ends(&sg, &sback, 0, 2).cost == FAR);
+    assert(search_both_ends(&sg, &sback, 3, 3).cost == 0);
+}

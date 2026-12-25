@@ -1,0 +1,700 @@
+// dlx.cb -- exact cover by Knuth's Dancing Links (Algorithm X), and four puzzles put to it.
+//
+// The exact cover problem: given a table of 0s and 1s, choose rows so
+// that every column has exactly one 1 among the chosen rows. A great
+// many puzzles are this problem in disguise: a column is a thing that
+// must happen exactly once (a cell is filled, a piece is used), and a
+// row is one way of making some of them happen.
+//
+// Algorithm X is the obvious search: pick a column, try each row that
+// covers it, remove everything that row rules out, recurse, put it all
+// back. Knuth's observation (2000) is about the putting back. If the
+// 1s are nodes in doubly linked lists, removing node x from its list is
+//     left[right[x]] = left[x];  right[left[x]] = right[x];
+// and x still remembers where it was, so
+//     left[right[x]] = x;        right[left[x]] = x;
+// puts it back, provided removals are undone in reverse order. Nothing
+// is copied or searched for; the links "dance". Always choosing the
+// column with the fewest rows left keeps the search tree narrow.
+//
+// Columns here may also be "secondary": covered at most once, not
+// exactly once. That is what the diagonals of a chessboard are to queens.
+//
+//     cobc -o dlx dlx.cb
+//     ./dlx
+//     cobc --unittest --run dlx.cb
+
+import std;
+
+// The table. Node 0 is the root of the list of primary columns; nodes
+// 1..columns are the column headers; the rest are the 1s, each linked
+// left-right in its row and up-down in its column.
+struct Dlx
+{
+    usize columns;
+    Vec<u32> left;
+    Vec<u32> right;
+    Vec<u32> up;
+    Vec<u32> down;
+    Vec<u32> column;        // per node: its column's header
+    Vec<u32> size;          // per header: how many rows are left in the column
+    Vec<u32> row_of;        // per node: the number of its row
+    u32 rows;
+    Vec<u32> chosen;        // the rows of the partial solution
+    Vec<u32> first;         // the first solution found
+    u64 solutions;
+    u64 limit;              // stop after this many solutions; 0 for no limit
+    u64 updates;            // how many times a link was changed
+}
+
+// A table with `primary` columns to cover exactly once, then
+// `secondary` columns to cover at most once.
+fn Dlx::new(usize primary, usize secondary) : Dlx
+{
+    usize n = primary + secondary + 1;
+    Dlx d = Dlx { .columns = n - 1, .left = Vec::new(), .right = Vec::new(), .up = Vec::new(), .down = Vec::new(), .column = Vec::new(),
+        .size = Vec::filled(n, 0: u32), .row_of = Vec::filled(n, 0: u32), .rows = 0, .chosen = Vec::new(), .first = Vec::new(),
+        .solutions = 0, .limit = 0, .updates = 0 };
+    foreach (i in 0..n)
+    {
+        u32 me = narrow<u32>(i);
+        // Primary headers and the root form a ring; a secondary header is alone.
+        bool in_ring = i <= primary;
+        Vec::push(&mut d.left, if (!in_ring) { me } else if (i == 0) { narrow<u32>(primary) } else { me - 1 });
+        Vec::push(&mut d.right, if (!in_ring) { me } else if (i == primary) { 0 } else { me + 1 });
+        Vec::push(&mut d.up, me);
+        Vec::push(&mut d.down, me);
+        Vec::push(&mut d.column, me);
+    }
+    d
+}
+
+// Adds a row with 1s in the given columns (numbered from 0); returns its number.
+fn Dlx::add_row(ref<Dlx, exclusive> d, slice<usize, shared> columns) : u32
+{
+    u32 first = narrow<u32>(Vec::len(&d.left));
+    foreach (k, c in columns)
+    {
+        u32 header = narrow<u32>(*c + 1);
+        u32 me = first + narrow<u32>(k);
+        u32 above = d.up[widen<usize>(header)];
+        Vec::push(&mut d.up, above);
+        Vec::push(&mut d.down, header);
+        d.down[widen<usize>(above)] = me;
+        d.up[widen<usize>(header)] = me;
+        Vec::push(&mut d.left, if (k == 0) { first + narrow<u32>(slice_len(columns)) - 1 } else { me - 1 });
+        Vec::push(&mut d.right, if (k + 1 == slice_len(columns)) { first } else { me + 1 });
+        Vec::push(&mut d.column, header);
+        Vec::push(&mut d.row_of, d.rows);
+        d.size[widen<usize>(header)] += 1;
+    }
+    d.rows += 1;
+    d.rows - 1
+}
+
+// Takes column c out of the header ring, and every row that has a 1 in
+// it out of the other columns those rows touch.
+fn Dlx::cover(ref<Dlx, exclusive> d, u32 c)
+{
+    usize h = widen<usize>(c);
+    d.right[widen<usize>(d.left[h])] = d.right[h];
+    d.left[widen<usize>(d.right[h])] = d.left[h];
+    u32 i = d.down[h];
+    while (i != c)
+    {
+        u32 j = d.right[widen<usize>(i)];
+        while (j != i)
+        {
+            usize n = widen<usize>(j);
+            d.down[widen<usize>(d.up[n])] = d.down[n];
+            d.up[widen<usize>(d.down[n])] = d.up[n];
+            d.size[widen<usize>(d.column[n])] -= 1;
+            d.updates += 1;
+            j = d.right[n];
+        }
+        i = d.down[widen<usize>(i)];
+    }
+    d.updates += 1;
+}
+
+// Exactly the reverse, in exactly the reverse order.
+fn Dlx::uncover(ref<Dlx, exclusive> d, u32 c)
+{
+    usize h = widen<usize>(c);
+    u32 i = d.up[h];
+    while (i != c)
+    {
+        u32 j = d.left[widen<usize>(i)];
+        while (j != i)
+        {
+            usize n = widen<usize>(j);
+            d.size[widen<usize>(d.column[n])] += 1;
+            d.down[widen<usize>(d.up[n])] = j;
+            d.up[widen<usize>(d.down[n])] = j;
+            j = d.left[n];
+        }
+        i = d.up[widen<usize>(i)];
+    }
+    d.right[widen<usize>(d.left[h])] = c;
+    d.left[widen<usize>(d.right[h])] = c;
+}
+
+fn Dlx::search(ref<Dlx, exclusive> d)
+{
+    if (d.right[0] == 0)
+    {
+        // No primary column is left uncovered: a solution.
+        d.solutions += 1;
+        if (d.solutions == 1) { d.first = Vec::clone(&d.chosen); }
+        return;
+    }
+    // The column with the fewest ways left to cover it.
+    u32 c = d.right[0];
+    u32 at = d.right[widen<usize>(c)];
+    while (at != 0)
+    {
+        if (d.size[widen<usize>(at)] < d.size[widen<usize>(c)]) { c = at; }
+        at = d.right[widen<usize>(at)];
+    }
+    if (d.size[widen<usize>(c)] == 0) { return; }
+    Dlx::cover(d, c);
+    u32 r = d.down[widen<usize>(c)];
+    while (r != c)
+    {
+        Vec::push(&mut d.chosen, d.row_of[widen<usize>(r)]);
+        u32 j = d.right[widen<usize>(r)];
+        while (j != r)
+        {
+            Dlx::cover(d, d.column[widen<usize>(j)]);
+            j = d.right[widen<usize>(j)];
+        }
+        Dlx::search(d);
+        j = d.left[widen<usize>(r)];
+        while (j != r)
+        {
+            Dlx::uncover(d, d.column[widen<usize>(j)]);
+            j = d.left[widen<usize>(j)];
+        }
+        _ = Vec::pop(&mut d.chosen);
+        if (d.limit != 0 && d.solutions >= d.limit) { break; }
+        r = d.down[widen<usize>(r)];
+    }
+    Dlx::uncover(d, c);
+}
+
+// How many solutions there are (up to `limit`, if that is not 0).
+fn Dlx::solve(ref<Dlx, exclusive> d, u64 limit) : u64
+{
+    d.solutions = 0;
+    d.limit = limit;
+    d.updates = 0;
+    Vec::clear(&mut d.chosen);
+    Vec::clear(&mut d.first);
+    Dlx::search(d);
+    d.solutions
+}
+
+// ------------------------------------------------------------- N queens
+
+// n queens on an n by n board, none attacking another: every rank and
+// every file holds exactly one queen, every diagonal at most one.
+fn queens(usize n) : Dlx
+{
+    Dlx d = Dlx::new(2 * n, 2 * (2 * n - 1));
+    foreach (r in 0..n)
+    {
+        foreach (c in 0..n) { _ = Dlx::add_row(&mut d, &[r, n + c, 2 * n + r + c, 2 * n + (2 * n - 1) + (r + n - 1 - c)]); }
+    }
+    d
+}
+
+// The same count by the usual bit-twiddling backtracker, which shares
+// nothing with the above.
+fn queens_by_bits(usize n, u32 files, u32 rising, u32 falling) : u64
+{
+    u32 full = ((1: u32) << narrow<u32>(n)) - 1;
+    if (files == full) { return 1; }
+    u64 count = 0;
+    u32 free = full & ~(files | rising | falling);
+    while (free != 0)
+    {
+        u32 bit = free & wrapping_sub(0, free);
+        free ^= bit;
+        count += queens_by_bits(n, files | bit, ((rising | bit) << 1) & full, (falling | bit) >> 1);
+    }
+    count
+}
+
+// ----------------------------------------------------------- pentominoes
+
+// The twelve shapes of five squares, as (x, y) pairs.
+const array<u8, 12> NAMES = [b'F', b'I', b'L', b'N', b'P', b'T', b'U', b'V', b'W', b'X', b'Y', b'Z'];
+const array<i32, 120> SHAPES = [
+    1, 0, 2, 0, 0, 1, 1, 1, 1, 2,       // F
+    0, 0, 0, 1, 0, 2, 0, 3, 0, 4,       // I
+    0, 0, 0, 1, 0, 2, 0, 3, 1, 3,       // L
+    0, 0, 0, 1, 1, 1, 1, 2, 1, 3,       // N
+    0, 0, 1, 0, 0, 1, 1, 1, 0, 2,       // P
+    0, 0, 1, 0, 2, 0, 1, 1, 1, 2,       // T
+    0, 0, 2, 0, 0, 1, 1, 1, 2, 1,       // U
+    0, 0, 0, 1, 0, 2, 1, 2, 2, 2,       // V
+    0, 0, 0, 1, 1, 1, 1, 2, 2, 2,       // W
+    1, 0, 0, 1, 1, 1, 2, 1, 1, 2,       // X
+    1, 0, 0, 1, 1, 1, 1, 2, 1, 3,       // Y
+    0, 0, 1, 0, 1, 1, 1, 2, 2, 2,       // Z
+];
+
+// The different ways piece `p` can be turned and flipped, each as five
+// cells x + 8 * y, sorted, pushed up against the axes.
+fn orientations(usize p) : Vec<Vec<i32>>
+{
+    Vec<Vec<i32>> out = Vec::new();
+    foreach (turn in 0..8)
+    {
+        Vec<i32> xs = Vec::new();
+        Vec<i32> ys = Vec::new();
+        foreach (k in 0..5)
+        {
+            i32 x = SHAPES[p * 10 + 2 * k];
+            i32 y = SHAPES[p * 10 + 2 * k + 1];
+            if (turn >= 4) { x = -x; }
+            foreach (quarter in 0..turn % 4)
+            {
+                i32 t = x;
+                x = -y;
+                y = t;
+            }
+            Vec::push(&mut xs, x);
+            Vec::push(&mut ys, y);
+        }
+        i32 min_x = xs[0];
+        i32 min_y = ys[0];
+        foreach (k in 1: usize..5)
+        {
+            min_x = min(min_x, xs[k]);
+            min_y = min(min_y, ys[k]);
+        }
+        Vec<i32> cells = Vec::new();
+        foreach (k in 0: usize..5) { Vec::push(&mut cells, (xs[k] - min_x) + 8 * (ys[k] - min_y)); }
+        Vec::sort(&mut cells);
+        bool seen = false;
+        foreach (other in &out)
+        {
+            if (Vec::eq(other, &cells)) { seen = true; }
+        }
+        if (!seen) { Vec::push(&mut out, cells); }
+    }
+    out
+}
+
+// What each row of the pentomino table places: the piece and its cells.
+struct Placement
+{
+    usize piece;
+    array<usize, 5> cells;
+}
+
+const usize ANYWHERE = 4;
+
+// The twelve pieces in a width by height box: a column for each piece
+// and each cell, a row for each way of putting a piece somewhere.
+//
+// Every tiling comes in four versions: itself, its two mirror images
+// and itself turned half round. The X piece looks the same in all
+// four, so confining its centre to one quarter of the box picks out
+// one version of each tiling, except that a centre on a line of
+// symmetry stays put under one of the mirrorings. `x_class` says
+// where the X may go: 0 strictly inside the top left quarter, 1 on
+// the vertical midline (above the middle), 2 on the horizontal
+// midline (left of the middle), 3 at the very centre; or ANYWHERE.
+fn pentominoes(usize width, usize height, usize x_class, ref<Vec<Placement>, exclusive> placements) : Dlx
+{
+    Dlx d = Dlx::new(12 + width * height, 0);
+    foreach (p in 0: usize..12)
+    {
+        Vec<Vec<i32>> ways = orientations(p);
+        foreach (way in &ways)
+        {
+            foreach (y in 0..height)
+            {
+                foreach (x in 0..width)
+                {
+                    array<usize, 5> cells = [0; 5];
+                    bool fits = true;
+                    foreach (k in 0: usize..5)
+                    {
+                        usize cx = x + narrow<usize>(way[k] % 8);
+                        usize cy = y + narrow<usize>(way[k] / 8);
+                        if (cx >= width || cy >= height) { fits = false; } else { cells[k] = cy * width + cx; }
+                    }
+                    if (!fits) { continue; }
+                    if (p == 9 && x_class != ANYWHERE)
+                    {
+                        // The X's centre is at (x + 1, y + 1).
+                        usize twice_x = 2 * (x + 1);
+                        usize twice_y = 2 * (y + 1);
+                        if (twice_x > width - 1 || twice_y > height - 1) { continue; }
+                        usize on_vertical = if (twice_x == width - 1) { 1 } else { 0 };
+                        usize on_horizontal = if (twice_y == height - 1) { 2 } else { 0 };
+                        if (on_vertical + on_horizontal != x_class) { continue; }
+                    }
+                    _ = Dlx::add_row(&mut d, &[p, 12 + cells[0], 12 + cells[1], 12 + cells[2], 12 + cells[3], 12 + cells[4]]);
+                    Vec::push(placements, Placement { .piece = p, .cells = cells });
+                }
+            }
+        }
+    }
+    d
+}
+
+// The board a solution describes, a letter per cell; empty if the
+// rows do not cover the box exactly once with twelve different pieces.
+fn board_of(slice<u32, shared> rows, slice<Placement, shared> placements, usize cells) : Vec<u8>
+{
+    Vec<u8> board = Vec::filled(cells, b'.');
+    Vec<bool> used = Vec::filled(12, false);
+    foreach (r in rows)
+    {
+        Placement p = placements[widen<usize>(*r)];
+        if (used[p.piece]) { return Vec::new(); }
+        used[p.piece] = true;
+        foreach (c in p.cells)
+        {
+            if (board[c] != b'.') { return Vec::new(); }
+            board[c] = NAMES[p.piece];
+        }
+    }
+    if (Vec::contains(&board, b'.') || Vec::contains(&used, false)) { return Vec::new(); }
+    board
+}
+
+// --------------------------------------------------------- Langford pairs
+
+// Two each of the numbers 1 to n in a row, with k numbers between the
+// two k's (Langford, 1958): a column per number and per place.
+fn langford(usize n) : Dlx
+{
+    Dlx d = Dlx::new(3 * n, 0);
+    foreach (k in 1..n + 1)
+    {
+        foreach (place in 0..2 * n)
+        {
+            if (place + k + 1 < 2 * n) { _ = Dlx::add_row(&mut d, &[k - 1, n + place, n + place + k + 1]); }
+        }
+    }
+    d
+}
+
+// ----------------------------------------------------------------- sudoku
+
+// A sudoku is an exact cover with 324 columns: each cell holds one
+// digit, and each row, column and box holds each digit once. Row
+// number 81 * r + 9 * c + d of the table puts digit d + 1 at (r, c).
+fn sudoku(StringView puzzle) : Dlx
+{
+    Dlx d = Dlx::new(324, 0);
+    slice<u8, shared> given = StringView::as_bytes(puzzle);
+    foreach (r in 0: usize..9)
+    {
+        foreach (c in 0: usize..9)
+        {
+            foreach (digit in 0: usize..9)
+            {
+                u8 clue = given[r * 9 + c];
+                // A row that contradicts a clue is added with no columns: it can never be chosen.
+                if (clue != b'0' && clue != b'.' && widen<usize>(clue - b'1') != digit)
+                {
+                    _ = Dlx::add_row(&mut d, &Vec::new<usize>());
+                    continue;
+                }
+                _ = Dlx::add_row(&mut d, &[r * 9 + c, 81 + r * 9 + digit, 162 + c * 9 + digit, 243 + (r / 3 * 3 + c / 3) * 9 + digit]);
+            }
+        }
+    }
+    d
+}
+
+// The grid a solution spells, checked against the rules directly.
+fn sudoku_grid(slice<u32, shared> rows, StringView puzzle) : String
+{
+    Vec<u8> grid = Vec::filled(81, b'?');
+    foreach (r in rows) { grid[widen<usize>(*r) / 9] = b'1' + narrow<u8>(*r % 9); }
+    slice<u8, shared> given = StringView::as_bytes(puzzle);
+    foreach (unit in 0: usize..27)
+    {
+        u32 seen = 0;
+        foreach (k in 0: usize..9)
+        {
+            usize cell = if (unit < 9) { unit * 9 + k } else if (unit < 18) { k * 9 + unit - 9 }
+                else { ((unit - 18) / 3 * 3 + k / 3) * 9 + (unit - 18) % 3 * 3 + k % 3 };
+            if (grid[cell] < b'1' || grid[cell] > b'9') { return ""; }
+            seen |= (1: u32) << widen<u32>(grid[cell] - b'1');
+        }
+        if (seen != 511) { return ""; }
+    }
+    foreach (i in 0: usize..81)
+    {
+        if (given[i] != b'0' && given[i] != b'.' && given[i] != grid[i]) { return ""; }
+    }
+    letters(&grid)
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn letters(slice<u8, shared> bytes) : String
+{
+    String out = "";
+    foreach (b in bytes) { String::push_ascii(&mut out, *b); }
+    out
+}
+
+fn ms(u64 from, u64 to) : String
+{
+    sprintf("%d.%d", (to - from) / 1000000, (to - from) / 100000 % 10)
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+
+    printf("1. Pentominoes: the twelve pieces in a rectangle\n");
+    // The numbers of tilings, mirror images and half turns not counted
+    // again: Haselgrove (1960) for 6 x 10, then Fletcher and others.
+    array<usize, 8> boxes = [20, 3, 15, 4, 12, 5, 10, 6];
+    array<u64, 4> known = [2, 368, 1010, 2339];
+    foreach (k in 0: usize..4)
+    {
+        usize width = boxes[2 * k];
+        usize height = boxes[2 * k + 1];
+        array<u64, 4> found = [0; 4];
+        u64 updates = 0;
+        bool sound = true;
+        Vec<u8> picture = Vec::new();
+        u64 t0 = monotonic_ns();
+        foreach (class in 0: usize..4)
+        {
+            Vec<Placement> placements = Vec::new();
+            Dlx d = pentominoes(width, height, class, &mut placements);
+            found[class] = Dlx::solve(&mut d, 0);
+            updates += d.updates;
+            if (found[class] == 0) { continue; }
+            Vec<u8> board = board_of(&d.first, &placements, width * height);
+            if (Vec::len(&board) != width * height) { sound = false; }
+            if (Vec::len(&picture) == 0) { picture = board; }
+        }
+        u64 t1 = monotonic_ns();
+        // A tiling with the X on a midline was found twice over.
+        u64 tilings = found[0] + (found[1] + found[2]) / 2 + found[3] / 4;
+        if (k == 0 || k == 3)
+        {
+            foreach (y in 0..height)
+            {
+                if (Vec::len(&picture) > 0) { printf("      %s\n", &letters(&picture[y * width..(y + 1) * width])); }
+            }
+        }
+        printf("   %2d x %-2d  %5d tilings  %8s ms, %d link updates  %s\n", width, height, tilings, &ms(t0, t1), updates,
+            check(tilings == known[k] && sound, &mut failures));
+    }
+
+    printf("\n2. N queens\n");
+    printf("   %3s %10s %12s %10s\n", "n", "solutions", "by bits", "ms");
+    array<u64, 13> queen_counts = [1, 1, 0, 0, 2, 10, 4, 40, 92, 352, 724, 2680, 14200];
+    foreach (n in 4: usize..13)
+    {
+        Dlx d = queens(n);
+        u64 t0 = monotonic_ns();
+        u64 count = Dlx::solve(&mut d, 0);
+        u64 t1 = monotonic_ns();
+        u64 by_bits = queens_by_bits(n, 0, 0, 0);
+        printf("   %3d %10d %12d %10s  %s\n", n, count, by_bits, &ms(t0, t1), check(count == by_bits && count == queen_counts[n], &mut failures));
+    }
+
+    printf("\n3. Langford pairs: two of each number 1..n, with k numbers between the two k's\n");
+    array<u64, 13> langford_counts = [0, 0, 0, 1, 1, 0, 0, 26, 150, 0, 0, 17792, 108144];
+    foreach (n in 3: usize..13)
+    {
+        Dlx d = langford(n);
+        u64 t0 = monotonic_ns();
+        u64 count = Dlx::solve(&mut d, 0);
+        u64 t1 = monotonic_ns();
+        // Each arrangement is found forwards and backwards.
+        String example = "";
+        if (count > 0)
+        {
+            Vec<usize> line = Vec::filled(2 * n, 0: usize);
+            foreach (r in &d.first)
+            {
+                // Rows were added number by number; find which number this row belongs to.
+                usize row = widen<usize>(*r);
+                usize k = 1;
+                while (row >= 2 * n - k - 1)
+                {
+                    row -= 2 * n - k - 1;
+                    k += 1;
+                }
+                line[row] = k;
+                line[row + k + 1] = k;
+            }
+            foreach (v in &line) { String::appendf(&mut example, "%d ", *v); }
+        }
+        printf("   n = %2d  %7d arrangements  %8s ms  %s  %s\n", n, count / 2, &ms(t0, t1), check(count == 2 * langford_counts[n], &mut failures),
+            &example);
+    }
+
+    printf("\n4. A sudoku with 17 clues, the fewest a sudoku can have\n");
+    str puzzle = "000000010400000000020000000000050407008000300001090000300400200050100000000806000";
+    Dlx d = sudoku(puzzle);
+    u64 t0 = monotonic_ns();
+    u64 count = Dlx::solve(&mut d, 2);
+    u64 t1 = monotonic_ns();
+    String grid = sudoku_grid(&d.first, puzzle);
+    foreach (r in 0: usize..9)
+    {
+        String line = "   ";
+        foreach (c in 0: usize..9)
+        {
+            StringView clue = &puzzle[r * 9 + c..r * 9 + c + 1];
+            String::appendf(&mut line, "%s ", if (clue == "0") { &"."[0..1] } else { clue });
+            if (c % 3 == 2) { String::append(&mut line, " "); }
+        }
+        String::append(&mut line, "      ");
+        foreach (c in 0: usize..9)
+        {
+            if (StringView::len(&grid) == 81) { String::appendf(&mut line, "%s ", &grid[r * 9 + c..r * 9 + c + 1]); }
+            if (c % 3 == 2) { String::append(&mut line, " "); }
+        }
+        printf("%s\n", &line);
+    }
+    printf("   exactly one solution, found in %s ms; it obeys the rules and the clues  %s\n", &ms(t0, t1),
+        check(count == 1 && StringView::len(&grid) == 81, &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "Knuth's small example"
+{
+    // The table in "Dancing Links": rows CEF, ADG, BCF, AD, BG, DEG; the
+    // one exact cover is rows AD, BG, CEF.
+    Dlx d = Dlx::new(7, 0);
+    _ = Dlx::add_row(&mut d, &[2, 4, 5]);
+    _ = Dlx::add_row(&mut d, &[0, 3, 6]);
+    _ = Dlx::add_row(&mut d, &[1, 2, 5]);
+    _ = Dlx::add_row(&mut d, &[0, 3]);
+    _ = Dlx::add_row(&mut d, &[1, 6]);
+    _ = Dlx::add_row(&mut d, &[3, 4, 6]);
+    assert(Dlx::solve(&mut d, 0) == 1);
+    Vec::sort(&mut d.first);
+    assert(Vec::eq(&d.first, &Vec::from_slice(&[0: u32, 3, 4])));
+    // Solving leaves the table as it was: the same answer a second time.
+    assert(Dlx::solve(&mut d, 0) == 1 && Dlx::solve(&mut d, 1) == 1);
+    // No rows, no columns: one way to cover nothing. A column with no row: none.
+    Dlx empty = Dlx::new(0, 0);
+    assert(Dlx::solve(&mut empty, 0) == 1);
+    Dlx hopeless = Dlx::new(2, 0);
+    _ = Dlx::add_row(&mut hopeless, &[0]);
+    assert(Dlx::solve(&mut hopeless, 0) == 0);
+}
+
+unittest "random tables, against trying every set of rows"
+{
+    Rng r = Rng::new(2000);
+    u64 with_solutions = 0;
+    foreach (round in 0..1500)
+    {
+        usize primary = 1 + narrow<usize>(Rng::below(&mut r, 7));
+        usize secondary = narrow<usize>(Rng::below(&mut r, 3));
+        usize rows = narrow<usize>(Rng::below(&mut r, 14));
+        Dlx d = Dlx::new(primary, secondary);
+        Vec<u32> masks = Vec::new();
+        foreach (i in 0..rows)
+        {
+            u32 mask = 0;
+            Vec<usize> columns = Vec::new();
+            foreach (c in 0..primary + secondary)
+            {
+                if (Rng::below(&mut r, 100) < 30)
+                {
+                    mask |= (1: u32) << narrow<u32>(c);
+                    Vec::push(&mut columns, c);
+                }
+            }
+            _ = Dlx::add_row(&mut d, &columns);
+            Vec::push(&mut masks, mask);
+        }
+        // Every subset of the rows: disjoint, and covering all the primary columns.
+        u32 all_primary = ((1: u32) << narrow<u32>(primary)) - 1;
+        u64 want = 0;
+        foreach (subset in 0: usize..(1: usize) << narrow<u32>(rows))
+        {
+            u32 covered = 0;
+            bool disjoint = true;
+            bool has_empty_row = false;
+            foreach (i in 0..rows)
+            {
+                if (((subset >> narrow<u32>(i)) & 1) == 0) { continue; }
+                if ((covered & masks[i]) != 0) { disjoint = false; }
+                if (masks[i] == 0) { has_empty_row = true; }
+                covered |= masks[i];
+            }
+            // A row that covers no primary column is never chosen by the search; leave such subsets out.
+            bool idle_row = false;
+            foreach (i in 0..rows)
+            {
+                if (((subset >> narrow<u32>(i)) & 1) == 1 && (masks[i] & all_primary) == 0) { idle_row = true; }
+            }
+            if (disjoint && !has_empty_row && !idle_row && (covered & all_primary) == all_primary) { want += 1; }
+        }
+        u64 got = Dlx::solve(&mut d, 0);
+        assert(got == want, "round %d: %d against %d", round, got, want);
+        if (got > 0) { with_solutions += 1; }
+    }
+    assert(with_solutions > 100);
+}
+
+unittest "the pieces and the puzzles"
+{
+    // 63 ways to place the twelve pieces: 8 for F L N P Y, 4 for T U V W Z, 2 for I, 1 for X.
+    array<usize, 12> ways = [8, 2, 8, 8, 8, 4, 4, 4, 4, 1, 8, 4];
+    foreach (p in 0: usize..12) { assert(Vec::len(&orientations(p)) == ways[p]); }
+    // 3 x 20: two tilings, each seen four ways when the X may go anywhere.
+    Vec<Placement> placements = Vec::new();
+    Dlx d = pentominoes(20, 3, ANYWHERE, &mut placements);
+    assert(Dlx::solve(&mut d, 0) == 8 && Vec::len(&board_of(&d.first, &placements, 60)) == 60);
+    // With the X confined, the four classes account for all of them:
+    // 4 * (class 0) + 2 * (classes 1 and 2) + (class 3) = everything.
+    u64 weighted = 0;
+    foreach (class in 0: usize..4)
+    {
+        Vec<Placement> some = Vec::new();
+        Dlx confined = pentominoes(20, 3, class, &mut some);
+        weighted += Dlx::solve(&mut confined, 0) * (if (class == 0) { 4 } else if (class == 3) { 1 } else { 2 });
+    }
+    assert(weighted == 8);
+    // Queens and Langford pairs for small n.
+    foreach (n in 1: usize..9)
+    {
+        Dlx q = queens(n);
+        assert(Dlx::solve(&mut q, 0) == queens_by_bits(n, 0, 0, 0));
+    }
+    Dlx l = langford(7);
+    assert(Dlx::solve(&mut l, 0) == 52);
+    // A sudoku with two solutions is seen to have two; a full grid has one.
+    str full = "534678912672195348198342567859761423426853791713924856961537284287419635345286179";
+    Dlx s = sudoku(full);
+    assert(Dlx::solve(&mut s, 0) == 1 && sudoku_grid(&s.first, full) == full);
+    str open = "000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    Dlx o = sudoku(open);
+    assert(Dlx::solve(&mut o, 5) == 5 && StringView::len(&sudoku_grid(&o.first, open)) == 81);
+}

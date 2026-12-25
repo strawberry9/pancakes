@@ -1,0 +1,461 @@
+// wfc.cb -- wave function collapse: a big picture invented from a tiny one.
+//
+// The program is shown a 16 x 16 sample and learns one thing from it:
+// which 3 x 3 patches occur, and how often. It then fills a large canvas
+// so that every 3 x 3 patch of the result is one of those. Each cell
+// starts as a blur of everything it might be. Again and again the least
+// uncertain cell is settled at random, and the consequences spread to its
+// neighbours, which rules patches out there, and so on. You watch the
+// blur condense into islands, or into circuit boards.
+//
+//     cobc -o wfc wfc.cb
+//     ./wfc                  islands
+//     ./wfc 2                circuits
+//     ./wfc 1 0 42           islands, only the final picture, seed 42
+//                            (the second number is the pause in ms)
+
+import std;
+
+const usize N = 3;                  // a patch is N x N
+const usize SAMPLE = 16;
+const usize W = 96;                 // the canvas wraps round at its edges
+const usize H = 56;
+const u32 UNSET = 0xFF000000;
+const str LETTERS = "~.,T^-#o";     // every letter a sample may use
+
+const array<i32, 4> DX = [-1, 0, 1, 0];
+const array<i32, 4> DY = [0, 1, 0, -1];
+
+fn islands() : array<str, 16>
+{
+    [
+        "~~~~~~~~~~~~~~~~",
+        "~~~~~....~~~~~~~",
+        "~~~...,,,..~~~~~",
+        "~~..,,,,,,,..~~~",
+        "~..,,,TTT,,,,.~~",
+        "~.,,,TTTTTT,,.~~",
+        "~.,,TTT^^TTT,..~",
+        "~.,,TT^^^^TT,,.~",
+        "~.,,TT^^^^TT,,.~",
+        "~.,,TTT^^TTT,,.~",
+        "~..,,TTTTTT,,..~",
+        "~~.,,,TTTT,,,.~~",
+        "~~..,,,,,,,,..~~",
+        "~~~..,,,,,...~~~",
+        "~~~~......~~~~~~",
+        "~~~~~~~~~~~~~~~~",
+    ]
+}
+
+fn circuits() : array<str, 16>
+{
+    [
+        "----------------",
+        "-#####----------",
+        "-#---#--o####---",
+        "-#---#------#---",
+        "-#---####---#---",
+        "-#------#---#---",
+        "-o--o---#---#---",
+        "----#---#####---",
+        "----#-----------",
+        "-####---o###----",
+        "-#---------#----",
+        "-#--####---#----",
+        "-#--#--#---#----",
+        "-####--#####----",
+        "----------------",
+        "----------------",
+    ]
+}
+
+fn letter_index(u8 ch) : u8
+{
+    foreach (i in 0..str_len(LETTERS))
+    {
+        if (str_byte(LETTERS, i) == ch) { return narrow<u8>(i); }
+    }
+    0
+}
+
+fn letter_colour(u8 index) : u32
+{
+    match (index)
+    {
+        0 : 0x1C54A0,       // ~ sea
+        1 : 0xE0CA8C,       // . sand
+        2 : 0x64AC50,       // , grass
+        3 : 0x226E3C,       // T forest
+        4 : 0xA0A0AC,       // ^ rock
+        5 : 0x0E3A2A,       // - board
+        6 : 0xD8B040,       // # track
+        _ : 0xF0F0E8,       // o pad
+    }
+}
+
+struct Model
+{
+    usize count;                // how many different patches
+    Vec<array<u8, 9>> patch;
+    Vec<f64> weight;            // how often each occurs in the sample
+    Vec<f64> weight_log;        // weight * ln(weight)
+    Vec<u16> fits;              // for patch p and direction d: the patches
+    Vec<usize> fits_from;       //   that may sit next to it, fits[fits_from[p*4+d] .. fits_from[p*4+d+1]]
+}
+
+fn turned(array<u8, 9> p) : array<u8, 9>
+{
+    array<u8, 9> r = [0; 9];
+    foreach (y in 0..N)
+    {
+        foreach (x in 0..N)
+        {
+            r[x + y * N] = p[(N - 1 - y) + x * N];
+        }
+    }
+    r
+}
+
+fn mirrored(array<u8, 9> p) : array<u8, 9>
+{
+    array<u8, 9> r = [0; 9];
+    foreach (y in 0..N)
+    {
+        foreach (x in 0..N)
+        {
+            r[x + y * N] = p[(N - 1 - x) + y * N];
+        }
+    }
+    r
+}
+
+// Whether patch q, moved by (dx, dy), agrees with patch p where they overlap.
+fn agrees(ref<array<u8, 9>, shared> p, ref<array<u8, 9>, shared> q, i32 dx, i32 dy) : bool
+{
+    i32 n = narrow<i32>(N);
+    foreach (y in max(dy, 0)..min(n + dy, n))
+    {
+        foreach (x in max(dx, 0)..min(n + dx, n))
+        {
+            if (p[narrow<usize>(x + y * n)] != q[narrow<usize>((x - dx) + (y - dy) * n)]) { return false; }
+        }
+    }
+    true
+}
+
+fn learn(ref<array<str, 16>, shared> sample) : Model
+{
+    Model m = Model { .count = 0, .patch = Vec::new(), .weight = Vec::new(), .weight_log = Vec::new(),
+                      .fits = Vec::new(), .fits_from = Vec::new() };
+    HashMap<u64, usize> known = HashMap::new();
+    foreach (sy in 0..SAMPLE)
+    {
+        foreach (sx in 0..SAMPLE)
+        {
+            array<u8, 9> p = [0; 9];
+            foreach (y in 0..N)
+            {
+                foreach (x in 0..N)
+                {
+                    p[x + y * N] = letter_index(str_byte(sample[(sy + y) % SAMPLE], (sx + x) % SAMPLE));
+                }
+            }
+            // The patch and its seven turns and reflections all count.
+            foreach (s in 0..8: u32)
+            {
+                u64 key = 0;
+                foreach (i in 0..N * N) { key = key * 8 + widen<u64>(p[i]); }
+                if (Some(at) = HashMap::get(&known, key))
+                {
+                    m.weight[*at] += 1.0;
+                }
+                else
+                {
+                    _ = HashMap::insert(&mut known, key, Vec::len(&m.patch));
+                    Vec::push(&mut m.patch, p);
+                    Vec::push(&mut m.weight, 1.0);
+                }
+                p = if (s % 2 == 0) { mirrored(p) } else { turned(mirrored(p)) };
+            }
+        }
+    }
+    m.count = Vec::len(&m.patch);
+    foreach (w in &m.weight)
+    {
+        Vec::push(&mut m.weight_log, *w * ln(*w));
+    }
+    foreach (p in 0..m.count)
+    {
+        foreach (d in 0..4: usize)
+        {
+            Vec::push(&mut m.fits_from, Vec::len(&m.fits));
+            foreach (q in 0..m.count)
+            {
+                if (agrees(&m.patch[p], &m.patch[q], DX[d], DY[d])) { Vec::push(&mut m.fits, narrow<u16>(q)); }
+            }
+        }
+    }
+    Vec::push(&mut m.fits_from, Vec::len(&m.fits));
+    m
+}
+
+struct Wave
+{
+    Vec<bool> may;          // may[cell * count + p]: patch p is still possible at cell
+    Vec<u16> support;       // support[(cell * count + p) * 4 + d]: how many patches in the
+                            //   neighbour on side d still allow p here
+    Vec<u32> left;          // patches still possible at each cell
+    Vec<f64> sum;           // their total weight
+    Vec<f64> sum_log;
+    Vec<f64> entropy;
+    Vec<u32> todo;          // removals whose consequences are not yet spread: cell << 12 | patch
+    bool stuck;             // some cell has nothing left
+    u64 removals;
+}
+
+fn neighbour(usize cell, usize d) : usize
+{
+    usize x = (cell % W + W + narrow<usize>(DX[d] + 1) - 1) % W;
+    usize y = (cell / W + H + narrow<usize>(DY[d] + 1) - 1) % H;
+    y * W + x
+}
+
+fn reset(ref<Wave, exclusive> w, ref<Model, shared> m)
+{
+    f64 total = 0.0;
+    f64 total_log = 0.0;
+    foreach (p in 0..m.count)
+    {
+        total += m.weight[p];
+        total_log += m.weight_log[p];
+    }
+    foreach (cell in 0..W * H)
+    {
+        w.left[cell] = narrow<u32>(m.count);
+        w.sum[cell] = total;
+        w.sum_log[cell] = total_log;
+        w.entropy[cell] = ln(total) - total_log / total;
+        foreach (p in 0..m.count)
+        {
+            w.may[cell * m.count + p] = true;
+            foreach (d in 0..4: usize)
+            {
+                // p is supported from side d by the patches that fit on that side of it.
+                usize from = m.fits_from[p * 4 + d];
+                usize to = m.fits_from[p * 4 + d + 1];
+                w.support[(cell * m.count + p) * 4 + d] = narrow<u16>(to - from);
+            }
+        }
+    }
+    Vec::clear(&mut w.todo);
+    w.stuck = false;
+}
+
+fn remove(ref<Wave, exclusive> w, ref<Model, shared> m, usize cell, usize p)
+{
+    w.may[cell * m.count + p] = false;
+    w.removals += 1;
+    Vec::push(&mut w.todo, narrow<u32>(cell << 12 | p));
+    w.left[cell] -= 1;
+    w.sum[cell] -= m.weight[p];
+    w.sum_log[cell] -= m.weight_log[p];
+    if (w.left[cell] == 0) { w.stuck = true; }
+    else { w.entropy[cell] = ln(w.sum[cell]) - w.sum_log[cell] / w.sum[cell]; }
+}
+
+// Spreads every removal: a patch that loses its last supporter on some
+// side goes too, and that is a removal in its turn.
+fn spread(ref<Wave, exclusive> w, ref<Model, shared> m)
+{
+    while (Some(item) = Vec::pop(&mut w.todo))
+    {
+        usize cell = narrow<usize>(item >> 12);
+        usize p = narrow<usize>(item & 0xFFF);
+        foreach (d in 0..4: usize)
+        {
+            usize next = neighbour(cell, d);
+            // Seen from the neighbour, this cell is on the opposite side.
+            usize back = (d + 2) % 4;
+            usize from = m.fits_from[p * 4 + d];
+            usize to = m.fits_from[p * 4 + d + 1];
+            foreach (k in from..to)
+            {
+                usize q = widen<usize>(m.fits[k]);
+                usize slot = (next * m.count + q) * 4 + back;
+                if (w.may[next * m.count + q])
+                {
+                    w.support[slot] -= 1;
+                    if (w.support[slot] == 0) { remove(w, m, next, q); }
+                }
+            }
+        }
+        if (w.stuck) { return; }
+    }
+}
+
+// Settles the least uncertain cell. False when every cell is settled.
+fn settle_one(ref<Wave, exclusive> w, ref<Model, shared> m, ref<Rng, exclusive> rng) : bool
+{
+    usize best = W * H;
+    f64 least = 1.0e9;
+    foreach (cell in 0..W * H)
+    {
+        if (w.left[cell] > 1)
+        {
+            // A little noise breaks ties in a different place each time.
+            f64 e = w.entropy[cell] + Rng::unit_f64(rng) * 1.0e-4;
+            if (e < least)
+            {
+                least = e;
+                best = cell;
+            }
+        }
+    }
+    if (best == W * H) { return false; }
+    // Pick one of its patches, each as likely as it was common in the sample.
+    f64 r = Rng::unit_f64(rng) * w.sum[best];
+    usize chosen = m.count;
+    foreach (p in 0..m.count)
+    {
+        if (w.may[best * m.count + p])
+        {
+            chosen = p;
+            r -= m.weight[p];
+            if (r <= 0.0) { break; }
+        }
+    }
+    foreach (p in 0..m.count)
+    {
+        if (p != chosen && w.may[best * m.count + p]) { remove(w, m, best, p); }
+    }
+    spread(w, m);
+    true
+}
+
+// The colour of each cell: the weighted average of what it may still be.
+fn paint(ref<Wave, shared> w, ref<Model, shared> m, ref<Vec<u32>, exclusive> px)
+{
+    foreach (cell in 0..W * H)
+    {
+        f64 r = 0.0;
+        f64 g = 0.0;
+        f64 b = 0.0;
+        foreach (p in 0..m.count)
+        {
+            if (w.may[cell * m.count + p])
+            {
+                u32 c = letter_colour(m.patch[p][0]);
+                f64 k = m.weight[p];
+                r += to_float<f64>((c >> 16) & 255) * k;
+                g += to_float<f64>((c >> 8) & 255) * k;
+                b += to_float<f64>(c & 255) * k;
+            }
+        }
+        f64 s = max(w.sum[cell], 1.0);
+        // Undecided cells are dimmed so that the settled ones stand out.
+        f64 dim = if (w.left[cell] > 1) { 0.55 } else { 1.0 };
+        px[cell] = (to_int<u32>(r / s * dim) << 16) | (to_int<u32>(g / s * dim) << 8) | to_int<u32>(b / s * dim);
+    }
+}
+
+fn present(ref<Vec<u32>, shared> px, ref<String, exclusive> out)
+{
+    String::clear(out);
+    String::append(out, "\u{1b}[H");
+    usize y = 0;
+    while (y + 1 < H)
+    {
+        u32 last_top = UNSET;
+        u32 last_bottom = UNSET;
+        foreach (x in 0..W)
+        {
+            u32 top = px[y * W + x];
+            u32 bottom = px[(y + 1) * W + x];
+            if (top != last_top)
+            {
+                String::appendf(out, "\u{1b}[38;2;%d;%d;%dm", (top >> 16) & 255, (top >> 8) & 255, top & 255);
+                last_top = top;
+            }
+            if (bottom != last_bottom)
+            {
+                String::appendf(out, "\u{1b}[48;2;%d;%d;%dm", (bottom >> 16) & 255, (bottom >> 8) & 255, bottom & 255);
+                last_bottom = bottom;
+            }
+            String::append(out, "▀");
+        }
+        String::append(out, "\u{1b}[0m\n");
+        y += 2;
+    }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    u64 which = arg_number(0, 1);
+    u64 delay = arg_number(1, 25);
+    u64 seed = arg_number(2, os_random_u64() % 1000000);
+    array<str, 16> sample = if (which == 2) { circuits() } else { islands() };
+    str name = if (which == 2) { "circuits" } else { "islands" };
+    u64 t0 = monotonic_ns();
+    Model m = learn(&sample);
+    static_assert(W * H <= 1 << 20, "a cell number fits beside a patch number in 32 bits");
+    assert(m.count < 4096, "a patch number fits in 12 bits");
+    usize all = W * H * m.count;
+    Wave w = Wave {
+        .may = Vec::filled(all, true),
+        .support = Vec::filled(all * 4, 0: u16),
+        .left = Vec::filled(W * H, 0: u32),
+        .sum = Vec::filled(W * H, 0.0),
+        .sum_log = Vec::filled(W * H, 0.0),
+        .entropy = Vec::filled(W * H, 0.0),
+        .todo = Vec::new(),
+        .stuck = false,
+        .removals = 0,
+    };
+    Rng rng = Rng::new(seed);
+    Vec<u32> px = Vec::filled(W * H, 0: u32);
+    String out = String::new();
+    printf("\u{1b}[2J\u{1b}[?25l");
+    u64 attempts = 0;
+    u64 settled = 0;
+    while (true)
+    {
+        attempts += 1;
+        reset(&mut w, &m);
+        settled = 0;
+        while (!w.stuck && settle_one(&mut w, &m, &mut rng))
+        {
+            settled += 1;
+            if (delay > 0 && settled % 12 == 0)
+            {
+                paint(&w, &m, &mut px);
+                present(&px, &mut out);
+                printf("%s %s: %d patches learned; %d choices made, %d possibilities ruled out\u{1b}[K\n",
+                       &out, name, m.count, settled, w.removals);
+                flush_stdout();
+                sleep_ms(delay);
+            }
+        }
+        if (!w.stuck) { break; }
+        // A dead end: some cell has nothing it can be. Start again.
+    }
+    paint(&w, &m, &mut px);
+    present(&px, &mut out);
+    u64 ms = (monotonic_ns() - t0) / 1000000;
+    printf("%s\u{1b}[?25h %s, seed %d: %d patches learned from a %d x %d sample; %d choices settled %d cells\u{1b}[K\n",
+           &out, name, seed, m.count, SAMPLE, SAMPLE, settled, W * H);
+    printf(" (%d possibilities ruled out, %d %s, %d ms).\u{1b}[K\n", w.removals, attempts,
+           if (attempts == 1) { "attempt" } else { "attempts" }, ms);
+}

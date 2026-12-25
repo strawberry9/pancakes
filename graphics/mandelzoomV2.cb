@@ -1,0 +1,1568 @@
+// mandelzoomV2.cb -- mandelzoom.cb again, with the graphics card doing
+// the work: a dive into the Mandelbrot set in an SDL2 window, every
+// pixel worked out by an OpenGL shader.
+//
+// A shader is a small program in OpenGL's own language (GLSL) that the
+// card runs once for every pixel, many at a time. The one below is kept
+// here as lines of text and compiled by the card's driver when the
+// program starts.
+//
+// The card's floats are of 32 bits, which would run out some 14
+// doublings into the dive; mandelzoom.cb, with floats of 64, goes 40.
+// This program goes as deep as that one with the card's floats all the
+// same, by a division of the work (perturbation):
+//
+//   on the processor, in CobaltC   the path of ONE point, the middle of
+//                                  the view, in 64-bit floats: a few
+//                                  thousand numbers, sent to the card
+//                                  as a texture for every picture
+//   on the card, in the shader     for each pixel, how far its path is
+//                                  from that one: a small number, for
+//                                  which 32 bits are plenty
+//
+// If Z is the middle's path and z = Z + d a pixel's, then z*z + c gives
+// d' = 2*Z*d + d*d + dc, where dc is how far the pixel is from the
+// middle: no big number is ever subtracted from another. When Z + d
+// comes out smaller than d itself the sum is losing its footing, and
+// the pixel starts again from the beginning of Z with d = Z + d
+// (rebasing), which is also what it does when Z runs out.
+//
+// The pictures are not, pixel for pixel, mandelzoom.cb's. Where the
+// set's threads are finer than a pixel, a pixel's colour hangs on the
+// last bits of the sum, and the card's last bits are not the
+// processor's. `./mandelzoomV2 check` measures it: the card's picture
+// differs from the processor's by less than the processor's differs
+// from its own when every sample is moved a thousandth of a pixel.
+//
+// As in mandelzoom.cb, a moving view is drawn at a size the card can
+// keep up with (full, a half, a quarter or a sixth) and stretched; at
+// rest the picture is drawn again with four samples a pixel, a strip at
+// a time from the top.
+//
+//     cobc -o mandelzoomV2 mandelzoomV2.cb  (needs SDL2's and OpenGL's
+//                                            libraries, and a card with OpenGL 3.3)
+//     ./mandelzoomV2               dive into the first of three places
+//     ./mandelzoomV2 2             the second place
+//     ./mandelzoomV2 1 300 a.ppm   dive for 300 frames (five seconds'
+//                                  worth) with no window shown, sharpen,
+//                                  save the picture as a.ppm and leave
+//     ./mandelzoomV2 check         the card's pictures checked against
+//                                  the processor's, and both timed
+//
+//     wheel        zoom in or out around the pointer
+//     drag         move the picture
+//     space        stop or resume the dive
+//     1 2 3        go to one of the three places and dive
+//     r            back to the start of this place
+//     p            save the picture as mandelzoomV2-N.ppm
+//     esc, q       leave
+
+import std;
+
+// The libraries, by the paths Debian and Ubuntu give them. libGL here
+// is the dispatcher (libglvnd) that passes each call to the driver of
+// whichever card is in use.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+extern "/usr/lib/x86_64-linux-gnu/libGL.so.1";
+
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_SetWindowTitle(rawptr<u8> window, rawptr<u8> title);
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_GL_SetAttribute(i32 which, i32 value) : i32;
+unsafe extern fn SDL_GL_CreateContext(rawptr<u8> window) : rawptr<u8>;
+unsafe extern fn SDL_GL_DeleteContext(rawptr<u8> context);
+unsafe extern fn SDL_GL_SetSwapInterval(i32 interval) : i32;
+unsafe extern fn SDL_GL_SwapWindow(rawptr<u8> window);
+
+// OpenGL. Names of things on the card (shaders, textures) are small
+// numbers the card gives out.
+unsafe extern fn glGetError() : u32;
+unsafe extern fn glGetString(u32 which) : rawptr<u8>;
+unsafe extern fn glCreateShader(u32 kind) : u32;
+unsafe extern fn glShaderSource(u32 shader, i32 count, rawptr<rawptr<u8>> texts, rawptr<i32> lengths);
+unsafe extern fn glCompileShader(u32 shader);
+unsafe extern fn glGetShaderiv(u32 shader, u32 which, rawptr<i32> out);
+unsafe extern fn glGetShaderInfoLog(u32 shader, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glCreateProgram() : u32;
+unsafe extern fn glAttachShader(u32 program, u32 shader);
+unsafe extern fn glLinkProgram(u32 program);
+unsafe extern fn glGetProgramiv(u32 program, u32 which, rawptr<i32> out);
+unsafe extern fn glGetProgramInfoLog(u32 program, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glUseProgram(u32 program);
+unsafe extern fn glGetUniformLocation(u32 program, rawptr<u8> name) : i32;
+unsafe extern fn glUniform1i(i32 at, i32 x);
+unsafe extern fn glUniform4f(i32 at, f32 x, f32 y, f32 z, f32 w);
+unsafe extern fn glGenVertexArrays(i32 n, rawptr<u32> out);
+unsafe extern fn glBindVertexArray(u32 list);
+unsafe extern fn glDrawArrays(u32 mode, i32 first, i32 count);
+unsafe extern fn glEnable(u32 what);
+unsafe extern fn glDisable(u32 what);
+unsafe extern fn glScissor(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glGenTextures(i32 n, rawptr<u32> out);
+unsafe extern fn glBindTexture(u32 target, u32 texture);
+unsafe extern fn glActiveTexture(u32 unit);
+unsafe extern fn glTexImage2D(u32 target, i32 level, i32 inner, i32 w, i32 h, i32 border, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexSubImage2D(u32 target, i32 level, i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexParameteri(u32 target, u32 which, i32 value);
+unsafe extern fn glGenFramebuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glBindFramebuffer(u32 target, u32 framebuffer);
+unsafe extern fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+unsafe extern fn glCheckFramebufferStatus(u32 target) : u32;
+unsafe extern fn glBlitFramebuffer(i32 x0, i32 y0, i32 x1, i32 y1, i32 u0, i32 v0, i32 u1, i32 v1, u32 mask, u32 filter);
+unsafe extern fn glViewport(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glReadPixels(i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> out);
+unsafe extern fn glFenceSync(u32 condition, u32 flags) : rawptr<u8>;
+unsafe extern fn glClientWaitSync(rawptr<u8> fence, u32 flags, u64 nanoseconds) : u32;
+unsafe extern fn glDeleteSync(rawptr<u8> fence);
+
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_WINDOW_OPENGL = 2;
+const u32 SDL_WINDOW_HIDDEN = 8;
+const i32 SDL_GL_DOUBLEBUFFER = 5;
+const i32 SDL_GL_CONTEXT_MAJOR_VERSION = 17;
+const i32 SDL_GL_CONTEXT_MINOR_VERSION = 18;
+const i32 SDL_GL_CONTEXT_PROFILE_MASK = 21;
+const i32 SDL_GL_CONTEXT_PROFILE_CORE = 1;
+
+const u32 GL_TRIANGLES = 4;
+const u32 GL_SCISSOR_TEST = 0x0C11;
+const u32 GL_TEXTURE_2D = 0x0DE1;
+const u32 GL_UNSIGNED_BYTE = 0x1401;
+const u32 GL_FLOAT = 0x1406;
+const u32 GL_RGBA = 0x1908;
+const u32 GL_RENDERER = 0x1F01;
+const u32 GL_VERSION = 0x1F02;
+const u32 GL_NEAREST = 0x2600;
+const u32 GL_LINEAR = 0x2601;
+const u32 GL_TEXTURE_MAG_FILTER = 0x2800;
+const u32 GL_TEXTURE_MIN_FILTER = 0x2801;
+const u32 GL_TEXTURE_WRAP_S = 0x2802;
+const u32 GL_TEXTURE_WRAP_T = 0x2803;
+const u32 GL_COLOR_BUFFER_BIT = 0x4000;
+const u32 GL_RGBA8 = 0x8058;
+const u32 GL_CLAMP_TO_EDGE = 0x812F;
+const u32 GL_RG = 0x8227;
+const u32 GL_RG32F = 0x8230;
+const u32 GL_TEXTURE0 = 0x84C0;
+const u32 GL_RGBA32F = 0x8814;
+const u32 GL_FRAGMENT_SHADER = 0x8B30;
+const u32 GL_VERTEX_SHADER = 0x8B31;
+const u32 GL_COMPILE_STATUS = 0x8B81;
+const u32 GL_LINK_STATUS = 0x8B82;
+const u32 GL_READ_FRAMEBUFFER = 0x8CA8;
+const u32 GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+const u32 GL_TIMEOUT_EXPIRED = 0x911B;
+const u32 GL_SYNC_FLUSH_COMMANDS_BIT = 1;
+const u32 GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const u32 GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const u32 GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const u32 GL_FRAMEBUFFER = 0x8D40;
+
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_MOUSEMOTION = 0x400;
+const u32 SDL_MOUSEWHEEL = 0x403;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+// Key codes (SDL_Keycode): a printable key is its ASCII code.
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_1 = 49;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+const i32 KEY_R = 114;
+
+const usize W = 960;                // the window, and the sharp picture
+const usize H = 600;
+const usize LEVELS = 4;             // quick pictures: full size, a half, a quarter, a sixth
+const usize BANDS = 10;             // threads at work when the processor draws (only `check` asks it to)
+const usize STRIP = 20;             // rows of the sharp picture drawn at a time
+const u64 TOO_SLOW_MS = 28;         // a quick frame slower than this: go coarser
+const u64 FAST_MS = 6;              // quicker than this: go finer
+
+const f64 WIDEST = 3.2;             // the whole set fits in a view this wide
+const f64 NARROWEST = 2.0e-12;      // below this 64-bit floats run out
+const f64 DOUBLINGS_PER_SECOND = 1.6;
+const usize ORBIT = 4096;           // the most steps of the middle's path the card is sent
+
+struct View
+{
+    f64 cx;
+    f64 cy;
+    f64 scale;      // width of the picture in the plane
+}
+
+// One of the pictures: its size in pixels and how many samples a side
+// each pixel averages.
+struct Grid
+{
+    usize w;
+    usize h;
+    u32 side;
+}
+
+// How many times smaller than the window the quick picture of a level is.
+fn divisor(usize level) : usize
+{
+    if (level == 0) { 1 } else { 2 * level }
+}
+
+// The quick picture of a level: the window shrunk by 1, 2, 4 or 6.
+fn quick_grid(usize level) : Grid
+{
+    usize by = divisor(level);
+    Grid { .w = W / by, .h = H / by, .side = 1 }
+}
+
+// What the user asked for.
+enum Input
+{
+    Leave,
+    Key(i32),
+    Drag { i32 dx; i32 dy; },         // moved by this much with the left button down
+    Pointer { i32 x; i32 y; },      // the pointer is here now
+    Wheel(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say. The offsets are those of SDL2's structs
+// on every platform it has: each field is 4 bytes or less and sits at a
+// multiple of its size.
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN) { return Input::Key(read_le<i32>(e, 20)); }
+    if (kind == SDL_MOUSEWHEEL) { return Input::Wheel(read_le<i32>(e, 20)); }
+    if (kind == SDL_MOUSEMOTION)
+    {
+        if ((read_le<u32>(e, 16) & 1) != 0)
+        {
+            return Input::Drag { .dx = read_le<i32>(e, 28), .dy = read_le<i32>(e, 32) };
+        }
+        return Input::Pointer { .x = read_le<i32>(e, 20), .y = read_le<i32>(e, 24) };
+    }
+    Input::Other
+}
+
+// The next thing the user did, or None when there is nothing waiting.
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+// How many times the view has been halved since the widest one.
+fn depth(View v) : f64
+{
+    max(log2(WIDEST / v.scale), 0.0)
+}
+
+// The view after zooming by `factor` (under 1 is inwards) with the point
+// under window pixel (px, py) staying under it.
+fn zoom_about(View v, f64 px, f64 py, f64 factor) : View
+{
+    f64 scale = clamp(v.scale * factor, NARROWEST, WIDEST * 2.0);
+    f64 dx = (px - to_float<f64>(W) * 0.5) / to_float<f64>(W);
+    f64 dy = (py - to_float<f64>(H) * 0.5) / to_float<f64>(W);
+    View { .cx = v.cx + dx * (v.scale - scale), .cy = v.cy + dy * (v.scale - scale), .scale = scale }
+}
+
+// The view after the picture is dragged by (dx, dy) window pixels.
+fn pan(View v, f64 dx, f64 dy) : View
+{
+    f64 step = v.scale / to_float<f64>(W);
+    View { .cx = v.cx - dx * step, .cy = v.cy - dy * step, .scale = v.scale }
+}
+
+// How quickly the point c escapes: a smooth iteration count, or a
+// negative number when it never does.
+fn escape(f64 cr, f64 ci, u32 limit) : f64
+{
+    // Points in the main heart and the big disc never escape; skipping
+    // them saves most of the work at low zoom.
+    f64 q = (cr - 0.25) * (cr - 0.25) + ci * ci;
+    if (q * (q + (cr - 0.25)) <= 0.25 * ci * ci) { return -1.0; }
+    if ((cr + 1.0) * (cr + 1.0) + ci * ci <= 0.0625) { return -1.0; }
+    f64 zr = 0.0;
+    f64 zi = 0.0;
+    // A point inside settles into a cycle, and in floats it comes back to
+    // exactly a value it had: remember one now and then, and stop when it
+    // is met again. Without this the inside costs `limit` steps a point.
+    f64 seen_r = 0.0;
+    f64 seen_i = 0.0;
+    u32 remember_at = 8;
+    u32 i = 0;
+    while (i < limit)
+    {
+        f64 r2 = zr * zr;
+        f64 i2 = zi * zi;
+        if (r2 + i2 > 256.0)
+        {
+            // The fraction makes the bands of colour melt into each other.
+            return to_float<f64>(i) + 1.0 - log2(ln(r2 + i2) * 0.5);
+        }
+        zi = 2.0 * zr * zi + ci;
+        zr = r2 - i2 + cr;
+        i += 1;
+        if (zr == seen_r && zi == seen_i) { return -1.0; }
+        if (i == remember_at)
+        {
+            seen_r = zr;
+            seen_i = zi;
+            remember_at *= 2;
+        }
+    }
+    -1.0
+}
+
+fn channel(f64 x) : u32
+{
+    to_int<u32>(clamp(x, 0.0, 1.0) * 255.0)
+}
+
+fn paint(f64 mu, f64 turn) : u32
+{
+    if (mu < 0.0) { return 0x050308; }
+    f64 t = sqrt(mu) * 0.19 + turn;
+    f64 r = 0.5 + 0.5 * cos(6.2831853 * (t + 0.00));
+    f64 g = 0.5 + 0.5 * cos(6.2831853 * (t + 0.10));
+    f64 b = 0.5 + 0.5 * cos(6.2831853 * (t + 0.25));
+    (channel(r) << 16) | (channel(g) << 8) | channel(b)
+}
+
+// The processor's way, which mandelzoom.cb draws with and `check` here
+// sets the card against. Fills some whole rows of a picture, the first
+// of them row `first`.
+// Each pixel is the average of side * side samples.
+fn render_band(slice<u32, exclusive> band, usize first, Grid g, View v)
+{
+    f64 step = v.scale / to_float<f64>(g.w);
+    f64 sub = 1.0 / to_float<f64>(g.side);
+    u32 samples = g.side * g.side;
+    // The colours drift and the patience grows with the depth, so one
+    // view is always one picture.
+    u32 limit = patience(v);
+    f64 turn = depth(v) * 0.03;
+    usize rows = slice_len(band) / g.w;
+    foreach (row in 0..rows)
+    {
+        f64 y0 = v.cy + (to_float<f64>(first + row) - to_float<f64>(g.h) * 0.5) * step;
+        foreach (col in 0..g.w)
+        {
+            f64 x0 = v.cx + (to_float<f64>(col) - to_float<f64>(g.w) * 0.5) * step;
+            u32 r = 0;
+            u32 gr = 0;
+            u32 b = 0;
+            foreach (sy in 0..g.side)
+            {
+                foreach (sx in 0..g.side)
+                {
+                    f64 x = x0 + (to_float<f64>(sx) + 0.5) * sub * step;
+                    f64 y = y0 + (to_float<f64>(sy) + 0.5) * sub * step;
+                    u32 c = paint(escape(x, y, limit), turn);
+                    r += (c >> 16) & 255;
+                    gr += (c >> 8) & 255;
+                    b += c & 255;
+                }
+            }
+            band[row * g.w + col] = 0xFF000000 | ((r / samples) << 16) | ((gr / samples) << 8) | (b / samples);
+        }
+    }
+}
+
+// Fills `rows`, whole rows of a picture from row `first` on, on BANDS
+// threads, each with rows of its own.
+fn render(slice<u32, exclusive> rows, usize first, Grid g, View v)
+{
+    assert(slice_len(rows) % (g.w * BANDS) == 0, "each band is a whole number of rows");
+    Vec<slice<u32, exclusive>> bands = slice_parts(rows, BANDS);
+    Vec<handle<void>> threads = Vec::new();
+    usize at = first;
+    while (Vec::len(&bands) > 0)
+    {
+        slice<u32, exclusive> band = Vec::remove(&mut bands, 0);
+        usize n = slice_len(band) / g.w;
+        Vec::push(&mut threads, spawn(render_band, band, at, g, v));
+        at += n;
+    }
+    foreach (t in threads)
+    {
+        join(t);
+    }
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+struct Place
+{
+    f64 cx;
+    f64 cy;
+    str name;
+}
+
+// Three places on the edge of the set worth falling into.
+fn place(u64 n) : Place
+{
+    if (n == 2)
+    {
+        return Place { .cx = -1.749759145130072, .cy = 0.0, .name = "a copy of the whole set, far out on the needle" };
+    }
+    if (n == 3)
+    {
+        return Place { .cx = 0.360240443437614, .cy = -0.641313061064803, .name = "a spiral of spirals" };
+    }
+    Place { .cx = -0.743643887037151, .cy = 0.131825904205330, .name = "Seahorse Valley" }
+}
+
+fn start_of(Place p) : View
+{
+    View { .cx = p.cx, .cy = p.cy, .scale = WIDEST }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// ------------------------------------------------- the middle's path
+
+// How many steps a point is given before it is taken to be inside, and
+// how far the colours have turned: both grow with the depth, so one
+// view is always one picture.
+fn patience(View v) : u32
+{
+    160 + to_int<u32>(depth(v) * 70.0)
+}
+
+// The path of the point c from 0, in 64-bit floats, as the card wants
+// it: real and imaginary part of each step as 32-bit floats, step 0
+// (which is 0) first. It stops after `limit` steps, or with the first
+// step that is beyond the escape radius.
+fn orbit_of(f64 cr, f64 ci, u32 limit) : Vec<f32>
+{
+    Vec<f32> out = Vec::new();
+    f64 zr = 0.0;
+    f64 zi = 0.0;
+    Vec::push(&mut out, to_float<f32>(0.0));
+    Vec::push(&mut out, to_float<f32>(0.0));
+    foreach (i in 0..limit)
+    {
+        f64 r2 = zr * zr;
+        f64 i2 = zi * zi;
+        if (r2 + i2 > 256.0) { break; }
+        zi = 2.0 * zr * zi + ci;
+        zr = r2 - i2 + cr;
+        Vec::push(&mut out, to_float<f32>(zr));
+        Vec::push(&mut out, to_float<f32>(zi));
+    }
+    out
+}
+
+// What the shader does for one pixel, done here in the same 32-bit
+// floats: how quickly the point (dcr, dci) away from the one whose path
+// is `orbit` escapes, as `escape` would say of it. The card is not
+// asked; this is so that the method can be tested without one.
+fn escape_near(slice<f32, shared> orbit, f32 dcr, f32 dci, u32 limit) : f64
+{
+    usize last = slice_len(orbit) / 2 - 1;
+    f32 two = to_float<f32>(2.0);
+    f32 dr = to_float<f32>(0.0);
+    f32 di = to_float<f32>(0.0);
+    usize m = 0;
+    foreach (i in 0..limit)
+    {
+        f32 big_r = orbit[m * 2];
+        f32 big_i = orbit[m * 2 + 1];
+        f32 zr = big_r + dr;
+        f32 zi = big_i + di;
+        f32 r2 = zr * zr + zi * zi;
+        if (r2 > to_float<f32>(256.0)) { return to_float<f64>(i) + 1.0 - log2(ln(to_float<f64>(r2)) * 0.5); }
+        if (r2 < dr * dr + di * di || m >= last)
+        {
+            dr = zr;
+            di = zi;
+            m = 0;
+            big_r = to_float<f32>(0.0);
+            big_i = to_float<f32>(0.0);
+        }
+        f32 next_r = two * (big_r * dr - big_i * di) + dr * dr - di * di + dcr;
+        di = two * (big_r * di + big_i * dr) + two * dr * di + dci;
+        dr = next_r;
+        m += 1;
+    }
+    -1.0
+}
+
+// ------------------------------------------------------------ the shaders
+
+fn joined(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// One triangle that covers the whole picture: the card then runs the
+// other shader for every pixel in it.
+fn whole_vertex() : String
+{
+    joined(&["#version 330 core",
+             "void main()",
+             "{",
+             "    vec2 at = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(at * 2.0 - 1.0, 0.0, 1.0);",
+             "}"])
+}
+
+// A pixel of the picture: `escape_near` and `paint` above, in the
+// card's words, for each of the pixel's samples.
+fn mandel_fragment() : String
+{
+    joined(&["#version 330 core",
+             "out vec4 colour;",
+             "uniform sampler2D orbit;   // the middle's path: step m is the pixel m along",
+             "uniform vec4 view;         // a pixel's width in the plane; half the picture's width and height, in pixels; the colours' turn",
+             "uniform vec4 count;        // steps allowed; the last step the path has; samples a side; 1 to give the count itself",
+             "",
+             "float escape(vec2 dc)",
+             "{",
+             "    int limit = int(count.x);",
+             "    int last = int(count.y);",
+             "    vec2 d = vec2(0.0);",
+             "    int m = 0;",
+             "    for (int i = 0; i < limit; i++)",
+             "    {",
+             "        vec2 big = texelFetch(orbit, ivec2(m, 0), 0).xy;",
+             "        vec2 z = big + d;",
+             "        float r2 = dot(z, z);",
+             "        if (r2 > 256.0) { return float(i) + 1.0 - log2(log(r2) * 0.5); }",
+             "        if (r2 < dot(d, d) || m >= last)",
+             "        {",
+             "            d = z;",
+             "            m = 0;",
+             "            big = vec2(0.0);",
+             "        }",
+             "        d = vec2(2.0 * (big.x * d.x - big.y * d.y) + d.x * d.x - d.y * d.y,",
+             "                 2.0 * (big.x * d.y + big.y * d.x) + 2.0 * d.x * d.y) + dc;",
+             "        m++;",
+             "    }",
+             "    return -1.0;",
+             "}",
+             "",
+             "vec3 paint(float mu)",
+             "{",
+             "    if (mu < 0.0) { return vec3(5.0, 3.0, 8.0) / 255.0; }",
+             "    float t = sqrt(mu) * 0.19 + view.w;",
+             "    return 0.5 + 0.5 * cos(6.2831853 * (t + vec3(0.0, 0.10, 0.25)));",
+             "}",
+             "",
+             "void main()",
+             "{",
+             "    // The card counts rows from the bottom; the picture's first row is the top.",
+             "    vec2 at = vec2(gl_FragCoord.x - view.y, view.z - gl_FragCoord.y);",
+             "    if (count.w > 0.5)",
+             "    {",
+             "        colour = vec4(escape(at * view.x));",
+             "        return;",
+             "    }",
+             "    int side = int(count.z);",
+             "    vec3 sum = vec3(0.0);",
+             "    for (int sy = 0; sy < side; sy++)",
+             "    {",
+             "        for (int sx = 0; sx < side; sx++)",
+             "        {",
+             "            vec2 within = (vec2(sx, sy) + 0.5) / float(side) - 0.5;",
+             "            sum += paint(escape((at + within) * view.x));",
+             "        }",
+             "    }",
+             "    colour = vec4(sum / float(side * side), 1.0);",
+             "}"])
+}
+
+// --------------------------------------------------------------- the card
+
+// The window and its OpenGL context: C's objects, destroyed in the
+// reverse of the order they were made. Everything made on the card goes
+// with the context.
+resource struct Card
+{
+    rawptr<u8> window;
+    rawptr<u8> context;
+}
+
+fn Card::drop(ref<Card, exclusive> self)
+{
+    unsafe
+    {
+        SDL_GL_DeleteContext(self.context);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+// A window with OpenGL 3.3 behind it. `hidden` is for the runs that
+// only save pictures or check: the card works just the same for a window that is
+// never shown.
+fn Card::open(bool hidden) : Result<Card, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        u32 flags = if (hidden) { SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN } else { SDL_WINDOW_OPENGL };
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("mandelzoom V2"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, narrow<i32>(W), narrow<i32>(H), flags);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> context = SDL_GL_CreateContext(window);
+        if (is_null(context))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        // A new picture each time the screen is ready for one, and no oftener.
+        SDL_GL_SetSwapInterval(if (hidden) { 0 } else { 1 });
+        Ok(Card { .window = window, .context = context })
+    }
+}
+
+// What the card calls itself and its OpenGL.
+fn card_name() : String
+{
+    String s = String::new();
+    unsafe
+    {
+        if (Ok(r) = String::from_c(glGetString(GL_RENDERER))) { String::append(&mut s, &r); }
+        String::append(&mut s, ", OpenGL ");
+        if (Ok(v) = String::from_c(glGetString(GL_VERSION))) { String::append(&mut s, &v); }
+    }
+    s
+}
+
+// A shader compiled by the card's driver, or what the driver said of it.
+fn shader(u32 kind, ref<String, shared> text) : Result<u32, String>
+{
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    rawptr<u8> start = rawptr_of(&bytes[0]);
+    i32 length = narrow<i32>(slice_len(bytes));
+    unsafe
+    {
+        u32 s = glCreateShader(kind);
+        glShaderSource(s, 1, rawptr_of(&start), rawptr_of(&length));
+        glCompileShader(s);
+        i32 fine = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetShaderInfoLog(s, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a shader would not compile: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(s)
+    }
+}
+
+// A vertex shader and a fragment shader joined into a program.
+fn program(String vertex, String fragment) : Result<u32, String>
+{
+    u32 v = shader(GL_VERTEX_SHADER, &vertex)?;
+    u32 f = shader(GL_FRAGMENT_SHADER, &fragment)?;
+    unsafe
+    {
+        u32 p = glCreateProgram();
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        i32 fine = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetProgramInfoLog(p, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a program would not link: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+// Four numbers given to a program in use, under a name its shaders know.
+fn give(u32 p, str name, f64 x, f64 y, f64 z, f64 w)
+{
+    unsafe
+    {
+        glUniform4f(glGetUniformLocation(p, str_ptr(name)), to_float<f32>(x), to_float<f32>(y), to_float<f32>(z), to_float<f32>(w));
+    }
+}
+
+// Which texture unit a program reads under a name.
+fn give_unit(u32 p, str name, i32 unit)
+{
+    unsafe
+    {
+        glUniform1i(glGetUniformLocation(p, str_ptr(name)), unit);
+    }
+}
+
+// A picture on the card, w by h, of the kind `inner`, read smoothly
+// between its pixels or not.
+fn new_texture(i32 w, i32 h, u32 inner, bool smooth) : u32
+{
+    u32 t = 0;
+    unsafe
+    {
+        glGenTextures(1, rawptr_of(&mut t));
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(inner), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null_rawptr<u8>());
+        i32 how = narrow<i32>(if (smooth) { GL_LINEAR } else { GL_NEAREST });
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, narrow<i32>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, narrow<i32>(GL_CLAMP_TO_EDGE));
+    }
+    t
+}
+
+// Something to draw into that is a texture and not the window.
+fn new_target(u32 texture) : Result<u32, String>
+{
+    u32 f = 0;
+    unsafe
+    {
+        glGenFramebuffers(1, rawptr_of(&mut f));
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            return Err("the card will not draw into a texture of floats");
+        }
+    }
+    Ok(f)
+}
+
+fn new_list() : u32
+{
+    u32 a = 0;
+    unsafe
+    {
+        glGenVertexArrays(1, rawptr_of(&mut a));
+        glBindVertexArray(a);
+    }
+    a
+}
+
+// Everything of ours on the card, by the names the card gave.
+struct Gpu
+{
+    u32 mandel;                     // the program
+    u32 whole;
+    u32 orbit;                      // the middle's path, a texture ORBIT wide and one high
+    array<u32, LEVELS> quick;       // the quick pictures, and the targets that draw into them
+    array<u32, LEVELS> quick_to;
+    u32 sharp;
+    u32 sharp_to;
+    u32 counts;                     // for `check`: the smooth counts themselves, as floats
+    u32 counts_to;
+}
+
+fn Gpu::new() : Result<Gpu, String>
+{
+    u32 mandel = program(whole_vertex(), mandel_fragment())?;
+    u32 whole = new_list();
+    u32 orbit = new_texture(narrow<i32>(ORBIT), 1, GL_RG32F, false);
+    array<u32, LEVELS> quick = [0; LEVELS];
+    array<u32, LEVELS> quick_to = [0; LEVELS];
+    foreach (i in 0..LEVELS)
+    {
+        Grid g = quick_grid(i);
+        quick[i] = new_texture(narrow<i32>(g.w), narrow<i32>(g.h), GL_RGBA8, true);
+        quick_to[i] = new_target(quick[i])?;
+    }
+    u32 sharp = new_texture(narrow<i32>(W), narrow<i32>(H), GL_RGBA8, false);
+    u32 sharp_to = new_target(sharp)?;
+    u32 counts = new_texture(narrow<i32>(W), narrow<i32>(H), GL_RGBA32F, false);
+    u32 counts_to = new_target(counts)?;
+    unsafe
+    {
+        if (glGetError() != 0) { return Err("the card refused something while being set up"); }
+    }
+    Ok(Gpu { .mandel = mandel, .whole = whole, .orbit = orbit, .quick = quick, .quick_to = quick_to, .sharp = sharp,
+             .sharp_to = sharp_to, .counts = counts, .counts_to = counts_to })
+}
+
+// Rows `first` to `first + rows` (counted from the top) of the picture
+// `g` of view `v`, drawn by the card into `target`. With `counts`, each
+// pixel is given its smooth count and not its colour.
+fn Gpu::draw(ref<Gpu, shared> gpu, u32 target, Grid g, View v, usize first, usize rows, bool counts)
+{
+    u32 limit = patience(v);
+    Vec<f32> path = orbit_of(v.cx, v.cy, limit);
+    usize steps = Vec::len(&path) / 2;
+    unsafe
+    {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gpu.orbit);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, narrow<i32>(steps), 1, GL_RG, GL_FLOAT, reinterpret_ptr<u8>(rawptr_of(&path[0])));
+        glBindFramebuffer(GL_FRAMEBUFFER, target);
+        glViewport(0, 0, narrow<i32>(g.w), narrow<i32>(g.h));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, narrow<i32>(g.h - first - rows), narrow<i32>(g.w), narrow<i32>(rows));
+        glUseProgram(gpu.mandel);
+        give_unit(gpu.mandel, "orbit", 0);
+        give(gpu.mandel, "view", v.scale / to_float<f64>(g.w), to_float<f64>(g.w) * 0.5, to_float<f64>(g.h) * 0.5, depth(v) * 0.03);
+        give(gpu.mandel, "count", to_float<f64>(limit), to_float<f64>(steps - 1), to_float<f64>(g.side), if (counts) { 1.0 } else { 0.0 });
+        glBindVertexArray(gpu.whole);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_SCISSOR_TEST);
+    }
+}
+
+// Waits until the card has done all it was asked. OpenGL has a call
+// that does this (glFinish), but this driver keeps a processor
+// spinning while it waits, which is the very thing this program is
+// here to avoid. So a marker is put at the end of what the card has
+// been asked (a fence), and the processor sleeps a millisecond at a
+// time until the card has passed it.
+fn settle()
+{
+    unsafe
+    {
+        rawptr<u8> fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (is_null(fence)) { return; }
+        while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) { sleep_ms(1); }
+        glDeleteSync(fence);
+    }
+}
+
+// The window: the quick picture of `level` stretched over it, and over
+// that the first `rows` rows of the sharp one.
+fn Card::show(ref<Card, shared> c, ref<Gpu, shared> gpu, usize level, usize rows)
+{
+    Grid g = quick_grid(level);
+    i32 w = narrow<i32>(W);
+    i32 h = narrow<i32>(H);
+    unsafe
+    {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, gpu.quick_to[level]);
+        glBlitFramebuffer(0, 0, narrow<i32>(g.w), narrow<i32>(g.h), 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (rows > 0)
+        {
+            i32 from = h - narrow<i32>(rows);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, gpu.sharp_to);
+            glBlitFramebuffer(0, from, w, h, 0, from, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        SDL_GL_SwapWindow(c.window);
+    }
+}
+
+fn Card::title(ref<Card, shared> c, ref<String, shared> text)
+{
+    if (Ok(t) = CString::new(text))
+    {
+        unsafe { SDL_SetWindowTitle(c.window, CString::ptr(&t)); }
+    }
+}
+
+// A picture fetched back from `target`, w by h, top row first, a pixel
+// as 0xFFRRGGBB.
+fn fetch(u32 target, usize w, usize h) : Vec<u32>
+{
+    Vec<u8> bytes = Vec::filled(w * h * 4, 0: u8);
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+        glReadPixels(0, 0, narrow<i32>(w), narrow<i32>(h), GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+    }
+    Vec<u32> px = Vec::filled(w * h, 0: u32);
+    slice<u8, shared> from = &bytes;
+    slice<u32, exclusive> to = &mut px;
+    foreach (y in 0..h)
+    {
+        // The card's first row is the bottom one.
+        usize row = (h - 1 - y) * w * 4;
+        foreach (x in 0..w)
+        {
+            usize at = row + x * 4;
+            to[y * w + x] = 0xFF000000 | (widen<u32>(from[at]) << 16) | (widen<u32>(from[at + 1]) << 8) | widen<u32>(from[at + 2]);
+        }
+    }
+    px
+}
+
+// The smooth counts the card worked out for the picture `g` of `v`, top
+// row first. Only the check does this.
+fn Gpu::counts(ref<Gpu, shared> gpu, Grid g, View v) : Vec<f32>
+{
+    Gpu::draw(gpu, gpu.counts_to, g, v, 0, g.h, true);
+    Vec<f32> got = Vec::filled(g.w * g.h * 4, to_float<f32>(0.0));
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, gpu.counts_to);
+        glReadPixels(0, 0, narrow<i32>(g.w), narrow<i32>(g.h), GL_RGBA, GL_FLOAT, reinterpret_ptr<u8>(rawptr_of(&mut got[0])));
+    }
+    Vec<f32> out = Vec::new();
+    foreach (y in 0..g.h)
+    {
+        foreach (x in 0..g.w) { Vec::push(&mut out, got[((g.h - 1 - y) * g.w + x) * 4]); }
+    }
+    out
+}
+
+// The picture as it stands, saved: the sharp one when it is whole, and
+// otherwise the quick one.
+fn save_picture(StringView path, ref<Gpu, shared> gpu, usize level, usize sharp_rows) : Result<void, FileError>
+{
+    if (sharp_rows == H) { return save(path, &fetch(gpu.sharp_to, W, H), W); }
+    Grid g = quick_grid(level);
+    save(path, &fetch(gpu.quick_to[level], g.w, g.h), g.w)
+}
+
+// How two pictures' smooth counts compare, pixel by pixel. At the edge
+// of the set the count changes steeply from one pixel to the next, and
+// 32-bit sums that have gone a thousand steps come out as 64-bit sums
+// would for a point a small part of a pixel away. So a pixel agrees
+// when the two counts are within a twentieth, or within a quarter of
+// the most the count changes between that pixel and its neighbours;
+// and a pixel inside by one and outside by the other agrees when it has
+// a neighbour of the other kind. `near` is how many agreed only by that
+// allowance, `off` how many did not agree, and `seen` how many of those
+// would show: the two counts' colours (for colours turned by `turn`)
+// differ by more than 8 parts in 255.
+struct Tally
+{
+    usize exact;
+    usize near;
+    usize off;
+    usize seen;
+}
+
+// The most two colours differ in any of red, green and blue.
+fn colours_apart(u32 a, u32 b) : u32
+{
+    u32 most = 0;
+    foreach (shift in [0: u32, 8, 16])
+    {
+        u32 x = (a >> shift) & 255;
+        u32 y = (b >> shift) & 255;
+        most = max(most, max(x, y) - min(x, y));
+    }
+    most
+}
+
+fn Tally::of(slice<f64, shared> got, slice<f64, shared> want, usize w, f64 turn) : Tally
+{
+    Tally t = Tally { .exact = 0, .near = 0, .off = 0, .seen = 0 };
+    usize h = slice_len(want) / w;
+    foreach (y in 0..h)
+    {
+        foreach (x in 0..w)
+        {
+            usize i = y * w + x;
+            bool same_fate = (got[i] < 0.0) == (want[i] < 0.0);
+            if (same_fate && (want[i] < 0.0 || abs(got[i] - want[i]) <= 0.05))
+            {
+                t.exact += 1;
+                continue;
+            }
+            // What the neighbours say of the country round about.
+            f64 change = 0.0;
+            bool edge = false;
+            foreach (k in 0..4: usize)
+            {
+                if ((k == 0 && x == 0) || (k == 1 && x + 1 == w) || (k == 2 && y == 0) || (k == 3 && y + 1 == h)) { continue; }
+                usize j = if (k == 0) { i - 1 } else if (k == 1) { i + 1 } else if (k == 2) { i - w } else { i + w };
+                if ((want[j] < 0.0) != (want[i] < 0.0)) { edge = true; }
+                else { change = max(change, abs(want[j] - want[i])); }
+            }
+            if (same_fate && abs(got[i] - want[i]) <= 0.25 * change) { t.near += 1; }
+            else if (!same_fate && edge) { t.near += 1; }
+            else
+            {
+                t.off += 1;
+                if (colours_apart(paint(got[i], turn), paint(want[i], turn)) > 8) { t.seen += 1; }
+            }
+        }
+    }
+    t
+}
+
+// The 64-bit smooth counts of the picture `g` of `v`, top row first,
+// with every sample moved `moved` of a pixel across and down.
+fn counts_of(Grid g, View v, f64 moved) : Vec<f64>
+{
+    u32 limit = patience(v);
+    f64 step = v.scale / to_float<f64>(g.w);
+    Vec<f64> out = Vec::new();
+    foreach (row in 0..g.h)
+    {
+        foreach (col in 0..g.w)
+        {
+            Vec::push(&mut out, escape(v.cx + (to_float<f64>(col) + 0.5 + moved - to_float<f64>(g.w) * 0.5) * step,
+                                       v.cy + (to_float<f64>(row) + 0.5 + moved - to_float<f64>(g.h) * 0.5) * step, limit));
+        }
+    }
+    out
+}
+
+// How far a 32-bit picture may be from the 64-bit one: where the set's
+// threads are finer than a pixel no two ways of doing the sum agree, so
+// the measure is the 64-bit picture itself with every sample moved a
+// thousandth of a pixel. `got` must have no more pixels off than that
+// has, but for one in five hundred.
+fn close_enough(Tally got, Tally moved, usize pixels) : bool
+{
+    got.off <= moved.off + pixels / 500
+}
+
+// `mandelzoomV2 check`: at each of the three places, every eight
+// doublings down, the card's smooth counts for a picture set against
+// the processor's 64-bit ones, and both timed on a whole picture.
+// Whether they agreed.
+fn check() : bool
+{
+    Card card = match (Card::open(true))
+    {
+        Ok(c) : c,
+        Err(e) : {
+            eprintf("mandelzoomV2: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Gpu gpu = match (Gpu::new())
+    {
+        Ok(g) : g,
+        Err(e) : {
+            eprintf("mandelzoomV2: %s\n", &e);
+            exit(1)
+        },
+    };
+    printf("card: %s\n", &card_name());
+    bool good = true;
+    Grid small = Grid { .w = 240, .h = 150, .side = 1 };
+    Grid full = Grid { .w = W, .h = H, .side = 1 };
+    Vec<u32> picture = Vec::filled(W * H, 0: u32);
+    foreach (n in 1..4: u64)
+    {
+        Place p = place(n);
+        printf("%s\n", p.name);
+        foreach (k in 0..6: u32)
+        {
+            f64 doublings = min(to_float<f64>(k) * 8.0, log2(WIDEST / NARROWEST));
+            View v = View { .cx = p.cx, .cy = p.cy, .scale = WIDEST / powf(2.0, doublings) };
+            u32 limit = patience(v);
+
+            // The same pixels both ways.
+            Vec<f64> got = Vec::new();
+            foreach (c in Gpu::counts(&gpu, small, v)) { Vec::push(&mut got, to_float<f64>(c)); }
+            Vec<f64> want = counts_of(small, v, 0.0);
+            Tally t = Tally::of(&got, &want, small.w, depth(v) * 0.03);
+            Tally m = Tally::of(&counts_of(small, v, 0.001), &want, small.w, depth(v) * 0.03);
+            usize all = small.w * small.h;
+
+            // A whole picture each way, timed.
+            settle();
+            u64 began = monotonic_ns();
+            Gpu::draw(&gpu, gpu.quick_to[0], full, v, 0, H, false);
+            settle();
+            u64 card_ns = monotonic_ns() - began;
+            began = monotonic_ns();
+            render(&mut picture, 0, full, v);
+            u64 ours_ns = monotonic_ns() - began;
+
+            // The deepest view is where the processor's own 64-bit sums
+            // give out (a pixel there is nine of the least steps such a
+            // float can take, and a thousandth of one is no step at all),
+            // so it is shown and not judged.
+            bool judged = v.scale > NARROWEST * 1.5;
+            printf("  %4.1f doublings, %4d steps: %6.2f%% the same, %5.2f%% within a quarter pixel, %5.2f%% not; the processor against itself moved 1/1000 pixel: %5.2f%% not%s; card %6.1f ms, processor %6.1f ms\n",
+                   doublings, limit, to_float<f64>(t.exact) * 100.0 / to_float<f64>(all), to_float<f64>(t.near) * 100.0 / to_float<f64>(all),
+                   to_float<f64>(t.off) * 100.0 / to_float<f64>(all), to_float<f64>(m.off) * 100.0 / to_float<f64>(all),
+                   if (judged) { "" } else { " (not judged)" }, to_float<f64>(card_ns) / 1.0e6, to_float<f64>(ours_ns) / 1.0e6);
+            if (judged && !close_enough(t, m, all)) { good = false; }
+        }
+    }
+    unsafe
+    {
+        u32 e = glGetError();
+        if (e != 0)
+        {
+            printf("the card reported error 0x%x\n", e);
+            good = false;
+        }
+    }
+    printf("%s\n", if (good) { "all agreed" } else { "SOMETHING DID NOT AGREE" });
+    good
+}
+
+fn main()
+{
+    static_assert(W % 12 == 0 && H % 12 == 0 && LEVELS == 4, "each quick picture is a whole number of pixels");
+    static_assert(H % STRIP == 0 && H % BANDS == 0, "strips and bands are whole rows");
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "check")
+            {
+                if (!check()) { exit(1); }
+                return;
+            }
+        }
+    }
+    Place here = place(arg_number(0, 1));
+    u64 frames = arg_number(1, 0);          // 0: until the window is closed
+    Option<String> save_to = None;
+    if (arg_count() > 2)
+    {
+        if (Ok(path) = arg(2)) { save_to = Some(path); }
+    }
+
+    // With a count of frames the window is never shown.
+    Card card = match (Card::open(frames > 0))
+    {
+        Ok(c) : c,
+        Err(e) : {
+            eprintf("mandelzoomV2: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Gpu gpu = match (Gpu::new())
+    {
+        Ok(g) : g,
+        Err(e) : {
+            eprintf("mandelzoomV2: %s\n", &e);
+            exit(1)
+        },
+    };
+    Grid sharp_grid = Grid { .w = W, .h = H, .side = 2 };
+    usize level = 0;                // which quick picture is in use
+    String title = String::new();
+
+    View view = start_of(here);
+    bool diving = true;
+    bool moved = true;              // the view is not the one last drawn
+    usize sharp_rows = 0;           // rows of the sharp picture that are this view's
+    f64 pointer_x = to_float<f64>(W) * 0.5;
+    f64 pointer_y = to_float<f64>(H) * 0.5;
+    u64 drawn = 0;
+    u64 saved = 0;
+    u64 quick_ms = 0;
+    u64 last = monotonic_ns();
+    bool leaving = false;
+
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave : { leaving = true; },
+                Input::Pointer { x, y } : {
+                    pointer_x = to_float<f64>(x);
+                    pointer_y = to_float<f64>(y);
+                },
+                Input::Drag { dx, dy } : {
+                    view = pan(view, to_float<f64>(dx), to_float<f64>(dy));
+                    moved = true;
+                },
+                Input::Wheel(notches) : {
+                    view = zoom_about(view, pointer_x, pointer_y, powf(0.8, to_float<f64>(notches)));
+                    moved = true;
+                },
+                Input::Key(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_SPACE) { diving = !diving; }
+                    else if (key >= KEY_1 && key <= KEY_1 + 2)
+                    {
+                        here = place(narrow<u64>(key - KEY_1 + 1));
+                        view = start_of(here);
+                        diving = true;
+                        moved = true;
+                    }
+                    else if (key == KEY_R)
+                    {
+                        view = start_of(here);
+                        moved = true;
+                    }
+                    else if (key == KEY_P)
+                    {
+                        saved += 1;
+                        String path = String::new();
+                        String::appendf(&mut path, "mandelzoomV2-%d.ppm", saved);
+                        if (Err(e) = save_picture(&path, &gpu, level, sharp_rows)) { eprintf("mandelzoomV2: %s: %s\n", &path, FileError::text(&e)); }
+                    }
+                },
+                Input::Other : {},
+            }
+        }
+
+        u64 now = monotonic_ns();
+        // With a count of frames, each is a sixtieth of a second's dive
+        // however long it took.
+        f64 seconds = if (frames > 0) { 1.0 / 60.0 } else { min(to_float<f64>(now - last) / 1.0e9, 0.1) };
+        last = now;
+        if (diving)
+        {
+            if (view.scale <= NARROWEST) { diving = false; }
+            else
+            {
+                view = zoom_about(view, to_float<f64>(W) * 0.5, to_float<f64>(H) * 0.5, powf(2.0, -DOUBLINGS_PER_SECOND * seconds));
+                moved = true;
+            }
+        }
+        if (frames > 0 && drawn >= frames) { diving = false; }
+
+        bool retitle = false;
+        if (moved)
+        {
+            // The last frame's time picks this frame's size: coarser when
+            // the dive has reached slow country, finer when it is easy.
+            if (quick_ms > TOO_SLOW_MS && level + 1 < LEVELS) { level += 1; }
+            else if (quick_ms < FAST_MS && level > 0) { level -= 1; }
+            // Timed from when the card is free: the last picture's wait
+            // for the screen is not this one's work.
+            settle();
+            u64 t0 = monotonic_ns();
+            Gpu::draw(&gpu, gpu.quick_to[level], quick_grid(level), view, 0, quick_grid(level).h, false);
+            settle();
+            quick_ms = (monotonic_ns() - t0) / 1000000;
+            sharp_rows = 0;
+            moved = false;
+            drawn += 1;
+            retitle = true;
+        }
+        else if (sharp_rows < H)
+        {
+            Gpu::draw(&gpu, gpu.sharp_to, sharp_grid, view, sharp_rows, STRIP, false);
+            settle();
+            sharp_rows += STRIP;
+            retitle = true;
+        }
+        else
+        {
+            if (frames > 0 && drawn >= frames) { leaving = true; }
+            sleep_ms(10);
+        }
+
+        if (retitle)
+        {
+            String::clear(&mut title);
+            String::appendf(&mut title, "mandelzoom V2: %s, magnified %.3g times, %d ms a frame at 1/%d size", here.name,
+                            WIDEST / view.scale, quick_ms, divisor(level));
+            if (sharp_rows == H) { String::append(&mut title, ", sharp"); }
+            else if (!diving) { String::appendf(&mut title, ", sharpening %d%%", sharp_rows * 100 / H); }
+            Card::title(&card, &title);
+        }
+        Card::show(&card, &gpu, level, sharp_rows);
+    }
+
+    if (Some(path) = save_to)
+    {
+        if (Err(e) = save_picture(&path, &gpu, level, sharp_rows))
+        {
+            eprintf("mandelzoomV2: %s: %s\n", &path, FileError::text(&e));
+            exit(1);
+        }
+    }
+    if (frames > 0) { printf("%s: %d frames, magnified %.3g times, last frame %d ms at 1/%d size\n", here.name, drawn, WIDEST / view.scale, quick_ms, divisor(level)); }
+}
+
+unittest "escape agrees with points whose fate is known"
+{
+    // Inside: the origin, -1 (period 2), i (lands on a cycle), and the
+    // tip of the needle at -2. Outside: anything beyond radius 2.
+    assert(escape(0.0, 0.0, 500) < 0.0);
+    assert(escape(-1.0, 0.0, 500) < 0.0);
+    assert(escape(0.0, 1.0, 500) < 0.0);
+    assert(escape(-2.0, 0.0, 500) < 0.0);
+    assert(escape(0.26, 0.0, 500) > 0.0);       // just right of the cusp at 1/4
+    assert(escape(1.0, 1.0, 500) > 0.0);
+    // c = 3: z goes 3, 12, 147, and |147|^2 is the first over 256, seen
+    // with i = 3; the smooth count takes off log2(ln(147)) = 2.319...
+    f64 mu = escape(3.0, 0.0, 500);
+    assert(abs(mu - (4.0 - log2(ln(147.0)))) < 1.0e-12);
+}
+
+unittest "an event's bytes are read where SDL2 puts them"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    // SDL_QuitEvent: type 0x100.
+    e[1] = 1;
+    assert(match (decode(&e)) { Input::Leave : true, _ : false });
+    // SDL_KeyboardEvent: type 0x300; keysym.sym at byte 20 ('p' is 0x70).
+    e[1] = 3;
+    e[20] = 0x70;
+    assert(match (decode(&e)) { Input::Key(k) : k == KEY_P, _ : false });
+    // SDL_MouseWheelEvent: type 0x403; y at byte 20, here -2.
+    e[0] = 3;
+    e[1] = 4;
+    e[20] = 0xFE;
+    e[21] = 0xFF;
+    e[22] = 0xFF;
+    e[23] = 0xFF;
+    assert(match (decode(&e)) { Input::Wheel(n) : n == -2, _ : false });
+    // SDL_MouseMotionEvent: type 0x400; state at 16, x 20, y 24, xrel 28, yrel 32.
+    array<u8, EVENT_BYTES> m = [0; EVENT_BYTES];
+    m[1] = 4;
+    m[20] = 200;
+    m[25] = 1;
+    m[28] = 5;
+    m[32] = 0xFD;
+    m[33] = 0xFF;
+    m[34] = 0xFF;
+    m[35] = 0xFF;
+    assert(match (decode(&m)) { Input::Pointer { x, y } : x == 200 && y == 256, _ : false });
+    m[16] = 1;      // the left button is down
+    assert(match (decode(&m)) { Input::Drag { dx, dy } : dx == 5 && dy == -3, _ : false });
+}
+
+// The point of the plane under a window pixel, written out separately
+// from zoom_about and pan.
+fn plane_x(View v, f64 px) : f64
+{
+    v.cx + (px - 480.0) * v.scale / 960.0
+}
+
+fn plane_y(View v, f64 py) : f64
+{
+    v.cy + (py - 300.0) * v.scale / 960.0
+}
+
+unittest "zooming keeps the point under the pointer, dragging carries it along"
+{
+    View v = View { .cx = -0.7, .cy = 0.1, .scale = 0.5 };
+    View z = zoom_about(v, 123.0, 456.0, 0.8);
+    assert(abs(z.scale - 0.4) < 1.0e-15);
+    assert(abs(plane_x(z, 123.0) - plane_x(v, 123.0)) < 1.0e-15);
+    assert(abs(plane_y(z, 456.0) - plane_y(v, 456.0)) < 1.0e-15);
+    // The centre stays where it is when the pointer is on it.
+    View c = zoom_about(v, 480.0, 300.0, 0.5);
+    assert(c.cx == v.cx && c.cy == v.cy && c.scale == 0.25);
+    // Neither end can be passed.
+    assert(zoom_about(v, 0.0, 0.0, 1.0e-30).scale == NARROWEST);
+    assert(zoom_about(v, 0.0, 0.0, 1.0e30).scale == WIDEST * 2.0);
+    // What was under (100, 100) is under (130, 80) after a drag by (30, -20).
+    View p = pan(v, 30.0, -20.0);
+    assert(abs(plane_x(p, 130.0) - plane_x(v, 100.0)) < 1.0e-15);
+    assert(abs(plane_y(p, 80.0) - plane_y(v, 100.0)) < 1.0e-15);
+}
+
+unittest "strips drawn on threads make the picture one thread makes"
+{
+    View v = View { .cx = -0.75, .cy = 0.1, .scale = 0.02 };
+    Grid g = Grid { .w = 48, .h = 40, .side = 2 };
+    Vec<u32> whole = Vec::filled(48 * 40, 0: u32);
+    render_band(&mut whole, 0, g, v);
+    Vec<u32> strips = Vec::filled(48 * 40, 0: u32);
+    render(&mut strips[0 .. 48 * 20], 0, g, v);
+    render(&mut strips[48 * 20 .. $], 20, g, v);
+    assert(slice_eq(&whole, &strips));
+    // And it is a picture: opaque, and not one flat colour.
+    usize differ = 0;
+    foreach (p in &whole)
+    {
+        assert((*p >> 24) == 0xFF);
+        if (*p != whole[0]) { differ += 1; }
+    }
+    assert(differ > 100);
+}
+
+unittest "a saved picture is a PPM of its pixels"
+{
+    Vec<u8> f = ppm(&[0xFF102030: u32, 0xFFA0B0C0, 0xFF000000, 0xFFFFFFFF, 0xFF010203, 0xFF040506], 3);
+    assert(slice_eq(&f[0 .. 11], b"P6\n3 2\n255\n"));
+    assert(Vec::len(&f) == 11 + 18);
+    assert(f[11] == 0x10 && f[12] == 0x20 && f[13] == 0x30);
+    assert(f[26] == 4 && f[27] == 5 && f[28] == 6);
+}
+
+// escape without its shortcuts: no heart or disc test, no cycle watch.
+fn escape_plain(f64 cr, f64 ci, u32 limit) : f64
+{
+    f64 zr = 0.0;
+    f64 zi = 0.0;
+    foreach (i in 0..limit)
+    {
+        if (zr * zr + zi * zi > 256.0)
+        {
+            return to_float<f64>(i) + 1.0 - log2(ln(zr * zr + zi * zi) * 0.5);
+        }
+        f64 t = zr * zr - zi * zi + cr;
+        zi = 2.0 * zr * zi + ci;
+        zr = t;
+    }
+    -1.0
+}
+
+unittest "the shortcuts in escape change no pixel"
+{
+    // A grid over the whole set and one over a patch of Seahorse Valley.
+    usize inside = 0;
+    foreach (j in 0..60)
+    {
+        foreach (i in 0..90)
+        {
+            f64 x = -2.2 + to_float<f64>(i) * 0.035;
+            f64 y = -1.05 + to_float<f64>(j) * 0.035;
+            f64 a = escape(x, y, 400);
+            assert(a == escape_plain(x, y, 400), "at %f %f", x, y);
+            if (a < 0.0) { inside += 1; }
+            f64 u = -0.7445 + to_float<f64>(i) * 0.00002;
+            f64 v = 0.1310 + to_float<f64>(j) * 0.00002;
+            assert(escape(u, v, 2000) == escape_plain(u, v, 2000), "at %f %f", u, v);
+        }
+    }
+    assert(inside > 500 && inside < 2500);
+}
+
+unittest "the middle's path starts at nothing, goes through c, and stops when it is out"
+{
+    // c = 3: 0, 3, 12, 147, and 147 is the first beyond the radius.
+    Vec<f32> out = orbit_of(3.0, 0.0, 500);
+    assert(Vec::len(&out) == 8);
+    assert(to_float<f64>(out[0]) == 0.0 && to_float<f64>(out[2]) == 3.0 && to_float<f64>(out[4]) == 12.0 && to_float<f64>(out[6]) == 147.0);
+    // c = -1 never leaves: 0, -1, 0, -1 for as long as it is let.
+    Vec<f32> stays = orbit_of(-1.0, 0.0, 500);
+    assert(Vec::len(&stays) == 1002 && to_float<f64>(stays[1000]) == 0.0 && to_float<f64>(stays[998]) == -1.0);
+    // The longest path asked for fits what the card is sent.
+    View deepest = View { .cx = 0.0, .cy = 0.0, .scale = NARROWEST };
+    assert(narrow<usize>(patience(deepest)) + 1 <= ORBIT);
+}
+
+// A 40 by 30 picture of `v` by the shader's sum, done here, compared
+// with `escape`'s as `check` compares the card's.
+fn twin_agrees(View v) : Tally
+{
+    u32 limit = patience(v);
+    Grid g = Grid { .w = 40, .h = 30, .side = 1 };
+    Vec<f32> path = orbit_of(v.cx, v.cy, limit);
+    f64 step = v.scale / 40.0;
+    Vec<f64> got = Vec::new();
+    foreach (row in 0..30)
+    {
+        foreach (col in 0..40)
+        {
+            Vec::push(&mut got, escape_near(&path, to_float<f32>((to_float<f64>(col) + 0.5 - 20.0) * step),
+                                            to_float<f32>((to_float<f64>(row) + 0.5 - 15.0) * step), limit));
+        }
+    }
+    Tally::of(&got, &counts_of(g, v, 0.0), 40, depth(v) * 0.03)
+}
+
+unittest "counts are compared with an allowance for steep country, and no more"
+{
+    // A row of counts climbing by 4 a pixel, then the inside.
+    Vec<f64> want = Vec::new();
+    foreach (v in [10.0, 14.0, 18.0, 22.0, -1.0, -1.0]) { Vec::push(&mut want, v); }
+    Tally t = Tally::of(&want, &want, 6, 0.0);
+    assert(t.exact == 6 && t.near == 0 && t.off == 0);
+    // 14.9 for 14 is within a quarter of 4; 20 for 18 is not; inside for
+    // 22 is at the edge; outside for the last, deep inside, is not.
+    Vec<f64> got = Vec::new();
+    foreach (v in [10.04, 14.9, 20.0, -1.0, -1.0, 30.0]) { Vec::push(&mut got, v); }
+    t = Tally::of(&got, &want, 6, 0.0);
+    assert(t.exact == 2 && t.near == 2 && t.off == 2, "%d %d %d", t.exact, t.near, t.off);
+    // Both of those would show.
+    assert(t.seen == 2 && colours_apart(0x102030, 0x122030) == 2 && colours_apart(0x10FF30, 0x100030) == 255);
+}
+
+unittest "the shader's sum in 32-bit floats agrees with 64-bit floats, from the widest view to the deepest"
+{
+    foreach (n in 1..4: u64)
+    {
+        Place p = place(n);
+        foreach (k in 0..11: u32)
+        {
+            f64 doublings = min(to_float<f64>(k) * 4.0, log2(WIDEST / NARROWEST));
+            Tally r = twin_agrees(View { .cx = p.cx, .cy = p.cy, .scale = WIDEST / powf(2.0, doublings) });
+            // No further from the 64-bit picture than that is from itself
+            // moved a thousandth of a pixel. The deepest view, where 64
+            // bits give out too, is not judged.
+            View v = View { .cx = p.cx, .cy = p.cy, .scale = WIDEST / powf(2.0, doublings) };
+            Grid g = Grid { .w = 40, .h = 30, .side = 1 };
+            Tally m = Tally::of(&counts_of(g, v, 0.001), &counts_of(g, v, 0.0), 40, depth(v) * 0.03);
+            if (doublings < 37.0) { assert(close_enough(r, m, 1200), "place %d, %f doublings: %d off, and %d when moved", n, doublings, r.off, m.off); }
+        }
+    }
+    // Away from the edge nothing differs at all: a view of the outside.
+    Tally plain = twin_agrees(View { .cx = 1.0, .cy = 1.0, .scale = 0.5 });
+    assert(plain.exact == 1200);
+    // And no distance at all from the middle gives `escape` of the middle.
+    Vec<f32> path = orbit_of(0.3, 0.5, 400);
+    assert(abs(escape_near(&path, to_float<f32>(0.0), to_float<f32>(0.0), 400) - escape(0.3, 0.5, 400)) < 1.0e-4);
+}
+
+unittest "the quick pictures are the window over 1, 2, 4 and 6, and the shader is whole"
+{
+    assert(quick_grid(0).w == W && quick_grid(0).h == H && quick_grid(1).w == W / 2 && quick_grid(3).h == H / 6);
+    foreach (i in 0..LEVELS) { assert(quick_grid(i).w * divisor(i) == W && quick_grid(i).h * divisor(i) == H && quick_grid(i).side == 1); }
+    String v = whole_vertex();
+    String f = mandel_fragment();
+    assert(StringView::starts_with(&v, "#version 330 core\n") && StringView::ends_with(&v, "}\n"));
+    assert(StringView::starts_with(&f, "#version 330 core\n") && StringView::ends_with(&f, "}\n"));
+}

@@ -1,0 +1,278 @@
+// pi.cb -- tens of thousands of digits of pi, computed twice and compared.
+//
+// The arithmetic is done from nothing: numbers are vectors of nine-digit
+// limbs with the decimal point after the first, and the only operations
+// needed are adding, subtracting, and multiplying or dividing by a small
+// whole number. Pi comes from arctangent series, two different ways:
+//
+//     Machin (1706):   pi = 16 atan(1/5) - 4 atan(1/239)
+//     Stormer (1896):  pi = 24 atan(1/8) + 8 atan(1/57) + 4 atan(1/239)
+//
+// The four series run on four threads. The two results share nothing but
+// the code under test, so when every digit agrees, the digits are right;
+// and the famous landmarks are checked too: the first fifty digits, the
+// six nines in a row at the 762nd decimal place, the thousandth digit.
+//
+//     cobc -o pi pi.cb
+//     ./pi               20,000 digits: a summary
+//     ./pi 100000        more (the time grows with the square)
+//     ./pi 2000 all      print every digit
+
+import std;
+
+const u64 BASE = 1000000000;       // each limb holds nine decimal digits
+const usize GUARD = 2;             // extra limbs that soak up rounding
+
+// a = a / d, starting at limb `from` (everything before it is zero).
+// Returns the first limb that is not zero afterwards.
+fn divide(ref<Vec<u32>, exclusive> a, u64 d, usize from) : usize
+{
+    u64 carry = 0;
+    usize first = Vec::len(a);
+    foreach (i in from..Vec::len(a))
+    {
+        u64 cur = carry * BASE + widen<u64>(a[i]);
+        u32 q = narrow<u32>(cur / d);
+        carry = cur % d;
+        a[i] = q;
+        if (q != 0 && first == Vec::len(a)) { first = i; }
+    }
+    first
+}
+
+// out = a / d from limb `from` on (out's earlier limbs are set to zero).
+// Returns out's first limb that is not zero.
+fn divide_into(ref<Vec<u32>, shared> a, u64 d, usize from, ref<Vec<u32>, exclusive> out) : usize
+{
+    u64 carry = 0;
+    usize first = Vec::len(a);
+    foreach (i in from..Vec::len(a))
+    {
+        u64 cur = carry * BASE + widen<u64>(a[i]);
+        u32 q = narrow<u32>(cur / d);
+        carry = cur % d;
+        out[i] = q;
+        if (q != 0 && first == Vec::len(a)) { first = i; }
+    }
+    first
+}
+
+// a = a + b, where b is zero before limb `from`.
+fn add(ref<Vec<u32>, exclusive> a, ref<Vec<u32>, shared> b, usize from)
+{
+    u32 carry = 0;
+    usize i = Vec::len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        if (i < from && carry == 0) { break; }
+        u32 sum = a[i] + carry + (if (i >= from) { b[i] } else { 0 });
+        carry = if (sum >= 1000000000) { 1 } else { 0 };
+        a[i] = sum - carry * 1000000000;
+    }
+}
+
+// a = a - b, where b is zero before limb `from` and a >= b.
+fn subtract(ref<Vec<u32>, exclusive> a, ref<Vec<u32>, shared> b, usize from)
+{
+    u32 borrow = 0;
+    usize i = Vec::len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        if (i < from && borrow == 0) { break; }
+        u32 take = borrow + (if (i >= from) { b[i] } else { 0 });
+        if (a[i] >= take)
+        {
+            a[i] -= take;
+            borrow = 0;
+        }
+        else
+        {
+            a[i] = a[i] + 1000000000 - take;
+            borrow = 1;
+        }
+    }
+}
+
+fn multiply(ref<Vec<u32>, exclusive> a, u64 m)
+{
+    u64 carry = 0;
+    usize i = Vec::len(a);
+    while (i > 0)
+    {
+        i -= 1;
+        u64 cur = widen<u64>(a[i]) * m + carry;
+        a[i] = narrow<u32>(cur % BASE);
+        carry = cur / BASE;
+    }
+}
+
+// atan(1/x) = 1/x - 1/(3 x^3) + 1/(5 x^5) - ...
+// As the terms shrink their leading limbs become zero, and the work
+// skips them: the series costs half of what it looks like.
+fn arctan_of_one_over(u64 x, usize limbs) : Vec<u32>
+{
+    Vec<u32> power = Vec::filled(limbs, 0: u32);
+    power[0] = 1;
+    usize lead = divide(&mut power, x, 0);          // 1/x
+    Vec<u32> sum = Vec::clone(&power);
+    Vec<u32> term = Vec::filled(limbs, 0: u32);
+    u64 k = 1;
+    while (lead < limbs)
+    {
+        lead = divide(&mut power, x * x, lead);     // 1/x^(2k+1)
+        if (lead >= limbs) { break; }
+        usize term_lead = divide_into(&power, 2 * k + 1, lead, &mut term);
+        if (term_lead >= limbs) { break; }
+        if (k % 2 == 1) { subtract(&mut sum, &term, lead); } else { add(&mut sum, &term, lead); }
+        k += 1;
+    }
+    sum
+}
+
+fn machin(usize limbs) : Vec<u32>
+{
+    handle<Vec<u32>> a = spawn(arctan_of_one_over, 5, limbs);
+    handle<Vec<u32>> b = spawn(arctan_of_one_over, 239, limbs);
+    Vec<u32> pi = join(a);
+    Vec<u32> small = join(b);
+    multiply(&mut pi, 16);
+    multiply(&mut small, 4);
+    subtract(&mut pi, &small, 0);
+    pi
+}
+
+fn stormer(usize limbs) : Vec<u32>
+{
+    handle<Vec<u32>> a = spawn(arctan_of_one_over, 8, limbs);
+    handle<Vec<u32>> b = spawn(arctan_of_one_over, 57, limbs);
+    // The third series is the one Machin uses too: here it is computed
+    // afresh, so that the two results stay independent.
+    Vec<u32> c = arctan_of_one_over(239, limbs);
+    Vec<u32> pi = join(a);
+    Vec<u32> second = join(b);
+    multiply(&mut pi, 24);
+    multiply(&mut second, 8);
+    multiply(&mut c, 4);
+    add(&mut pi, &second, 0);
+    add(&mut pi, &c, 0);
+    pi
+}
+
+// The decimals of the number, as text: `digits` of them.
+fn decimals(ref<Vec<u32>, shared> n, usize digits) : String
+{
+    String s = String::new();
+    String::reserve(&mut s, digits + 9);
+    foreach (i in 1..Vec::len(n))
+    {
+        String::appendf(&mut s, "%09d", n[i]);
+        if (StringView::len(&s) >= digits) { break; }
+    }
+    String::truncate(&mut s, digits);
+    s
+}
+
+fn check(str what, bool ok) : bool
+{
+    printf("    %s %s\n", if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" }, what);
+    ok
+}
+
+fn main() : u8
+{
+    usize digits = 20000;
+    bool everything = false;
+    if (arg_count() > 0)
+    {
+        String text = Result::unwrap_or(arg(0), String::new());
+        if (Ok(n) = StringView::parse<usize>(&text)) { digits = clamp(n, 50, 2000000); }
+        else
+        {
+            eprintf("usage: pi [DIGITS [all]]\n");
+            return 2;
+        }
+        everything = arg_count() > 1;
+    }
+    usize limbs = 1 + (digits + 8) / 9 + GUARD;
+
+    u64 t0 = monotonic_ns();
+    handle<Vec<u32>> first = spawn(machin, limbs);
+    handle<Vec<u32>> second = spawn(stormer, limbs);
+    Vec<u32> by_machin = join(first);
+    Vec<u32> by_stormer = join(second);
+    u64 ms = (monotonic_ns() - t0) / 1000000;
+
+    String a = decimals(&by_machin, digits);
+    String b = decimals(&by_stormer, digits);
+    StringView d = &a;
+    printf("pi to %d decimal places, by two formulas on four threads, in %d ms:\n\n", digits, ms);
+    if (everything)
+    {
+        printf("  %d.\n", by_machin[0]);
+        usize at = 0;
+        while (at < digits)
+        {
+            printf("  ");
+            foreach (group in 0..10: usize)
+            {
+                usize from = at + group * 10;
+                if (from < digits) { printf("%s ", &d[from..min(from + 10, digits)]); }
+            }
+            at += 100;
+            printf("\n");
+        }
+    }
+    else
+    {
+        printf("  %d.%s\n", by_machin[0], &d[0..50]);
+        printf("    %s ...\n", &d[50..100]);
+        printf("    ... %s\n", &d[digits - 50..digits]);
+    }
+
+    printf("\n  Checks:\n");
+    bool ok = true;
+    ok = check("Machin's formula and Stormer's agree on every digit", a == b && by_machin[0] == 3 && by_stormer[0] == 3) && ok;
+    ok = check("the first fifty decimals are 14159265358979323846264338327950288419716939937510",
+               &d[0..50] == "14159265358979323846264338327950288419716939937510") && ok;
+    if (digits >= 768)
+    {
+        ok = check("decimals 762 to 767 are 999999 (the Feynman point)", &d[761..767] == "999999") && ok;
+    }
+    if (digits >= 1000)
+    {
+        ok = check("the first thousand decimals end in 2164201989", &d[990..1000] == "2164201989") && ok;
+    }
+
+    // How often each digit turns up. Nobody has proved that pi's digits
+    // are evenly spread, but they have never been caught being otherwise.
+    array<u64, 10> count = [0; 10];
+    foreach (byte in StringView::as_bytes(d))
+    {
+        count[widen<usize>(*byte - b'0')] += 1;
+    }
+    printf("\n  How often each digit appears (an even spread would be %d each):\n", digits / 10);
+    f64 expected = to_float<f64>(digits) / 10.0;
+    f64 chi = 0.0;
+    foreach (k in 0..10: usize)
+    {
+        f64 off = to_float<f64>(count[k]) - expected;
+        chi += off * off / expected;
+        printf("    %d  %6d  ", k, count[k]);
+        foreach (bar in 0..count[k] * 400 / narrow<u64>(digits)) { printf("▇"); }
+        printf("\n");
+    }
+    printf("    chi-squared %.2f on 9 degrees of freedom (above 21.67 would be suspicious at the 1%% level)\n", chi);
+
+    if (ok)
+    {
+        printf("\n  Every check passed.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A CHECK FAILED.\n");
+        1
+    }
+}

@@ -1,0 +1,1624 @@
+// relay.cb -- a crossing game in an SDL2 window. A courier robot hops,
+// a square at a time, over five lanes of factory traffic, rests on the
+// median, then crosses a drop on moving slabs and on pads that blink
+// out, to plug into one of five docks at the top. Fill all five and the
+// factory speeds up. A clock runs on every trip.
+//
+// The game is in the family of the arcade road-and-river crossing games
+// of the early 1980s and plays by their rules, but its robot, its
+// factory, its pictures, sounds and name are its own.
+//
+// Nothing in a lane is stored: where each cart or slab is at step t is
+// worked out from t, so "is this square safe twelve steps from now" is a
+// question with an exact answer. The bot plays by asking it. As in
+// swarm.cb, SDL2 is reached through `unsafe extern fn` declarations
+// alone and the game (`step`) knows nothing of it.
+//
+//     cobc -o relay relay.cb                 (needs SDL2's library)
+//     ./relay                    play
+//     ./relay 7                  play the game that seed 7 gives
+//     ./relay demo               watch the bot play
+//     ./relay demo 7 3000 a.ppm  the bot plays seed 7 for 3000 steps as
+//                                fast as it can, saves the picture, leaves
+//
+//     arrows, w a s d    hop
+//     space              start
+//     p                  pause
+//     m                  sound off or on
+//     esc, q             leave
+
+import std;
+
+// SDL2's library, by the path Debian and Ubuntu give it: that file is
+// there whenever SDL2 is installed at all. With the development package
+// (libsdl2-dev) this line can be `extern "SDL2";` and work anywhere.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_InitSubSystem(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_SetHint(rawptr<u8> name, rawptr<u8> value) : i32;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_CreateRenderer(rawptr<u8> window, i32 index, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyRenderer(rawptr<u8> renderer);
+unsafe extern fn SDL_CreateTexture(rawptr<u8> renderer, u32 format, i32 access, i32 w, i32 h) : rawptr<u8>;
+unsafe extern fn SDL_DestroyTexture(rawptr<u8> texture);
+unsafe extern fn SDL_UpdateTexture(rawptr<u8> texture, rawptr<u8> rect, rawptr<u8> pixels, i32 pitch) : i32;
+unsafe extern fn SDL_RenderClear(rawptr<u8> renderer) : i32;
+unsafe extern fn SDL_RenderCopy(rawptr<u8> renderer, rawptr<u8> texture, rawptr<u8> src, rawptr<u8> dst) : i32;
+unsafe extern fn SDL_RenderPresent(rawptr<u8> renderer);
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_OpenAudioDevice(rawptr<u8> device, i32 capture, rawptr<u8> wanted, rawptr<u8> got, i32 changes) : u32;
+unsafe extern fn SDL_CloseAudioDevice(u32 device);
+unsafe extern fn SDL_PauseAudioDevice(u32 device, i32 paused);
+unsafe extern fn SDL_QueueAudio(u32 device, rawptr<u8> data, u32 bytes) : i32;
+unsafe extern fn SDL_GetQueuedAudioSize(u32 device) : u32;
+
+const u32 SDL_INIT_AUDIO = 0x10;
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_RENDERER_PRESENTVSYNC = 4;
+const u32 SDL_PIXELFORMAT_ARGB8888 = 0x16362004;
+const i32 SDL_TEXTUREACCESS_STREAMING = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_KEYUP = 0x301;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+// SDL's code for a key that types a character is the character.
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_A = 97;
+const i32 KEY_D = 100;
+const i32 KEY_M = 109;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+const i32 KEY_RIGHT = 0x4000004F;
+const i32 KEY_LEFT = 0x40000050;
+const i32 KEY_UP = 0x40000052;
+const i32 KEY_DOWN = 0x40000051;
+const i32 KEY_S = 115;
+const i32 KEY_W = 119;
+
+// The picture, in its own pixels: a strip of words, thirteen rows of
+// sixteen pixels, another strip.
+const usize LW = 224;
+const usize LH = 232;
+const i32 WIDE = 224;
+const i32 HIGH = 232;
+const i32 ZOOM = 3;
+const i32 TOP = 12;
+const i32 CELL = 16;
+const i32 ROWS = 13;
+const i32 START_ROW = 12;
+const i32 MEDIAN_ROW = 6;
+const f64 START_X = 104.0;
+const f64 MOST_X = 208.0;       // the robot's left edge goes no further right
+
+// What a row is.
+const u8 SAFE = 0;
+const u8 ROAD = 1;
+const u8 SLAB = 2;      // rides over the drop
+const u8 PAD = 3;       // rides over the drop, and blinks out
+const u8 WALL = 4;      // the top row, with the docks in it
+
+// Each lane's things go round a loop longer than the screen is wide, so
+// that they leave on one side well before they come in on the other.
+const f64 LOOP = 352.0;
+const f64 MARGIN = 64.0;
+const usize DOCKS = 5;
+const i32 TRIP = 3600;          // steps on the clock: a minute
+const i32 HOP_REST = 8;         // steps between hops
+const u64 PAD_CYCLE = 240;      // 150 steps there, 40 blinking, 50 gone
+
+const u8 TITLE = 0;
+const u8 PLAYING = 1;
+const u8 OVER = 2;
+
+// What happened in a step that can be heard, one bit each.
+const u32 SND_HOP = 1;
+const u32 SND_DOCK = 2;
+const u32 SND_HURT = 4;
+const u32 SND_LEVEL = 8;
+const u32 SND_OVER = 16;
+const u32 SND_BONUS = 32;
+const u32 SND_HURRY = 64;
+const usize SOUNDS = 7;
+
+const u64 STEP_NS = 16666667;       // sixty steps a second
+
+// xorshift64: all the chance in the game comes from one seed.
+struct Rng
+{
+    u64 s;
+}
+
+fn Rng::new(u64 seed) : Rng
+{
+    // Any state but zero will do, and no two seeds give the same one.
+    u64 s = seed ^ 0x9E3779B97F4A7C15;
+    Rng { .s = if (s == 0) { 1 } else { s } }
+}
+
+fn Rng::next(ref<Rng, exclusive> r) : u64
+{
+    u64 x = r.s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    r.s = x;
+    x
+}
+
+fn Rng::below(ref<Rng, exclusive> r, u32 n) : u32
+{
+    narrow<u32>((Rng::next(r) >> 16) % widen<u64>(n))
+}
+
+// A scrambling of n, the same every time: where the stars and the lumps
+// of the rocks are.
+fn scramble(u32 n) : u32
+{
+    u32 x = n;
+    x ^= x >> 16;
+    x = wrapping_mul(x, 0x7FEB352D: u32);
+    x ^= x >> 15;
+    x = wrapping_mul(x, 0x846CA68B: u32);
+    x ^ (x >> 16)
+}
+
+struct Lane
+{
+    u8 kind;
+    f64 speed;          // pixels a step; negative is leftward
+    f64 length;         // of each thing in it
+    usize count;
+    f64 base;           // where the first thing was at step 0
+}
+
+struct Puff
+{
+    f64 x;
+    f64 y;
+    f64 vx;
+    f64 vy;
+    i32 life;
+    u32 colour;
+}
+
+struct Controls
+{
+    bool left;
+    bool right;
+    bool up;
+    bool down;
+    bool fire;
+}
+
+struct Game
+{
+    Rng rng;
+    u8 state;
+    u64 tick;
+    array<Lane, 13> lanes;
+    f64 x;              // the robot's left edge
+    i32 row;
+    i32 furthest;       // the highest row reached on this trip
+    i32 rest;           // steps until it can hop again
+    i32 clock;
+    i32 lives;
+    i32 dead_for;       // steps until a lost robot is replaced; 0 when it is there
+    array<bool, DOCKS> docks;
+    i32 bonus_dock;     // the dock with a battery in it, or -1
+    i32 bonus_for;
+    i32 bonus_in;
+    u32 score;
+    u32 best;
+    u32 level;
+    i32 clear_in;       // steps until the next level; -1 while this one lasts
+    i32 banner;
+    i32 over_for;
+    bool fire_was;
+    u32 sounds;
+    Vec<Puff> puffs;
+}
+
+// Where thing k of a lane has its left edge at step `tick`.
+fn lane_pos(ref<Lane, shared> l, usize k, u64 tick) : f64
+{
+    f64 v = l.base + to_float<f64>(k) * LOOP / to_float<f64>(l.count) + l.speed * to_float<f64>(tick);
+    v - floor(v / LOOP) * LOOP - MARGIN
+}
+
+// What pad k of a row is doing: 0 there, 1 blinking, 2 gone.
+fn pad_state(i32 row, usize k, u64 tick) : u8
+{
+    u64 phase = (tick + widen<u64>(narrow<u32>(k)) * 80 + widen<u64>(narrow<u32>(row)) * 37) % PAD_CYCLE;
+    if (phase < 150) { 0 } else if (phase < 190) { 1 } else { 2 }
+}
+
+// Whether a robot with its left edge at x in a road row touches a cart.
+fn run_over(ref<Game, shared> g, i32 row, f64 x, u64 tick) : bool
+{
+    ref<Lane, shared> l = &g.lanes[narrow<usize>(row)];
+    foreach (k in 0..l.count)
+    {
+        f64 p = lane_pos(l, k, tick);
+        if (x + 13.0 > p && x + 3.0 < p + l.length) { return true; }
+    }
+    false
+}
+
+// Whether a robot with its left edge at x in a row over the drop has
+// something under its middle.
+fn held_up(ref<Game, shared> g, i32 row, f64 x, u64 tick) : bool
+{
+    ref<Lane, shared> l = &g.lanes[narrow<usize>(row)];
+    foreach (k in 0..l.count)
+    {
+        if (l.kind == PAD && pad_state(row, k, tick) == 2) { continue; }
+        f64 p = lane_pos(l, k, tick);
+        if (x + 8.0 >= p + 1.0 && x + 8.0 < p + l.length - 1.0) { return true; }
+    }
+    false
+}
+
+fn dock_x(usize i) : f64
+{
+    16.0 + to_float<f64>(i) * 44.0
+}
+
+// The dock a robot at x would plug into, if it is lined up with one.
+fn dock_at(f64 x, f64 slack) : Option<usize>
+{
+    foreach (i in 0..DOCKS)
+    {
+        if (abs(x - dock_x(i)) <= slack) { return Some(i); }
+    }
+    None
+}
+
+fn lane(u8 kind, f64 speed, f64 length, usize count) : Lane
+{
+    Lane { .kind = kind, .speed = speed, .length = length, .count = count, .base = 0.0 }
+}
+
+// How much faster than the first the lanes of level n run.
+fn pace(u32 n) : f64
+{
+    min(1.0 + 0.15 * to_float<f64>(n - 1), 2.2)
+}
+
+fn fresh_lanes(ref<Rng, exclusive> r, u32 level) : array<Lane, 13>
+{
+    array<Lane, 13> lanes = [lane(WALL, 0.0, 0.0, 0), lane(SLAB, 0.5, 48.0, 3), lane(PAD, -0.7, 32.0, 4),
+                             lane(SLAB, 0.9, 64.0, 2), lane(SLAB, -0.5, 40.0, 3), lane(PAD, 0.6, 32.0, 4),
+                             lane(SAFE, 0.0, 0.0, 0), lane(ROAD, -0.9, 28.0, 2), lane(ROAD, 0.6, 16.0, 3),
+                             lane(ROAD, -0.7, 16.0, 4), lane(ROAD, 1.2, 16.0, 2), lane(ROAD, -0.5, 16.0, 3),
+                             lane(SAFE, 0.0, 0.0, 0)];
+    foreach (i in 0..13: usize)
+    {
+        lanes[i].speed *= pace(level);
+        lanes[i].base = to_float<f64>(Rng::below(r, 352));
+    }
+    lanes
+}
+
+fn Game::new(u64 seed) : Game
+{
+    Rng rng = Rng::new(seed);
+    array<Lane, 13> lanes = fresh_lanes(&mut rng, 1);
+    Game {
+        .rng = rng,
+        .state = TITLE,
+        .tick = 0,
+        .lanes = lanes,
+        .x = START_X,
+        .row = START_ROW,
+        .furthest = START_ROW,
+        .rest = 0,
+        .clock = TRIP,
+        .lives = 3,
+        .dead_for = 0,
+        .docks = [false; DOCKS],
+        .bonus_dock = -1,
+        .bonus_for = 0,
+        .bonus_in = 600,
+        .score = 0,
+        .best = 0,
+        .level = 1,
+        .clear_in = -1,
+        .banner = 0,
+        .over_for = 0,
+        .fire_was = false,
+        .sounds = 0,
+        .puffs = Vec::new(),
+    }
+}
+
+// A robot at the start with a full clock.
+fn new_trip(ref<Game, exclusive> g)
+{
+    g.x = START_X;
+    g.row = START_ROW;
+    g.furthest = START_ROW;
+    g.rest = HOP_REST;
+    g.clock = TRIP;
+}
+
+fn begin_level(ref<Game, exclusive> g, u32 n)
+{
+    g.level = n;
+    g.lanes = fresh_lanes(&mut g.rng, n);
+    g.docks = [false; DOCKS];
+    g.bonus_dock = -1;
+    g.bonus_in = 400 + narrow<i32>(Rng::below(&mut g.rng, 400));
+    g.clear_in = -1;
+    g.banner = 100;
+    g.sounds |= SND_LEVEL;
+    new_trip(g);
+}
+
+fn start(ref<Game, exclusive> g)
+{
+    g.state = PLAYING;
+    g.lives = 3;
+    g.dead_for = 0;
+    g.score = 0;
+    Vec::clear(&mut g.puffs);
+    begin_level(g, 1);
+}
+
+fn end(ref<Game, exclusive> g)
+{
+    g.state = OVER;
+    g.over_for = 0;
+    g.best = max(g.best, g.score);
+    g.sounds |= SND_OVER;
+}
+
+fn burst(ref<Game, exclusive> g, f64 x, f64 y, u32 n, u32 colour)
+{
+    foreach (i in 0..n)
+    {
+        if (Vec::len(&g.puffs) >= 300) { return; }
+        f64 vx = (to_float<f64>(Rng::below(&mut g.rng, 200)) - 100.0) / 60.0;
+        f64 vy = (to_float<f64>(Rng::below(&mut g.rng, 200)) - 100.0) / 60.0;
+        i32 life = 14 + narrow<i32>(Rng::below(&mut g.rng, 16));
+        Vec::push(&mut g.puffs, Puff { .x = x, .y = y, .vx = vx, .vy = vy, .life = life, .colour = colour });
+    }
+}
+
+fn row_y(i32 row) : i32
+{
+    TOP + row * CELL
+}
+
+fn lost(ref<Game, exclusive> g)
+{
+    g.lives -= 1;
+    g.dead_for = 60;
+    g.sounds |= SND_HURT;
+    burst(g, g.x + 8.0, to_float<f64>(row_y(g.row) + 8), 40, 0xFFB03A);
+}
+
+// The robot plugs into dock i: paid for the dock and for the time left,
+// and for the battery if there was one. The fifth dock ends the level.
+fn docked(ref<Game, exclusive> g, usize i)
+{
+    g.docks[i] = true;
+    g.score += 50 + narrow<u32>(g.clock / 60) * 5;
+    if (g.bonus_dock == narrow<i32>(i))
+    {
+        g.score += 200;
+        g.bonus_dock = -1;
+        g.sounds |= SND_BONUS;
+    }
+    g.sounds |= SND_DOCK;
+    burst(g, dock_x(i) + 8.0, to_float<f64>(TOP + 8), 20, 0x7CFF8A);
+    bool all = true;
+    foreach (d in 0..DOCKS)
+    {
+        if (!g.docks[d]) { all = false; }
+    }
+    if (all)
+    {
+        g.score += 1000;
+        g.clear_in = 90;
+        // Out of the way until the next level.
+        g.row = START_ROW;
+        g.x = START_X;
+    }
+    else { new_trip(g); }
+}
+
+// One sixtieth of a second of the game.
+fn step(ref<Game, exclusive> g, Controls c)
+{
+    g.tick += 1;
+    bool pressed = c.fire && !g.fire_was;
+    g.fire_was = c.fire;
+
+    usize p = 0;
+    while (p < Vec::len(&g.puffs))
+    {
+        Puff f = g.puffs[p];
+        f.x += f.vx;
+        f.y += f.vy;
+        f.life -= 1;
+        if (f.life <= 0) { _ = Vec::swap_remove(&mut g.puffs, p); }
+        else
+        {
+            g.puffs[p] = f;
+            p += 1;
+        }
+    }
+
+    if (g.state == TITLE)
+    {
+        if (pressed) { start(g); }
+        return;
+    }
+    if (g.state == OVER)
+    {
+        g.over_for += 1;
+        if (pressed && g.over_for > 45) { start(g); }
+        return;
+    }
+    if (g.banner > 0) { g.banner -= 1; }
+
+    if (g.clear_in > 0)
+    {
+        g.clear_in -= 1;
+        if (g.clear_in == 0) { begin_level(g, g.level + 1); }
+        return;
+    }
+
+    // A battery turns up in an empty dock now and then, and does not stay.
+    if (g.bonus_dock >= 0)
+    {
+        g.bonus_for -= 1;
+        if (g.bonus_for <= 0)
+        {
+            g.bonus_dock = -1;
+            g.bonus_in = 500 + narrow<i32>(Rng::below(&mut g.rng, 500));
+        }
+    }
+    else
+    {
+        g.bonus_in -= 1;
+        if (g.bonus_in <= 0)
+        {
+            usize pick = narrow<usize>(Rng::below(&mut g.rng, narrow<u32>(DOCKS)));
+            g.bonus_in = 500 + narrow<i32>(Rng::below(&mut g.rng, 500));
+            if (!g.docks[pick])
+            {
+                g.bonus_dock = narrow<i32>(pick);
+                g.bonus_for = 420;
+            }
+        }
+    }
+
+    if (g.dead_for > 0)
+    {
+        g.dead_for -= 1;
+        if (g.dead_for == 0)
+        {
+            if (g.lives <= 0) { end(g); }
+            else { new_trip(g); }
+        }
+        return;
+    }
+
+    if (g.rest > 0) { g.rest -= 1; }
+    else if (c.up || c.down || c.left || c.right)
+    {
+        if (c.up) { g.row -= 1; }
+        else if (c.down) { g.row = min(g.row + 1, START_ROW); }
+        else if (c.left) { g.x = max(g.x - to_float<f64>(CELL), 0.0); }
+        else { g.x = min(g.x + to_float<f64>(CELL), MOST_X); }
+        g.rest = HOP_REST;
+        g.sounds |= SND_HOP;
+        // Ten for each row reached for the first time on this trip.
+        if (g.row < g.furthest)
+        {
+            g.furthest = g.row;
+            g.score += 10;
+        }
+    }
+
+    u8 kind = g.lanes[narrow<usize>(g.row)].kind;
+    if (kind == WALL)
+    {
+        // Into a free dock it is lined up with, or into the wall.
+        match (dock_at(g.x, 6.0))
+        {
+            Some(i) : {
+                if (g.docks[i]) { lost(g); }
+                else { docked(g, i); }
+            },
+            None : { lost(g); },
+        }
+        return;
+    }
+    if (kind == ROAD)
+    {
+        if (run_over(g, g.row, g.x, g.tick))
+        {
+            lost(g);
+            return;
+        }
+    }
+    else if (kind == SLAB || kind == PAD)
+    {
+        if (!held_up(g, g.row, g.x, g.tick))
+        {
+            lost(g);
+            return;
+        }
+        // Carried along, and off the side if it stays on too long.
+        g.x += g.lanes[narrow<usize>(g.row)].speed;
+        if (g.x < -4.0 || g.x > MOST_X + 4.0)
+        {
+            lost(g);
+            return;
+        }
+    }
+
+    g.clock -= 1;
+    if (g.clock == 600) { g.sounds |= SND_HURRY; }
+    if (g.clock <= 0) { lost(g); }
+}
+
+// Whether a robot arriving at (row, x) at step `at` would last there:
+// clear of the carts for `steps` steps on a road, carried without
+// falling or leaving the screen over the drop, lined up with a free
+// dock at the wall. A little is kept in hand on each side.
+fn will_last(ref<Game, shared> g, i32 row, f64 x, u64 at, u64 steps) : bool
+{
+    ref<Lane, shared> l = &g.lanes[narrow<usize>(row)];
+    if (l.kind == SAFE) { return true; }
+    if (l.kind == WALL)
+    {
+        return match (dock_at(x, 4.0))
+        {
+            Some(i) : !g.docks[i],
+            None    : false,
+        };
+    }
+    f64 px = x;
+    foreach (t in at..at + steps)
+    {
+        if (l.kind == ROAD)
+        {
+            if (run_over(g, row, px - 4.0, t) || run_over(g, row, px + 4.0, t)) { return false; }
+        }
+        else
+        {
+            if (!held_up(g, row, px - 4.0, t) || !held_up(g, row, px + 4.0, t)) { return false; }
+            px += l.speed;
+            if (px < 6.0 || px > MOST_X - 6.0) { return false; }
+        }
+    }
+    true
+}
+
+// Whether the row under the wall, from x, will carry a robot past a
+// free dock before it carries it off the screen.
+fn dock_ahead(ref<Game, shared> g, f64 x) : bool
+{
+    f64 way = g.lanes[1].speed;
+    foreach (i in 0..DOCKS)
+    {
+        if (!g.docks[i] && (dock_x(i) - x) * way >= -3.0 * abs(way)) { return true; }
+    }
+    false
+}
+
+// A player made of rules: hop up when the square above will be safe for
+// a while, step off a square that is about to stop being safe, and
+// otherwise wait.
+fn bot(ref<Game, shared> g) : Controls
+{
+    Controls c = Controls { .left = false, .right = false, .up = false, .down = false, .fire = false };
+    if (g.state != PLAYING)
+    {
+        c.fire = g.tick % 2 == 0;
+        return c;
+    }
+    if (g.dead_for > 0 || g.rest > 0 || g.clear_in > 0) { return c; }
+    u64 at = g.tick + 1;
+    f64 cell = to_float<f64>(CELL);
+    u8 above = g.lanes[narrow<usize>(g.row - 1)].kind;
+    // Long enough to hop on again from a road; over the drop, long
+    // enough to be carried a little and still have somewhere to go.
+    u64 need = if (above == ROAD) { 22 } else { 34 };
+    // The row under the wall is worth boarding only upstream of a free
+    // dock, and worth leaving once the last one has gone by.
+    bool onward = dock_ahead(g, g.x);
+    if (will_last(g, g.row - 1, g.x, at, need) && (g.row != 2 || onward))
+    {
+        c.up = true;
+        return c;
+    }
+    if (g.row == 1 && !onward)
+    {
+        f64 back = if (g.lanes[1].speed > 0.0) { -cell } else { cell };
+        if (g.x + back >= 0.0 && g.x + back <= MOST_X && will_last(g, 1, g.x + back, at, 20))
+        {
+            c.left = back < 0.0;
+            c.right = back > 0.0;
+        }
+        else if (will_last(g, 2, g.x, at, 20)) { c.down = true; }
+        return c;
+    }
+    if (will_last(g, g.row, g.x, at, 14)) { return c; }
+    if (g.x + cell <= MOST_X && will_last(g, g.row, g.x + cell, at, 20)) { c.right = true; }
+    else if (g.x - cell >= 0.0 && will_last(g, g.row, g.x - cell, at, 20)) { c.left = true; }
+    else if (g.row < START_ROW && will_last(g, g.row + 1, g.x, at, 14)) { c.down = true; }
+    c
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Canvas
+{
+    Vec<u32> px;
+}
+
+fn Canvas::new() : Canvas
+{
+    Canvas { .px = Vec::filled(LW * LH, 0xFF000000: u32) }
+}
+
+fn plot(ref<Canvas, exclusive> c, i32 x, i32 y, u32 colour)
+{
+    if (x >= 0 && y >= 0 && x < WIDE && y < HIGH)
+    {
+        c.px[narrow<usize>(y) * LW + narrow<usize>(x)] = 0xFF000000 | colour;
+    }
+}
+
+fn fill(ref<Canvas, exclusive> c, i32 x, i32 y, i32 w, i32 h, u32 colour)
+{
+    foreach (py in max(y, 0)..min(y + h, HIGH))
+    {
+        foreach (px in max(x, 0)..min(x + w, WIDE))
+        {
+            c.px[narrow<usize>(py) * LW + narrow<usize>(px)] = 0xFF000000 | colour;
+        }
+    }
+}
+
+// A picture given as rows of text, its top left corner at (x, y): `#`,
+// `o` and `+` are the three colours and anything else is left alone.
+fn sprite(ref<Canvas, exclusive> c, i32 x, i32 y, slice<str, shared> rows, u32 a, u32 b, u32 d)
+{
+    foreach (r in 0..slice_len(rows))
+    {
+        slice<u8, shared> row = StringView::as_bytes(rows[r]);
+        foreach (i in 0..slice_len(row))
+        {
+            u8 ch = row[i];
+            i32 px = x + narrow<i32>(i);
+            i32 py = y + narrow<i32>(r);
+            if (ch == b'#') { plot(c, px, py, a); }
+            else if (ch == b'o') { plot(c, px, py, b); }
+            else if (ch == b'+') { plot(c, px, py, d); }
+        }
+    }
+}
+
+// A letter three pixels wide and five high: five digits, one a row, each
+// the row's three pixels as a number from 0 to 7.
+fn glyph(u8 ch) : str
+{
+    match (ch)
+    {
+        b'A' : "25755", b'B' : "65656", b'C' : "34443", b'D' : "65556", b'E' : "74647",
+        b'F' : "74644", b'G' : "34553", b'H' : "55755", b'I' : "72227", b'J' : "11156",
+        b'K' : "55655", b'L' : "44447", b'M' : "57555", b'N' : "65555", b'O' : "25552",
+        b'P' : "65644", b'Q' : "25563", b'R' : "65655", b'S' : "34216", b'T' : "72222",
+        b'U' : "55557", b'V' : "55552", b'W' : "55575", b'X' : "55255", b'Y' : "55222",
+        b'Z' : "71247", b'0' : "75557", b'1' : "26227", b'2' : "61247", b'3' : "61216",
+        b'4' : "55711", b'5' : "74616", b'6' : "34757", b'7' : "71222", b'8' : "75757",
+        b'9' : "75716", b':' : "02020", b'-' : "00700", b'!' : "22202", b'.' : "00002",
+        _    : "00000",
+    }
+}
+
+fn text_width(StringView s, i32 size) : i32
+{
+    narrow<i32>(StringView::len(s)) * 4 * size - size
+}
+
+fn text(ref<Canvas, exclusive> c, i32 x, i32 y, StringView s, i32 size, u32 colour)
+{
+    slice<u8, shared> letters = StringView::as_bytes(s);
+    foreach (i in 0..slice_len(letters))
+    {
+        slice<u8, shared> rows = StringView::as_bytes(glyph(letters[i]));
+        foreach (r in 0..5: usize)
+        {
+            u8 bits = rows[r] - b'0';
+            foreach (k in 0..3: i32)
+            {
+                if (((bits >> narrow<u32>(2 - k)) & 1) == 1)
+                {
+                    fill(c, x + (narrow<i32>(i) * 4 + k) * size, y + narrow<i32>(r) * size, size, size, colour);
+                }
+            }
+        }
+    }
+}
+
+fn centred(ref<Canvas, exclusive> c, i32 y, StringView s, i32 size, u32 colour)
+{
+    text(c, (WIDE - text_width(s, size)) / 2, y, s, size, colour);
+}
+
+// A colour between a and b, t parts of 256 of the way.
+fn blend(u32 a, u32 b, u32 t) : u32
+{
+    u32 r = (((a >> 16) & 255) * (256 - t) + ((b >> 16) & 255) * t) >> 8;
+    u32 g = (((a >> 8) & 255) * (256 - t) + ((b >> 8) & 255) * t) >> 8;
+    u32 bl = ((a & 255) * (256 - t) + (b & 255) * t) >> 8;
+    (r << 16) | (g << 8) | bl
+}
+
+// A cart: a body with a cab at the front, lamps and wheels.
+fn draw_cart(ref<Canvas, exclusive> c, i32 x, i32 y, i32 length, bool rightward, u32 colour)
+{
+    fill(c, x + 1, y + 3, length - 2, 9, colour);
+    fill(c, x + 1, y + 3, length - 2, 2, blend(colour, 0xFFFFFF, 90));
+    i32 cab = if (rightward) { x + length - 6 } else { x + 1 };
+    fill(c, cab, y + 5, 5, 5, 0x1B2440);
+    i32 lamp = if (rightward) { x + length - 1 } else { x };
+    fill(c, lamp, y + 4, 1, 2, 0xFFF36B);
+    fill(c, lamp, y + 9, 1, 2, 0xFFF36B);
+    fill(c, x + 3, y + 12, 3, 2, 0x0B0E1A);
+    fill(c, x + length - 6, y + 12, 3, 2, 0x0B0E1A);
+    fill(c, x + 3, y + 1, 3, 2, 0x0B0E1A);
+    fill(c, x + length - 6, y + 1, 3, 2, 0x0B0E1A);
+}
+
+fn draw_robot(ref<Canvas, exclusive> c, i32 x, i32 y)
+{
+    sprite(c, x + 2, y + 1, &[".....##.....", ".....##.....", "..########..", ".#oooooooo#.", ".#o++oo++o#.", ".#o++oo++o#.",
+                              ".#oooooooo#.", "..########..", "...#o##o#...", "..########..", ".##oooooo##.", ".##oooooo##.",
+                              "..##....##..", "..##....##.."], 0xE8E6D0, 0x3FA7FF, 0xFFE25A);
+}
+
+fn draw(ref<Game, shared> g, ref<Canvas, exclusive> c)
+{
+    fill(c, 0, 0, WIDE, HIGH, 0x0B0E1A);
+    foreach (row in 0..ROWS)
+    {
+        ref<Lane, shared> l = &g.lanes[narrow<usize>(row)];
+        i32 y = row_y(row);
+        if (l.kind == WALL)
+        {
+            fill(c, 0, y, WIDE, CELL, 0x2A2F45);
+            fill(c, 0, y + CELL - 2, WIDE, 2, 0x1B2030);
+            foreach (i in 0..DOCKS)
+            {
+                i32 x = to_int<i32>(dock_x(i));
+                fill(c, x - 1, y + 1, CELL + 2, CELL - 1, 0x7FE7FF);
+                fill(c, x, y + 2, CELL, CELL - 2, 0x0B0E1A);
+                if (g.docks[i])
+                {
+                    draw_robot(c, x, y + 1);
+                    fill(c, x + 6, y + 2, 4, 1, 0x7CFF8A);
+                }
+                else if (g.bonus_dock == narrow<i32>(i) && (g.bonus_for > 90 || g.tick / 6 % 2 == 0))
+                {
+                    // A battery.
+                    fill(c, x + 5, y + 4, 6, 9, 0xFFE25A);
+                    fill(c, x + 7, y + 3, 2, 1, 0xFFE25A);
+                    fill(c, x + 6, y + 8, 4, 4, 0x7CFF8A);
+                }
+            }
+        }
+        else if (l.kind == SAFE)
+        {
+            fill(c, 0, y, WIDE, CELL, 0x3A3F52);
+            // A hazard stripe along its far edge.
+            foreach (x in 0..WIDE)
+            {
+                if ((x / 4) % 2 == 0) { fill(c, x, y, 1, 2, 0xFFD23A); }
+            }
+            foreach (x in 0..14: i32)
+            {
+                plot(c, x * CELL + 3, y + 6, 0x565C72);
+                plot(c, x * CELL + 12, y + 11, 0x565C72);
+            }
+        }
+        else if (l.kind == ROAD)
+        {
+            fill(c, 0, y, WIDE, CELL, 0x1E2029);
+            foreach (x in 0..WIDE)
+            {
+                if ((x / 8) % 2 == 0) { plot(c, x, y, 0x3A3F52); }
+            }
+            u32 paint = if (row % 3 == 0) { 0xE85A4A } else if (row % 3 == 1) { 0x4AB0E8 } else { 0xE8B04A };
+            foreach (k in 0..l.count)
+            {
+                draw_cart(c, to_int<i32>(floor(lane_pos(l, k, g.tick))), y, to_int<i32>(l.length), l.speed > 0.0, paint);
+            }
+        }
+        else
+        {
+            // The drop: dark, with lights going by far below.
+            fill(c, 0, y, WIDE, CELL, 0x0A0718);
+            foreach (i in 0..10: u32)
+            {
+                u64 slide = (widen<u64>(scramble(i + narrow<u32>(row) * 50) % 224) + g.tick / 3) % 224;
+                plot(c, narrow<i32>(slide), y + narrow<i32>(scramble(i + narrow<u32>(row) * 90) % 16), 0x2A1F4A);
+            }
+            foreach (k in 0..l.count)
+            {
+                i32 x = to_int<i32>(floor(lane_pos(l, k, g.tick)));
+                i32 w = to_int<i32>(l.length);
+                if (l.kind == SLAB)
+                {
+                    fill(c, x, y + 2, w, 12, 0x5A6478);
+                    fill(c, x, y + 2, w, 2, 0x8C96AA);
+                    fill(c, x, y + 12, w, 2, 0x3A4258);
+                    fill(c, x + 2, y + 6, 2, 2, 0x2A3040);
+                    fill(c, x + w - 4, y + 6, 2, 2, 0x2A3040);
+                }
+                else
+                {
+                    u8 doing = pad_state(row, k, g.tick);
+                    if (doing == 2) { continue; }
+                    if (doing == 1 && g.tick / 4 % 2 == 0) { continue; }
+                    fill(c, x, y + 3, w, 10, 0x1F7F7A);
+                    fill(c, x + 1, y + 4, w - 2, 8, if (doing == 0) { 0x4FE0D0 } else { 0xFFB03A });
+                    fill(c, x + 3, y + 7, w - 6, 2, 0x1F7F7A);
+                }
+            }
+        }
+    }
+
+    foreach (f in &g.puffs)
+    {
+        plot(c, to_int<i32>(floor(f.x)), to_int<i32>(floor(f.y)), blend(0x0B0E1A, f.colour, narrow<u32>(min(f.life, 16)) * 16));
+    }
+    if (g.state == PLAYING && g.dead_for == 0 && g.clear_in < 0)
+    {
+        // A hop squashes it for a moment.
+        i32 squash = if (g.rest > HOP_REST - 3) { 1 } else { 0 };
+        draw_robot(c, to_int<i32>(floor(g.x)), row_y(g.row) + squash);
+    }
+    // The strips of words are drawn last, over anything that strays.
+    fill(c, 0, 0, WIDE, TOP, 0x0B0E1A);
+    fill(c, 0, row_y(ROWS), WIDE, HIGH - row_y(ROWS), 0x0B0E1A);
+
+    String words = String::new();
+    String::appendf(&mut words, "SCORE %d", g.score);
+    text(c, 4, 3, &words, 1, 0xE8E6D0);
+    String::clear(&mut words);
+    String::appendf(&mut words, "BEST %d", g.best);
+    text(c, WIDE - 4 - text_width(&words, 1), 3, &words, 1, 0x9AA3D8);
+    i32 foot = row_y(ROWS) + 3;
+    foreach (i in 0..g.lives - 1)
+    {
+        fill(c, 4 + i * 8, foot, 5, 5, 0x3FA7FF);
+        fill(c, 5 + i * 8, foot + 1, 3, 1, 0xFFE25A);
+    }
+    if (g.state != TITLE)
+    {
+        text(c, 60, foot, "TIME", 1, 0x9AA3D8);
+        fill(c, 80, foot + 1, 72, 3, 0x1B2440);
+        fill(c, 80, foot + 1, 72 * g.clock / TRIP, 3, if (g.clock > 600) { 0x7CFF8A } else { 0xFF6E5A });
+        String::clear(&mut words);
+        String::appendf(&mut words, "LEVEL %d", g.level);
+        text(c, WIDE - 4 - text_width(&words, 1), foot, &words, 1, 0x9AA3D8);
+    }
+
+    if (g.state == TITLE)
+    {
+        fill(c, 20, 60, WIDE - 40, 96, 0x0B0E1A);
+        centred(c, 70, "RELAY", 6, 0x4FE0D0);
+        if (g.tick / 30 % 2 == 0) { centred(c, 112, "PRESS SPACE", 2, 0xFFFFFF); }
+        centred(c, 134, "ARROWS HOP", 1, 0x9AA3D8);
+        centred(c, 144, "REACH ALL FIVE DOCKS", 1, 0x9AA3D8);
+    }
+    else if (g.state == OVER)
+    {
+        fill(c, 20, 84, WIDE - 40, 60, 0x0B0E1A);
+        centred(c, 92, "GAME OVER", 3, 0xFF6E5A);
+        if (g.over_for > 45 && g.tick / 30 % 2 == 0) { centred(c, 122, "PRESS SPACE", 2, 0xFFFFFF); }
+    }
+    else if (g.banner > 0)
+    {
+        String::clear(&mut words);
+        String::appendf(&mut words, "LEVEL %d", g.level);
+        fill(c, 60, row_y(MEDIAN_ROW) + 2, WIDE - 120, 12, 0x0B0E1A);
+        centred(c, row_y(MEDIAN_ROW) + 3, &words, 2, 0xFFFFFF);
+    }
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ------------------------------------------------------------------ sound
+
+const u32 RATE = 22050;
+
+// A note that slides from one pitch to another and dies away: a square
+// wave, or hiss whose grain follows the pitch.
+fn tone(f64 from_hz, f64 to_hz, u32 ms, f64 loud, bool hiss) : Vec<i16>
+{
+    usize n = narrow<usize>(RATE * ms / 1000);
+    Vec<i16> out = Vec::new();
+    Rng rng = Rng::new(widen<u64>(ms) * 7919);
+    f64 phase = 0.0;
+    f64 level = 1.0;
+    foreach (i in 0..n)
+    {
+        f64 t = to_float<f64>(i) / to_float<f64>(n);
+        f64 before = phase;
+        phase += (from_hz + (to_hz - from_hz) * t) / to_float<f64>(RATE);
+        if (hiss)
+        {
+            if (floor(phase * 2.0) != floor(before * 2.0)) { level = to_float<f64>(Rng::below(&mut rng, 2001)) / 1000.0 - 1.0; }
+        }
+        else
+        {
+            level = if (phase - floor(phase) < 0.5) { 1.0 } else { -1.0 };
+        }
+        Vec::push(&mut out, to_int<i16>(level * loud * (1.0 - t) * 12000.0));
+    }
+    out
+}
+
+// The sound of each bit of Game.sounds, in the order of the bits.
+fn make_sounds() : Vec<Vec<i16>>
+{
+    Vec<Vec<i16>> all = Vec::new();
+    Vec::push(&mut all, tone(500.0, 900.0, 40, 0.5, false));        // a hop
+    Vec::push(&mut all, tone(600.0, 1400.0, 260, 0.6, false));      // docked
+    Vec::push(&mut all, tone(300.0, 40.0, 500, 1.0, true));         // the robot is lost
+    Vec::push(&mut all, tone(330.0, 660.0, 220, 0.6, false));       // a new level
+    Vec::push(&mut all, tone(400.0, 60.0, 900, 0.8, false));        // the end
+    Vec::push(&mut all, tone(900.0, 1800.0, 200, 0.6, false));      // a battery
+    Vec::push(&mut all, tone(880.0, 880.0, 300, 0.5, false));       // ten seconds left
+    all
+}
+
+// The sound device, when there is one. A sound is queued behind whatever
+// is still playing; a small one is dropped when much is.
+resource struct Speaker
+{
+    u32 device;         // 0 when no device could be opened
+    Vec<Vec<i16>> sounds;
+    export bool muted;
+}
+
+fn Speaker::drop(ref<Speaker, exclusive> self)
+{
+    if (self.device != 0)
+    {
+        unsafe { SDL_CloseAudioDevice(self.device); }
+    }
+}
+
+fn Speaker::open() : Speaker
+{
+    // An SDL_AudioSpec, 32 bytes: the rate at 0, the format at 4, the
+    // channels at 6, the buffer's samples at 8. The rest stays zero: no
+    // callback, so SDL plays what is queued.
+    array<u8, 32> want = [0; 32];
+    want[0] = narrow_wrapping<u8>(RATE);
+    want[1] = narrow_wrapping<u8>(RATE >> 8);
+    want[4] = 0x10;         // AUDIO_S16LSB is 0x8010
+    want[5] = 0x80;
+    want[6] = 1;
+    want[9] = 2;            // 512 samples
+    u32 device = 0;
+    unsafe
+    {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0)
+        {
+            device = SDL_OpenAudioDevice(null_rawptr<u8>(), 0, reinterpret_ptr<u8>(rawptr_of(&want)), null_rawptr<u8>(), 0);
+            if (device != 0) { SDL_PauseAudioDevice(device, 0); }
+        }
+    }
+    Speaker { .device = device, .sounds = make_sounds(), .muted = false }
+}
+
+// Plays the sound of each bit set in `which`.
+fn Speaker::play(ref<Speaker, shared> s, u32 which)
+{
+    if (s.device == 0 || s.muted) { return; }
+    foreach (i in 0..SOUNDS)
+    {
+        if (((which >> narrow<u32>(i)) & 1) == 0) { continue; }
+        ref<Vec<i16>, shared> sound = &s.sounds[i];
+        unsafe
+        {
+            // Over a tenth of a second waiting: only the long sounds go in.
+            if (SDL_GetQueuedAudioSize(s.device) > RATE * 2 / 10 && Vec::len(sound) < 5000) { continue; }
+            SDL_QueueAudio(s.device, reinterpret_ptr<u8>(rawptr_of(&sound[0])), narrow<u32>(Vec::len(sound) * 2));
+        }
+    }
+}
+
+// ----------------------------------------------------------------- window
+
+// The window and what is drawn in it: C's objects, destroyed in the
+// reverse of the order they were made when the Screen goes.
+resource struct Screen
+{
+    rawptr<u8> window;
+    rawptr<u8> renderer;
+    rawptr<u8> texture;
+}
+
+fn Screen::drop(ref<Screen, exclusive> self)
+{
+    unsafe
+    {
+        SDL_DestroyTexture(self.texture);
+        SDL_DestroyRenderer(self.renderer);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+fn Screen::open() : Result<Screen, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        // Stretch the picture in sharp squares, not smoothly.
+        SDL_SetHint(str_ptr("SDL_RENDER_SCALE_QUALITY"), str_ptr("0"));
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Relay"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WIDE * ZOOM,
+                                             HIGH * ZOOM, 0);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
+        if (is_null(renderer)) { renderer = SDL_CreateRenderer(window, -1, 0); }
+        if (is_null(renderer))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, WIDE, HIGH);
+        if (is_null(texture))
+        {
+            String e = sdl_error();
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        Ok(Screen { .window = window, .renderer = renderer, .texture = texture })
+    }
+}
+
+// Puts the picture in the window. SDL copies the pixels before it
+// returns, so nothing of ours is kept.
+fn Screen::show(ref<Screen, shared> s, ref<Canvas, shared> c)
+{
+    unsafe
+    {
+        SDL_UpdateTexture(s.texture, null_rawptr<u8>(), reinterpret_ptr<u8>(rawptr_of(&c.px[0])), WIDE * 4);
+        SDL_RenderClear(s.renderer);
+        SDL_RenderCopy(s.renderer, s.texture, null_rawptr<u8>(), null_rawptr<u8>());
+        SDL_RenderPresent(s.renderer);
+    }
+}
+
+enum Input
+{
+    Leave,
+    Down(i32),
+    Up(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four, and for a
+// key its code at byte 20 (SDL_KeyboardEvent.keysym.sym).
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN) { return Input::Down(read_le<i32>(e, 20)); }
+    if (kind == SDL_KEYUP) { return Input::Up(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+// Which controls a key holds down.
+fn set_key(ref<Controls, exclusive> k, i32 key, bool held)
+{
+    if (key == KEY_LEFT || key == KEY_A) { k.left = held; }
+    else if (key == KEY_RIGHT || key == KEY_D) { k.right = held; }
+    else if (key == KEY_UP || key == KEY_W) { k.up = held; }
+    else if (key == KEY_DOWN || key == KEY_S) { k.down = held; }
+    else if (key == KEY_SPACE) { k.fire = held; }
+}
+
+fn arg_number(usize i, u64 otherwise) : u64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<u64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+fn main()
+{
+    bool demo = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0)) { demo = word == "demo"; }
+    }
+    usize first = if (demo) { 1 } else { 0 };
+    u64 seed = arg_number(first, os_random_u64());
+    u64 steps_wanted = if (demo) { arg_number(2, 0) } else { 0 };
+    Option<String> save_to = None;
+    if (demo && arg_count() > 3)
+    {
+        if (Ok(path) = arg(3)) { save_to = Some(path); }
+    }
+
+    Screen screen = match (Screen::open())
+    {
+        Ok(s) : s,
+        Err(e) : {
+            eprintf("relay: no window: %s\n", &e);
+            exit(1)
+        },
+    };
+    Speaker speaker = Speaker::open();
+    Game game = Game::new(seed);
+    Canvas canvas = Canvas::new();
+    Controls keys = Controls { .left = false, .right = false, .up = false, .down = false, .fire = false };
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 owed = 0;
+
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave   : { leaving = true; },
+                Input::Down(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_M) { speaker.muted = !speaker.muted; }
+                    else { set_key(&mut keys, key, true); }
+                },
+                Input::Up(key) : { set_key(&mut keys, key, false); },
+                Input::Other   : {},
+            }
+        }
+
+        u64 now = monotonic_ns();
+        owed += now - last;
+        last = now;
+        // With a count of steps the bot plays one a frame, as fast as
+        // frames come; otherwise the clock says how many are due.
+        u64 due = if (steps_wanted > 0) { 1 } else { min(owed / STEP_NS, 5) };
+        if (steps_wanted > 0 || owed > STEP_NS * 10) { owed = 0; }
+        else { owed -= due * STEP_NS; }
+        if (paused) { due = 0; }
+        foreach (i in 0..due)
+        {
+            Controls c = if (demo) { bot(&game) } else { keys };
+            step(&mut game, c);
+        }
+        Speaker::play(&speaker, game.sounds);
+        game.sounds = 0;
+        if (steps_wanted > 0 && game.tick >= steps_wanted) { leaving = true; }
+
+        draw(&game, &mut canvas);
+        if (paused) { centred(&mut canvas, 80, "PAUSED", 3, 0xFFFFFF); }
+        Screen::show(&screen, &canvas);
+        if (due == 0) { sleep_ms(1); }
+    }
+
+    if (Some(path) = save_to)
+    {
+        if (Err(e) = save(&path, &canvas.px, LW))
+        {
+            eprintf("relay: %s: %s\n", &path, FileError::text(&e));
+            exit(1);
+        }
+    }
+    if (demo && steps_wanted > 0)
+    {
+        printf("seed %d: %d steps, level %d, score %d, best %d, lives %d\n", seed, game.tick, game.level, game.score,
+               game.best, game.lives);
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+fn idle() : Controls
+{
+    Controls { .left = false, .right = false, .up = false, .down = false, .fire = false }
+}
+
+fn hop_up() : Controls
+{
+    Controls { .left = false, .right = false, .up = true, .down = false, .fire = false }
+}
+
+fn started(u64 seed) : Game
+{
+    Game g = Game::new(seed);
+    start(&mut g);
+    g.rest = 0;
+    g.banner = 0;
+    g
+}
+
+// A started game with every lane standing still and empty of harm: one
+// thing a lane, parked off the left of the screen.
+fn quiet(u64 seed) : Game
+{
+    Game g = started(seed);
+    foreach (i in 0..13: usize)
+    {
+        g.lanes[i].speed = 0.0;
+        g.lanes[i].count = if (g.lanes[i].kind == SAFE || g.lanes[i].kind == WALL) { 0 } else { 1 };
+        g.lanes[i].base = 10.0;         // its left edge at 10 - 64
+    }
+    g
+}
+
+unittest "a lane's things keep their spacing, go at its speed and come round"
+{
+    Game g = started(1);
+    foreach (row in 1..12: usize)
+    {
+        Lane l = g.lanes[row];
+        if (l.count == 0) { continue; }
+        f64 spacing = LOOP / to_float<f64>(l.count);
+        foreach (t in 0..2000: u64)
+        {
+            foreach (k in 0..l.count)
+            {
+                f64 p = lane_pos(&l, k, t);
+                assert(p >= -MARGIN && p < LOOP - MARGIN);
+                // One step on, it has moved by the speed, or by that and a whole loop.
+                f64 moved = lane_pos(&l, k, t + 1) - p - l.speed;
+                assert(abs(moved) < 1.0e-9 || abs(abs(moved) - LOOP) < 1.0e-9);
+                f64 next = lane_pos(&l, (k + 1) % l.count, t) - p;
+                assert(abs(next - spacing) < 1.0e-9 || abs(next - spacing + LOOP) < 1.0e-9);
+            }
+        }
+        // Nothing is so long, or so many, that the lane is closed.
+        assert(l.length * to_float<f64>(l.count) < LOOP * 0.6);
+    }
+    assert(g.lanes[0].kind == WALL && g.lanes[6].kind == SAFE && g.lanes[12].kind == SAFE);
+}
+
+unittest "a pad is there for 150 steps, blinks for 40 and is gone for 50"
+{
+    array<usize, 3> seen = [0; 3];
+    foreach (t in 0..PAD_CYCLE) { seen[widen<usize>(pad_state(2, 1, t))] += 1; }
+    assert(seen[0] == 150 && seen[1] == 40 && seen[2] == 50);
+    assert(pad_state(2, 1, 5) == pad_state(2, 1, 5 + PAD_CYCLE));
+    // Its neighbours are out of step with it.
+    bool differ = false;
+    foreach (t in 0..PAD_CYCLE)
+    {
+        if (pad_state(2, 0, t) != pad_state(2, 1, t)) { differ = true; }
+    }
+    assert(differ);
+}
+
+unittest "a hop is one square, then a rest; rows reached score ten once"
+{
+    Game g = quiet(2);
+    assert(g.row == START_ROW && g.x == START_X && g.score == 0);
+    step(&mut g, hop_up());
+    assert(g.row == 11 && g.score == 10 && (g.sounds & SND_HOP) != 0);
+    // Held down, it hops again only after the rest.
+    foreach (i in 0..HOP_REST)
+    {
+        step(&mut g, hop_up());
+        assert(g.row == 11);
+    }
+    step(&mut g, hop_up());
+    assert(g.row == 10 && g.score == 20);
+    Controls down = idle();
+    down.down = true;
+    foreach (i in 0..60) { step(&mut g, down); }
+    assert(g.row == START_ROW && g.score == 20);
+    // Back up the same rows: nothing more until a new one.
+    foreach (i in 0..(HOP_REST + 1) * 3) { step(&mut g, hop_up()); }
+    assert(g.row == 9 && g.score == 30);
+    // Sideways stops at the walls.
+    Controls left = idle();
+    left.left = true;
+    foreach (i in 0..200) { step(&mut g, left); }
+    assert(g.x == 8.0 - 8.0 && g.row == 9);
+    Controls right = idle();
+    right.right = true;
+    foreach (i in 0..200) { step(&mut g, right); }
+    assert(g.x == MOST_X && g.lives == 3);
+}
+
+unittest "a cart takes the robot, and only where it is"
+{
+    Game g = quiet(3);
+    // A cart 16 long at 100 in row 11: it touches a robot from 88 to 112.
+    g.lanes[11].base = 100.0 + MARGIN;
+    assert(lane_pos(&g.lanes[11], 0, 0) == 100.0);
+    assert(run_over(&g, 11, 100.0, 0) && run_over(&g, 11, 88.0, 0) && run_over(&g, 11, 112.0, 0));
+    assert(!run_over(&g, 11, 87.0, 0) && !run_over(&g, 11, 113.0, 0));
+    g.x = 120.0;
+    step(&mut g, hop_up());
+    assert(g.row == 11 && g.lives == 3 && g.dead_for == 0);
+    g.rest = 0;
+    Controls left = idle();
+    left.left = true;
+    step(&mut g, left);
+    assert(g.x == 104.0 && g.lives == 2 && g.dead_for == 60 && (g.sounds & SND_HURT) != 0);
+    // After a second it is back at the start with a full clock.
+    foreach (i in 0..60) { step(&mut g, idle()); }
+    assert(g.dead_for == 0 && g.row == START_ROW && g.x == START_X && g.clock == TRIP);
+}
+
+unittest "over the drop a slab carries the robot, and nothing does not"
+{
+    Game g = quiet(4);
+    g.row = MEDIAN_ROW;
+    g.x = 96.0;
+    // Row 5 is pads; make it a slab 40 long at 90 moving right at half a pixel.
+    g.lanes[5].kind = SLAB;
+    g.lanes[5].length = 40.0;
+    g.lanes[5].speed = 0.5;
+    g.lanes[5].base = 90.0 + MARGIN - 0.5 * to_float<f64>(g.tick);
+    step(&mut g, hop_up());
+    assert(g.row == 5 && g.dead_for == 0 && abs(g.x - 96.5) < 1.0e-9);
+    foreach (i in 0..100) { step(&mut g, idle()); }
+    assert(g.dead_for == 0 && abs(g.x - 146.5) < 1.0e-9);
+    // Carried on, it goes off the side: lost at 212.
+    u64 rode = 0;
+    while (g.dead_for == 0)
+    {
+        step(&mut g, idle());
+        rode += 1;
+        assert(rode < 1000);
+    }
+    assert(g.lives == 2 && rode >= 130 && rode <= 133, "rode %d", rode);
+
+    // A hop onto nothing.
+    Game h = quiet(4);
+    h.row = MEDIAN_ROW;
+    h.x = 96.0;
+    step(&mut h, hop_up());
+    assert(h.row == 5 && h.lives == 2 && h.dead_for == 60);
+
+    // A pad holds while it is there or blinking and drops when it goes.
+    Game k = quiet(4);
+    k.lanes[5].base = 90.0 + MARGIN;
+    k.lanes[5].length = 32.0;
+    u64 held = 0;
+    u64 fell = 0;
+    foreach (t in 0..PAD_CYCLE)
+    {
+        if (held_up(&k, 5, 98.0, t)) { held += 1; }
+        else { fell += 1; }
+        assert(held_up(&k, 5, 98.0, t) == (pad_state(5, 0, t) != 2));
+    }
+    assert(held == 190 && fell == 50);
+}
+
+unittest "a dock takes a robot lined up with it, once"
+{
+    Game g = quiet(5);
+    // Under the second dock, in the row below the wall, on a slab.
+    g.lanes[1].base = dock_x(1) - 10.0 + MARGIN;
+    g.row = 1;
+    g.x = dock_x(1) + 5.0;
+    g.clock = 1200;
+    step(&mut g, hop_up());
+    // 10 for the row, 50 for the dock, 5 for each of 20 seconds left.
+    assert(g.docks[1] && g.score == 10 + 50 + 100 && g.lives == 3 && (g.sounds & SND_DOCK) != 0);
+    assert(g.row == START_ROW && g.x == START_X && g.clock == TRIP);
+    // The same dock again is a wall, and so is the space between docks.
+    g.row = 1;
+    g.x = dock_x(1);
+    g.rest = 0;
+    step(&mut g, hop_up());
+    assert(g.lives == 2 && g.dead_for > 0);
+    foreach (i in 0..60) { step(&mut g, idle()); }
+    g.row = 1;
+    g.x = dock_x(2) + 9.0;
+    g.rest = 0;
+    step(&mut g, hop_up());
+    assert(g.lives == 1 && !g.docks[2]);
+    assert(dock_at(dock_x(4) - 6.0, 6.0) == Some(4) && dock_at(dock_x(4) - 6.5, 6.0) == None);
+    // A battery in the dock is 200 more.
+    Game h = quiet(5);
+    h.lanes[1].base = dock_x(3) - 10.0 + MARGIN;
+    h.row = 1;
+    h.x = dock_x(3);
+    h.clock = 60;
+    h.bonus_dock = 3;
+    h.bonus_for = 100;
+    step(&mut h, hop_up());
+    assert(h.score == 10 + 50 + 5 + 200 && h.bonus_dock == -1 && (h.sounds & SND_BONUS) != 0);
+}
+
+unittest "five docks are a level: a thousand, and everything faster"
+{
+    Game g = quiet(6);
+    g.lanes[1].length = 400.0;      // a slab under the whole wall
+    foreach (i in 0..DOCKS)
+    {
+        g.row = 1;
+        g.x = dock_x(i);
+        g.rest = 0;
+        g.clock = 30;
+        step(&mut g, hop_up());
+        assert(g.docks[i] && g.lives == 3);
+    }
+    // 5 docks at 50, one new row each at 10, and the thousand.
+    assert(g.score == 5 * 60 + 1000 && g.clear_in > 0 && g.level == 1);
+    foreach (i in 0..90) { step(&mut g, hop_up()); }
+    assert(g.level == 2 && g.clear_in < 0 && g.row == START_ROW && (g.sounds & SND_LEVEL) != 0);
+    foreach (i in 0..DOCKS) { assert(!g.docks[i]); }
+    assert(abs(g.lanes[10].speed - 1.2 * 1.15) < 1.0e-12 && abs(g.lanes[7].speed + 0.9 * 1.15) < 1.0e-12);
+    assert(pace(1) == 1.0 && pace(100) == 2.2);
+}
+
+unittest "the clock takes a robot that dawdles, and three robots are the game"
+{
+    Game g = quiet(7);
+    foreach (life in 0..3: i32)
+    {
+        assert(g.lives == 3 - life && g.state == PLAYING);
+        foreach (i in 0..TRIP - 1) { step(&mut g, idle()); }
+        assert(g.dead_for == 0 && g.clock == 1);
+        step(&mut g, idle());
+        assert(g.lives == 2 - life && g.dead_for == 60);
+        foreach (i in 0..60) { step(&mut g, idle()); }
+    }
+    assert(g.state == OVER && g.best == 0);
+}
+
+unittest "the same seed is the same game, and the bot delivers"
+{
+    Game a = started(8);
+    Game b = started(8);
+    Game other = started(9);
+    bool differed = false;
+    foreach (i in 0..20000)
+    {
+        step(&mut a, bot(&a));
+        step(&mut b, bot(&b));
+        step(&mut other, bot(&other));
+        assert(a.score == b.score && a.x == b.x && a.row == b.row && a.lives == b.lives);
+        if (a.x != other.x) { differed = true; }
+        // What must hold whatever happens.
+        assert(a.row >= 0 && a.row <= START_ROW && a.x >= -6.5 && a.x <= MOST_X + 6.5);      // lost on the step it passes 4 out
+        assert(a.lives >= 0 && a.lives <= 3 && a.clock >= 0 && a.clock <= TRIP && Vec::len(&a.puffs) <= 300);
+    }
+    assert(differed);
+    // A level is worth 1,300 and more, so this is at least one cleared.
+    assert(max(a.best, a.score) >= 2500, "the bot scored %d", max(a.best, a.score));
+}
+
+unittest "letters are three by five, and every screen draws whole"
+{
+    assert(glyph(b'T') == "72222");
+    assert(text_width("RELAY", 6) == 5 * 24 - 6);
+    Canvas c = Canvas::new();
+    Game g = Game::new(9);
+    draw(&g, &mut c);
+    start(&mut g);
+    foreach (i in 0..1500) { step(&mut g, bot(&g)); }
+    g.bonus_dock = 2;
+    g.bonus_for = 200;
+    g.docks[0] = true;
+    draw(&g, &mut c);
+    end(&mut g);
+    draw(&g, &mut c);
+    foreach (p in &c.px) { assert((*p >> 24) == 0xFF); }
+    draw_cart(&mut c, -20, -5, 28, true, 0x123456);
+    draw_robot(&mut c, WIDE - 3, HIGH - 3);
+}
+
+unittest "a key event's bytes are read where SDL2 puts them"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 1;           // SDL_QUIT, 0x100
+    assert(match (decode(&e)) { Input::Leave : true, _ : false });
+    e[1] = 3;           // SDL_KEYDOWN, 0x300; the down arrow is 0x40000051
+    e[20] = 0x51;
+    e[23] = 0x40;
+    assert(match (decode(&e)) { Input::Down(k) : k == KEY_DOWN, _ : false });
+    e[0] = 1;           // SDL_KEYUP, 0x301
+    assert(match (decode(&e)) { Input::Up(k) : k == KEY_DOWN, _ : false });
+    Controls k = idle();
+    set_key(&mut k, KEY_DOWN, true);
+    set_key(&mut k, KEY_W, true);
+    set_key(&mut k, KEY_SPACE, true);
+    set_key(&mut k, KEY_LEFT, true);
+    assert(k.down && k.up && k.fire && k.left && !k.right);
+    set_key(&mut k, KEY_S, false);
+    set_key(&mut k, KEY_UP, false);
+    assert(!k.down && !k.up && k.fire);
+}
+
+unittest "a sound is as long as asked and no louder"
+{
+    Vec<i16> t = tone(440.0, 440.0, 100, 0.5, false);
+    assert(Vec::len(&t) == 2205);
+    // A square wave at 440 Hz crosses zero 88 times in a tenth of a second.
+    usize crossings = 0;
+    foreach (i in 1..Vec::len(&t))
+    {
+        assert(t[i] <= 6000 && t[i] >= -6000);
+        if ((t[i] < 0) != (t[i - 1] < 0)) { crossings += 1; }
+    }
+    assert(crossings >= 86 && crossings <= 88, "%d crossings", crossings);
+    assert(t[0] == 6000 && abs(t[2204]) < 10);
+    Vec<Vec<i16>> all = make_sounds();
+    assert(Vec::len(&all) == SOUNDS);
+    foreach (s in &all) { assert(Vec::len(s) > 0); }
+}

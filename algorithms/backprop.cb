@@ -1,0 +1,603 @@
+// backprop.cb -- a neural network trained by backpropagation, with the gradient checked.
+//
+// A network is layers of sums: each unit adds up its inputs times its
+// weights, and (in the hidden layers) squashes the sum with tanh. The
+// last layer's sums are turned into probabilities, one per class. The
+// loss says how surprised the network is by the right answers.
+// Learning is walking downhill on the loss, which needs its slope with
+// respect to every weight.
+//
+// Backpropagation (Linnainmaa 1970; Rumelhart, Hinton and Williams
+// 1986) gets all those slopes for the price of about two evaluations
+// of the network. It is the chain rule, applied from the output
+// backwards: once it is known how the loss changes with a layer's
+// sums, the slope for each weight into that layer is that times the
+// weight's input, and the same quantity for the layer before follows
+// by sending it back through the weights.
+//
+// The slopes are checked the slow way, by nudging each weight up and
+// down and measuring the loss: if backpropagation is wrong anywhere,
+// the two disagree. Then three things are learned: XOR, two spirals
+// wound round each other, and noisy 5 x 7 digits, where the network
+// is measured against the best rule there can be for that noise.
+//
+// The steps downhill are Adam's (Kingma and Ba, 2014).
+//
+//     cobc -o backprop backprop.cb
+//     ./backprop
+//     cobc --unittest --run backprop.cb
+
+import std;
+
+fn tanh(f64 x) : f64
+{
+    if (x > 20.0) { return 1.0; }
+    if (x < -20.0) { return -1.0; }
+    f64 e = exp(2.0 * x);
+    (e - 1.0) / (e + 1.0)
+}
+
+// A network of fully connected layers. All its weights and biases are
+// one vector `p`, so that training and checking need not know its shape:
+// layer l (from 1) has sizes[l] x sizes[l - 1] weights at weights_at[l]
+// and sizes[l] biases at biases_at[l].
+struct Net
+{
+    Vec<usize> sizes;
+    Vec<usize> weights_at;
+    Vec<usize> biases_at;
+    Vec<usize> units_at;    // where each layer's outputs start in the working vector
+    Vec<f64> p;
+}
+
+fn Net::new(slice<usize, shared> sizes, ref<Rng, exclusive> r) : Net
+{
+    Net n = Net { .sizes = Vec::from_slice(sizes), .weights_at = Vec::from_slice(&[0: usize]), .biases_at = Vec::from_slice(&[0: usize]),
+        .units_at = Vec::from_slice(&[0: usize]), .p = Vec::new() };
+    foreach (l in 1..slice_len(sizes))
+    {
+        usize inputs = sizes[l - 1];
+        usize outputs = sizes[l];
+        // Glorot and Bengio's range keeps the sums neither tiny nor saturated at the start.
+        f64 range = sqrt(6.0 / to_float<f64>(inputs + outputs));
+        Vec::push(&mut n.weights_at, Vec::len(&n.p));
+        foreach (i in 0..inputs * outputs) { Vec::push(&mut n.p, (Rng::unit_f64(r) * 2.0 - 1.0) * range); }
+        Vec::push(&mut n.biases_at, Vec::len(&n.p));
+        foreach (i in 0..outputs) { Vec::push(&mut n.p, 0.0); }
+        Vec::push(&mut n.units_at, n.units_at[l - 1] + inputs);
+    }
+    n
+}
+
+fn Net::units(ref<Net, shared> n) : usize
+{
+    n.units_at[$ - 1] + n.sizes[$ - 1]
+}
+
+// Runs the network on `x`, leaving every layer's outputs in `a`: the
+// input, then each hidden layer after tanh, then the last layer's sums.
+fn Net::forward(ref<Net, shared> n, slice<f64, shared> x, ref<Vec<f64>, exclusive> a)
+{
+    foreach (i in 0..n.sizes[0]) { a[i] = x[i]; }
+    usize last = Vec::len(&n.sizes) - 1;
+    foreach (l in 1..last + 1)
+    {
+        usize inputs = n.sizes[l - 1];
+        usize from = n.units_at[l - 1];
+        usize to = n.units_at[l];
+        foreach (j in 0..n.sizes[l])
+        {
+            f64 sum = n.p[n.biases_at[l] + j];
+            usize w = n.weights_at[l] + j * inputs;
+            foreach (i in 0..inputs) { sum += n.p[w + i] * a[from + i]; }
+            a[to + j] = if (l == last) { sum } else { tanh(sum) };
+        }
+    }
+}
+
+// The last layer's sums as probabilities (softmax), in place.
+fn probabilities(slice<f64, exclusive> z)
+{
+    f64 top = z[0];
+    foreach (v in &z) { top = max(top, *v); }
+    f64 total = 0.0;
+    foreach (i in 0..slice_len(z))
+    {
+        z[i] = exp(z[i] - top);
+        total += z[i];
+    }
+    foreach (i in 0..slice_len(z)) { z[i] /= total; }
+}
+
+// The class the network thinks most likely.
+fn Net::classify(ref<Net, shared> n, slice<f64, shared> x) : usize
+{
+    Vec<f64> a = Vec::filled(Net::units(n), 0.0);
+    Net::forward(n, x, &mut a);
+    usize out = n.units_at[$ - 1];
+    usize best = 0;
+    foreach (k in 1..n.sizes[$ - 1])
+    {
+        if (a[out + k] > a[out + best]) { best = k; }
+    }
+    best
+}
+
+// The loss on the examples picked out by `which`: the mean of
+// -ln(probability given to the right class). `xs` holds the examples
+// one after another.
+fn Net::loss(ref<Net, shared> n, slice<f64, shared> xs, slice<usize, shared> labels, slice<usize, shared> which) : f64
+{
+    usize inputs = n.sizes[0];
+    usize out = n.units_at[$ - 1];
+    Vec<f64> a = Vec::filled(Net::units(n), 0.0);
+    f64 total = 0.0;
+    foreach (s in which)
+    {
+        Net::forward(n, &xs[*s * inputs..(*s + 1) * inputs], &mut a);
+        probabilities(&mut a[out..out + n.sizes[$ - 1]]);
+        total -= ln(a[out + labels[*s]]);
+    }
+    total / to_float<f64>(slice_len(which))
+}
+
+// Backpropagation: the loss as above, and its slope with respect to
+// every parameter, written to `slope` (the same shape as `p`).
+fn Net::slopes(ref<Net, shared> n, slice<f64, shared> xs, slice<usize, shared> labels, slice<usize, shared> which,
+    ref<Vec<f64>, exclusive> slope) : f64
+{
+    usize inputs = n.sizes[0];
+    usize last = Vec::len(&n.sizes) - 1;
+    usize out = n.units_at[last];
+    Vec<f64> a = Vec::filled(Net::units(n), 0.0);
+    // d[u]: how the loss changes with the sum that feeds unit u.
+    Vec<f64> d = Vec::filled(Net::units(n), 0.0);
+    foreach (i in 0..Vec::len(slope)) { slope[i] = 0.0; }
+    f64 total = 0.0;
+    f64 share = 1.0 / to_float<f64>(slice_len(which));
+    foreach (s in which)
+    {
+        Net::forward(n, &xs[*s * inputs..(*s + 1) * inputs], &mut a);
+        probabilities(&mut a[out..out + n.sizes[last]]);
+        total -= ln(a[out + labels[*s]]);
+        // At the output the slope is simply (probability given) - (1 for the right class, else 0).
+        foreach (k in 0..n.sizes[last]) { d[out + k] = (a[out + k] - (if (k == labels[*s]) { 1.0 } else { 0.0 })) * share; }
+        usize l = last;
+        while (l >= 1)
+        {
+            usize below = n.sizes[l - 1];
+            usize from = n.units_at[l - 1];
+            usize to = n.units_at[l];
+            foreach (i in 0..below) { d[from + i] = 0.0; }
+            foreach (j in 0..n.sizes[l])
+            {
+                f64 dj = d[to + j];
+                usize w = n.weights_at[l] + j * below;
+                slope[n.biases_at[l] + j] += dj;
+                foreach (i in 0..below)
+                {
+                    // The weight's own slope, and its share of the blame sent back.
+                    slope[w + i] += dj * a[from + i];
+                    d[from + i] += dj * n.p[w + i];
+                }
+            }
+            // Back through tanh, whose slope is 1 - tanh^2.
+            if (l > 1)
+            {
+                foreach (i in 0..below) { d[from + i] *= 1.0 - a[from + i] * a[from + i]; }
+            }
+            l -= 1;
+        }
+    }
+    total * share
+}
+
+// The same slopes by measurement: each parameter moved a little each
+// way. Costs two evaluations per parameter; here only to check.
+fn Net::slopes_by_nudging(ref<Net, exclusive> n, slice<f64, shared> xs, slice<usize, shared> labels, slice<usize, shared> which) : Vec<f64>
+{
+    Vec<f64> out = Vec::new();
+    f64 h = 1.0e-5;
+    foreach (i in 0..Vec::len(&n.p))
+    {
+        f64 kept = n.p[i];
+        n.p[i] = kept + h;
+        f64 up = Net::loss(n, xs, labels, which);
+        n.p[i] = kept - h;
+        f64 down = Net::loss(n, xs, labels, which);
+        n.p[i] = kept;
+        Vec::push(&mut out, (up - down) / (2.0 * h));
+    }
+    out
+}
+
+// The largest disagreement between the two, relative to their size.
+fn worst_disagreement(slice<f64, shared> a, slice<f64, shared> b) : f64
+{
+    f64 worst = 0.0;
+    foreach (i in 0..slice_len(a)) { worst = max(worst, abs(a[i] - b[i]) / max(1.0e-8, abs(a[i]) + abs(b[i]))); }
+    worst
+}
+
+// Adam: a step downhill for each parameter, scaled by running
+// averages of its slope (m) and of its slope squared (v).
+struct Adam
+{
+    Vec<f64> m;
+    Vec<f64> v;
+    f64 rate;
+    f64 decay_m;        // 0.9 ^ steps so far
+    f64 decay_v;        // 0.999 ^ steps so far
+}
+
+fn Adam::new(usize parameters, f64 rate) : Adam
+{
+    Adam { .m = Vec::filled(parameters, 0.0), .v = Vec::filled(parameters, 0.0), .rate = rate, .decay_m = 1.0, .decay_v = 1.0 }
+}
+
+fn Adam::step(ref<Adam, exclusive> o, ref<Vec<f64>, exclusive> p, slice<f64, shared> slope)
+{
+    o.decay_m *= 0.9;
+    o.decay_v *= 0.999;
+    foreach (i in 0..Vec::len(p))
+    {
+        o.m[i] = 0.9 * o.m[i] + 0.1 * slope[i];
+        o.v[i] = 0.999 * o.v[i] + 0.001 * slope[i] * slope[i];
+        p[i] -= o.rate * (o.m[i] / (1.0 - o.decay_m)) / (sqrt(o.v[i] / (1.0 - o.decay_v)) + 1.0e-8);
+    }
+}
+
+// Passes over the examples in a fresh random order each time, a
+// `batch` at a time; the loss of the last pass.
+fn train(ref<Net, exclusive> n, slice<f64, shared> xs, slice<usize, shared> labels, usize passes, usize batch, f64 rate,
+    ref<Rng, exclusive> r) : f64
+{
+    usize count = slice_len(labels);
+    Adam adam = Adam::new(Vec::len(&n.p), rate);
+    Vec<f64> slope = Vec::filled(Vec::len(&n.p), 0.0);
+    Vec<usize> order = Vec::new();
+    foreach (i in 0..count) { Vec::push(&mut order, i); }
+    f64 loss = 0.0;
+    foreach (pass in 0..passes)
+    {
+        foreach (i in 0..count - 1) { Vec::swap(&mut order, i, i + narrow<usize>(Rng::below(r, widen<u64>(count - i)))); }
+        loss = 0.0;
+        usize at = 0;
+        while (at < count)
+        {
+            usize end = min(at + batch, count);
+            loss += Net::slopes(n, xs, labels, &order[at..end], &mut slope) * to_float<f64>(end - at);
+            Adam::step(&mut adam, &mut n.p, &slope);
+            at = end;
+        }
+        loss /= to_float<f64>(count);
+    }
+    loss
+}
+
+fn Net::right(ref<Net, shared> n, slice<f64, shared> xs, slice<usize, shared> labels) : usize
+{
+    usize inputs = n.sizes[0];
+    usize right = 0;
+    foreach (s in 0..slice_len(labels))
+    {
+        if (Net::classify(n, &xs[s * inputs..(s + 1) * inputs]) == labels[s]) { right += 1; }
+    }
+    right
+}
+
+// ---------------------------------------------------------------- spirals
+
+// Two spiral arms wound round each other, `count` points on each, with
+// a little noise.
+fn spirals(ref<Rng, exclusive> r, usize count, ref<Vec<f64>, exclusive> xs, ref<Vec<usize>, exclusive> labels)
+{
+    foreach (i in 0..2 * count)
+    {
+        usize arm = i % 2;
+        f64 t = 0.08 + 0.92 * Rng::unit_f64(r);
+        f64 angle = t * 3.5 * 3.141592653589793 + (if (arm == 1) { 3.141592653589793 } else { 0.0 });
+        Vec::push(xs, t * cos(angle) + (Rng::unit_f64(r) - 0.5) * 0.04);
+        Vec::push(xs, t * sin(angle) + (Rng::unit_f64(r) - 0.5) * 0.04);
+        Vec::push(labels, arm);
+    }
+}
+
+// ----------------------------------------------------------------- digits
+
+// The ten digits, 5 wide and 7 high, row after row.
+const array<str, 10> GLYPHS = [".###.#...##..###.#.###..##...#.###.", "..#...##....#....#....#....#...###.", ".###.#...#....#...#...#...#...#####",
+    ".###.#...#....#..##.....##...#.###.", "...#...##..#.#.#..#.#####...#....#.", "######....####.....#....##...#.###.",
+    "..##..#...#....####.#...##...#.###.", "#####....#...#...#...#....#....#...", ".###.#...##...#.###.#...##...#.###.",
+    ".###.#...##...#.####....#...#..##.."];
+
+// Digit `d` as 35 numbers, 1 for ink and 0 for paper, each flipped with probability `noise`.
+fn noisy_digit(ref<Rng, exclusive> r, usize d, f64 noise, ref<Vec<f64>, exclusive> out)
+{
+    slice<u8, shared> g = StringView::as_bytes(GLYPHS[d]);
+    foreach (i in 0: usize..35)
+    {
+        bool ink = g[i] == b'#';
+        if (Rng::unit_f64(r) < noise) { ink = !ink; }
+        Vec::push(out, if (ink) { 1.0 } else { 0.0 });
+    }
+}
+
+// The digit whose clean shape differs from `x` in the fewest pixels.
+// When each pixel is flipped independently with the same chance, no
+// rule can be right more often than this one.
+fn nearest_digit(slice<f64, shared> x) : usize
+{
+    usize best = 0;
+    usize best_distance = 36;
+    foreach (d in 0: usize..10)
+    {
+        slice<u8, shared> g = StringView::as_bytes(GLYPHS[d]);
+        usize distance = 0;
+        foreach (i in 0: usize..35)
+        {
+            if ((g[i] == b'#') != (x[i] > 0.5)) { distance += 1; }
+        }
+        if (distance < best_distance)
+        {
+            best = d;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+fn main() : u8
+{
+    u32 failures = 0;
+    Rng r = Rng::new(1986);
+
+    printf("1. Is the gradient right? Backpropagation against nudging every weight\n");
+    Vec<Vec<usize>> layouts = Vec::new();
+    Vec::push(&mut layouts, Vec::from_slice(&[3: usize, 2]));
+    Vec::push(&mut layouts, Vec::from_slice(&[4: usize, 5, 3]));
+    Vec::push(&mut layouts, Vec::from_slice(&[6: usize, 8, 7, 5, 4]));
+    Vec::push(&mut layouts, Vec::from_slice(&[35: usize, 16, 10]));
+    foreach (layout in &layouts)
+    {
+        Net n = Net::new(layout, &mut r);
+        // Biases are not zero in a trained network; make them so here.
+        foreach (i in 0..Vec::len(&n.p)) { n.p[i] += (Rng::unit_f64(&mut r) - 0.5) * 0.4; }
+        Vec<f64> xs = Vec::new();
+        Vec<usize> labels = Vec::new();
+        Vec<usize> all = Vec::new();
+        foreach (s in 0: usize..6)
+        {
+            foreach (i in 0..layout[0]) { Vec::push(&mut xs, Rng::unit_f64(&mut r) * 2.0 - 1.0); }
+            Vec::push(&mut labels, narrow<usize>(Rng::below(&mut r, widen<u64>(layout[$ - 1]))));
+            Vec::push(&mut all, s);
+        }
+        Vec<f64> fast = Vec::filled(Vec::len(&n.p), 0.0);
+        f64 loss = Net::slopes(&n, &xs, &labels, &all, &mut fast);
+        Vec<f64> slow = Net::slopes_by_nudging(&mut n, &xs, &labels, &all);
+        f64 worst = worst_disagreement(&fast, &slow);
+        String shape = "";
+        foreach (k, size in layout) { String::appendf(&mut shape, "%s%d", if (k == 0) { "" } else { "-" }, *size); }
+        printf("   %-12s %4d weights: the largest disagreement is %.1e of the slope  %s\n", &shape, Vec::len(&n.p), worst,
+            check(worst < 1.0e-6 && abs(loss - Net::loss(&n, &xs, &labels, &all)) < 1.0e-12, &mut failures));
+    }
+
+    printf("\n2. XOR, which no network without a hidden layer can learn\n");
+    array<f64, 8> xor_in = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+    array<usize, 4> xor_out = [0, 1, 1, 0];
+    Net flat = Net::new(&[2, 2], &mut r);
+    f64 flat_loss = train(&mut flat, &xor_in, &xor_out, 2000, 4, 0.05, &mut r);
+    Net deep = Net::new(&[2, 4, 2], &mut r);
+    f64 deep_loss = train(&mut deep, &xor_in, &xor_out, 2000, 4, 0.05, &mut r);
+    printf("   no hidden layer:   %d of 4 right, loss %.3f (guessing scores ln 2 = 0.693)\n", Net::right(&flat, &xor_in, &xor_out), flat_loss);
+    printf("   four hidden units: %d of 4 right, loss %.5f  %s\n", Net::right(&deep, &xor_in, &xor_out), deep_loss,
+        check(Net::right(&deep, &xor_in, &xor_out) == 4 && Net::right(&flat, &xor_in, &xor_out) < 4 && deep_loss < 0.01 && flat_loss > 0.6,
+            &mut failures));
+
+    printf("\n3. Two spirals\n");
+    Vec<f64> xs = Vec::new();
+    Vec<usize> labels = Vec::new();
+    spirals(&mut r, 200, &mut xs, &mut labels);
+    Vec<f64> fresh_xs = Vec::new();
+    Vec<usize> fresh_labels = Vec::new();
+    spirals(&mut r, 1000, &mut fresh_xs, &mut fresh_labels);
+    Net net = Net::new(&[2, 24, 24, 2], &mut r);
+    u64 t0 = monotonic_ns();
+    f64 loss = train(&mut net, &xs, &labels, 400, 16, 0.01, &mut r);
+    u64 t1 = monotonic_ns();
+    // The plane as the network sees it, with the training points on top.
+    usize width = 68;
+    usize height = 31;
+    Vec<u8> picture = Vec::new();
+    foreach (row in 0..height)
+    {
+        foreach (col in 0..width)
+        {
+            f64 x = (to_float<f64>(col) + 0.5) / to_float<f64>(width) * 2.2 - 1.1;
+            f64 y = 1.1 - (to_float<f64>(row) + 0.5) / to_float<f64>(height) * 2.2;
+            Vec::push(&mut picture, if (Net::classify(&net, &[x, y]) == 0) { b' ' } else { b'.' });
+        }
+    }
+    foreach (s in 0..Vec::len(&labels))
+    {
+        usize col = to_int<usize>((xs[2 * s] + 1.1) / 2.2 * to_float<f64>(width));
+        usize row = to_int<usize>((1.1 - xs[2 * s + 1]) / 2.2 * to_float<f64>(height));
+        picture[row * width + col] = if (labels[s] == 0) { b'o' } else { b'x' };
+    }
+    foreach (row in 0..height)
+    {
+        String line = "   ";
+        foreach (col in 0..width) { String::push_ascii(&mut line, picture[row * width + col]); }
+        printf("%s\n", &line);
+    }
+    usize right = Net::right(&net, &xs, &labels);
+    usize fresh_right = Net::right(&net, &fresh_xs, &fresh_labels);
+    printf("   o and x: the 400 training points; blank and dotted: what the network says of each place\n");
+    printf("   2-24-24-2, %d weights, 400 passes in %d ms: loss %.4f, %d of 400 training points right, %d of 2000 new ones  %s\n",
+        Vec::len(&net.p), (t1 - t0) / 1000000, loss, right, fresh_right, check(right >= 396 && fresh_right >= 1940, &mut failures));
+
+    printf("\n4. Digits of 5 x 7 pixels, with one pixel in seven flipped\n");
+    Vec<f64> train_xs = Vec::new();
+    Vec<usize> train_labels = Vec::new();
+    foreach (s in 0: usize..8000)
+    {
+        noisy_digit(&mut r, s % 10, 0.14, &mut train_xs);
+        Vec::push(&mut train_labels, s % 10);
+    }
+    Vec<f64> test_xs = Vec::new();
+    Vec<usize> test_labels = Vec::new();
+    foreach (s in 0: usize..5000)
+    {
+        noisy_digit(&mut r, s % 10, 0.14, &mut test_xs);
+        Vec::push(&mut test_labels, s % 10);
+    }
+    Net reader = Net::new(&[35, 32, 10], &mut r);
+    u64 t2 = monotonic_ns();
+    f64 digit_loss = train(&mut reader, &train_xs, &train_labels, 10, 32, 0.005, &mut r);
+    u64 t3 = monotonic_ns();
+    // Twelve test digits as the network sees them, and what it makes of them.
+    foreach (row in 0: usize..7)
+    {
+        String line = "   ";
+        foreach (s in 0: usize..12)
+        {
+            foreach (col in 0: usize..5) { String::push_ascii(&mut line, if (test_xs[s * 35 + row * 5 + col] > 0.5) { b'#' } else { b'.' }); }
+            String::append(&mut line, "  ");
+        }
+        printf("%s\n", &line);
+    }
+    String answers = "   ";
+    foreach (s in 0: usize..12) { String::appendf(&mut answers, "  %d    ", Net::classify(&reader, &test_xs[s * 35..(s + 1) * 35])); }
+    printf("%s\n", &answers);
+    usize net_right = Net::right(&reader, &test_xs, &test_labels);
+    usize best_right = 0;
+    foreach (s in 0: usize..5000)
+    {
+        if (nearest_digit(&test_xs[s * 35..(s + 1) * 35]) == test_labels[s]) { best_right += 1; }
+    }
+    printf("   35-32-10, trained on 8,000 noisy digits in %d ms (loss %.3f), then shown 5,000 new ones:\n", (t3 - t2) / 1000000, digit_loss);
+    printf("   the network reads %d.%d%% right; the best possible rule, which knows the clean shapes, %d.%d%%  %s\n", net_right / 50,
+        net_right % 50 / 5, best_right / 50, best_right % 50 / 5, check(net_right * 100 >= best_right * 97 && net_right <= best_right + 50,
+            &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+unittest "tanh and the probabilities"
+{
+    assert(tanh(0.0) == 0.0 && abs(tanh(1.0) - 0.7615941559557649) < 1.0e-15 && abs(tanh(-0.5) + 0.46211715726000974) < 1.0e-15);
+    assert(tanh(50.0) == 1.0 && tanh(-50.0) == -1.0 && tanh(19.0) < 1.0000001);
+    Vec<f64> z = Vec::from_slice(&[1.0, 2.0, 3.0]);
+    probabilities(&mut z);
+    assert(abs(z[0] + z[1] + z[2] - 1.0) < 1.0e-15 && abs(z[2] - 0.6652409557748219) < 1.0e-15 && abs(z[1] / z[0] - exp(1.0)) < 1.0e-12);
+    // Sums far too large for exp alone.
+    z = Vec::from_slice(&[1000.0, 1000.0]);
+    probabilities(&mut z);
+    assert(z[0] == 0.5 && z[1] == 0.5);
+}
+
+unittest "a network worked by hand"
+{
+    Rng r = Rng::new(1);
+    Net n = Net::new(&[1, 1, 2], &mut r);
+    // One input, one hidden unit, two outputs: h = tanh(2x + 1), z = (3h, -h + 0.5).
+    n.p = Vec::from_slice(&[2.0, 1.0, 3.0, -1.0, 0.0, 0.5]);
+    Vec<f64> a = Vec::filled(Net::units(&n), 0.0);
+    Net::forward(&n, &[0.25], &mut a);
+    f64 h = tanh(1.5);
+    assert(a[0] == 0.25 && a[1] == h && a[2] == 3.0 * h && a[3] == 0.5 - h);
+    f64 p0 = 1.0 / (1.0 + exp(0.5 - 4.0 * h));
+    assert(abs(Net::loss(&n, &[0.25], &[0], &[0]) + ln(p0)) < 1.0e-12 && Net::classify(&n, &[0.25]) == 0 && Net::classify(&n, &[-2.0]) == 1);
+    // The slopes by the chain rule, written out: with g = p0 - 1 the slope at
+    // the first output and -g at the second, the hidden unit's is 4g(1 - h^2).
+    Vec<f64> slope = Vec::filled(6, 0.0);
+    _ = Net::slopes(&n, &[0.25], &[0], &[0], &mut slope);
+    f64 g = p0 - 1.0;
+    f64 back = 4.0 * g * (1.0 - h * h);
+    array<f64, 6> want = [back * 0.25, back, g * h, -g * h, g, -g];
+    foreach (i in 0: usize..6) { assert(abs(slope[i] - want[i]) < 1.0e-12, "parameter %d", i); }
+}
+
+unittest "the gradient check passes, and catches a wrong gradient"
+{
+    Rng r = Rng::new(2);
+    foreach (round in 0..20)
+    {
+        Vec<usize> layout = Vec::new();
+        foreach (l in 0..2 + Rng::below(&mut r, 4)) { Vec::push(&mut layout, 1 + narrow<usize>(Rng::below(&mut r, 6))); }
+        if (layout[$ - 1] == 1) { layout[$ - 1] = 2; }
+        Net n = Net::new(&layout, &mut r);
+        foreach (i in 0..Vec::len(&n.p)) { n.p[i] += Rng::unit_f64(&mut r) - 0.5; }
+        Vec<f64> xs = Vec::new();
+        Vec<usize> labels = Vec::new();
+        foreach (s in 0..5)
+        {
+            foreach (i in 0..layout[0]) { Vec::push(&mut xs, Rng::unit_f64(&mut r) * 4.0 - 2.0); }
+            Vec::push(&mut labels, narrow<usize>(Rng::below(&mut r, widen<u64>(layout[$ - 1]))));
+        }
+        // A batch that is part of the data, in a jumbled order.
+        array<usize, 3> which = [4, 0, 2];
+        Vec<f64> fast = Vec::filled(Vec::len(&n.p), 0.0);
+        _ = Net::slopes(&n, &xs, &labels, &which, &mut fast);
+        Vec<f64> slow = Net::slopes_by_nudging(&mut n, &xs, &labels, &which);
+        assert(worst_disagreement(&fast, &slow) < 1.0e-6, "round %d", round);
+        // One slope out by a hundredth of itself is noticed.
+        usize biggest = 0;
+        foreach (i in 0..Vec::len(&fast))
+        {
+            if (abs(fast[i]) > abs(fast[biggest])) { biggest = i; }
+        }
+        fast[biggest] *= 1.01;
+        assert(worst_disagreement(&fast, &slow) > 1.0e-3);
+    }
+}
+
+unittest "training lowers the loss, and the same seed gives the same network"
+{
+    Rng r = Rng::new(3);
+    // An easy task: which side of a slanted line a point is on.
+    Vec<f64> xs = Vec::new();
+    Vec<usize> labels = Vec::new();
+    foreach (s in 0..120)
+    {
+        f64 x = Rng::unit_f64(&mut r) * 2.0 - 1.0;
+        f64 y = Rng::unit_f64(&mut r) * 2.0 - 1.0;
+        Vec::push(&mut xs, x);
+        Vec::push(&mut xs, y);
+        Vec::push(&mut labels, if (y > 0.5 * x + 0.1) { 1 } else { 0 });
+    }
+    Vec<usize> all = Vec::new();
+    foreach (i in 0..Vec::len(&labels)) { Vec::push(&mut all, i); }
+    Rng a = Rng::new(4);
+    Net first = Net::new(&[2, 12, 2], &mut a);
+    f64 before = Net::loss(&first, &xs, &labels, &all);
+    _ = train(&mut first, &xs, &labels, 60, 8, 0.01, &mut a);
+    f64 after = Net::loss(&first, &xs, &labels, &all);
+    assert(after < before * 0.2 && Net::right(&first, &xs, &labels) >= 116, "%f then %f", before, after);
+    Rng b = Rng::new(4);
+    Net second = Net::new(&[2, 12, 2], &mut b);
+    _ = train(&mut second, &xs, &labels, 60, 8, 0.01, &mut b);
+    assert(Vec::eq(&first.p, &second.p));
+    // The digits: clean shapes are their own nearest digit, and all ten are different.
+    Rng c = Rng::new(5);
+    foreach (d in 0: usize..10)
+    {
+        Vec<f64> clean = Vec::new();
+        noisy_digit(&mut c, d, 0.0, &mut clean);
+        assert(nearest_digit(&clean) == d && StringView::len(GLYPHS[d]) == 35);
+    }
+}

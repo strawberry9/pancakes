@@ -1,0 +1,661 @@
+// btree.cb -- a generic B-tree map, tested against a model with a
+// million random operations.
+//
+// BTree<K, V> keeps its keys in order, so besides insert, get and remove
+// it can walk a range, or give the smallest and largest key, which a hash
+// table cannot. Nodes hold up to 31 keys each and live in one vector,
+// referring to each other by index; removed nodes are reused. Deletion is
+// the full textbook algorithm: borrow from a sibling, or merge with one,
+// on the way down, so that no step ever has to go back up.
+//
+// The test does not trust any of that. It runs random inserts, removals
+// and lookups against both the tree and a HashMap, compares every answer,
+// and after every few thousand operations checks the tree's shape: keys
+// in order, every node between half full and full, every leaf at the same
+// depth, every key between the keys that bracket it in its parent.
+//
+//     cobc -o btree btree.cb
+//     ./btree                the test, a demonstration and timings
+//     cobc --unittest --run btree.cb
+
+import std;
+
+const usize T = 16;                 // a node has T - 1 to 2T - 1 keys (the root may have fewer)
+const usize FULL = 2 * T - 1;
+
+struct Node<K, V>
+{
+    Vec<K> keys;
+    Vec<V> vals;
+    Vec<usize> kids;                // empty in a leaf; otherwise one more than the keys
+}
+
+struct BTree<K, V>
+{
+    Vec<Node<K, V>> nodes;
+    Vec<usize> spare;               // nodes that were freed and can be reused
+    usize root;
+    usize count;
+}
+
+struct Entry<K, V>
+{
+    K key;
+    V val;
+}
+
+fn BTree::new<K, V>() : BTree<K, V>
+{
+    BTree<K, V> t = BTree { .nodes = Vec::new(), .spare = Vec::new(), .root = 0, .count = 0 };
+    Vec::push(&mut t.nodes, Node { .keys = Vec::new(), .vals = Vec::new(), .kids = Vec::new() });
+    t
+}
+
+fn BTree::len<K, V>(ref<BTree<K, V>, shared> t) : usize
+{
+    t.count
+}
+
+fn BTree::fresh<K, V>(ref<BTree<K, V>, exclusive> t) : usize
+{
+    if (Some(n) = Vec::pop(&mut t.spare)) { return n; }
+    Vec::push(&mut t.nodes, Node { .keys = Vec::new(), .vals = Vec::new(), .kids = Vec::new() });
+    Vec::len(&t.nodes) - 1
+}
+
+// The first position in `keys` whose key is not less than `key`.
+fn lower<K: ordered>(ref<Vec<K>, shared> keys, ref<K, shared> key) : usize
+{
+    usize lo = 0;
+    usize hi = Vec::len(keys);
+    while (lo < hi)
+    {
+        usize mid = (lo + hi) / 2;
+        if (keys[mid] < *key) { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn BTree::get<K: ordered, V>(ref<BTree<K, V>, shared> t, ref<K, shared> key) : Option<ref<V, shared>> from t
+{
+    usize n = t.root;
+    while (true)
+    {
+        usize i = lower(&t.nodes[n].keys, key);
+        if (i < Vec::len(&t.nodes[n].keys) && !(*key < t.nodes[n].keys[i])) { return Some(&t.nodes[n].vals[i]); }
+        if (Vec::len(&t.nodes[n].kids) == 0) { return None; }
+        n = t.nodes[n].kids[i];
+    }
+    None
+}
+
+fn BTree::contains<K: ordered, V>(ref<BTree<K, V>, shared> t, ref<K, shared> key) : bool
+{
+    Option::is_some(&BTree::get(t, key))
+}
+
+// Splits the full child `i` of `parent` in two around its middle key,
+// which moves up into the parent.
+fn BTree::split<K, V>(ref<BTree<K, V>, exclusive> t, usize parent, usize i)
+{
+    usize left = t.nodes[parent].kids[i];
+    usize right = BTree::fresh(t);
+    foreach (k in T..FULL)
+    {
+        K key = Vec::remove(&mut t.nodes[left].keys, T);
+        Vec::push(&mut t.nodes[right].keys, key);
+        V val = Vec::remove(&mut t.nodes[left].vals, T);
+        Vec::push(&mut t.nodes[right].vals, val);
+    }
+    if (Vec::len(&t.nodes[left].kids) > 0)
+    {
+        foreach (k in T..FULL + 1)
+        {
+            usize kid = Vec::remove(&mut t.nodes[left].kids, T);
+            Vec::push(&mut t.nodes[right].kids, kid);
+        }
+    }
+    K middle = Option::unwrap(Vec::pop(&mut t.nodes[left].keys));
+    V middle_val = Option::unwrap(Vec::pop(&mut t.nodes[left].vals));
+    Vec::insert(&mut t.nodes[parent].keys, i, middle);
+    Vec::insert(&mut t.nodes[parent].vals, i, middle_val);
+    Vec::insert(&mut t.nodes[parent].kids, i + 1, right);
+}
+
+// Puts `val` under `key`; the value that was there before, if any.
+fn BTree::insert<K: ordered, V>(ref<BTree<K, V>, exclusive> t, K key, V val) : Option<V>
+{
+    if (Vec::len(&t.nodes[t.root].keys) == FULL)
+    {
+        // The tree grows at the top: a new root above the old one.
+        usize top = BTree::fresh(t);
+        Vec::push(&mut t.nodes[top].kids, t.root);
+        t.root = top;
+        BTree::split(t, top, 0);
+    }
+    usize n = t.root;
+    while (true)
+    {
+        usize i = lower(&t.nodes[n].keys, &key);
+        if (i < Vec::len(&t.nodes[n].keys) && !(key < t.nodes[n].keys[i]))
+        {
+            return Some(replace(&mut t.nodes[n].vals[i], val));
+        }
+        if (Vec::len(&t.nodes[n].kids) == 0)
+        {
+            Vec::insert(&mut t.nodes[n].keys, i, key);
+            Vec::insert(&mut t.nodes[n].vals, i, val);
+            t.count += 1;
+            return None;
+        }
+        usize child = t.nodes[n].kids[i];
+        if (Vec::len(&t.nodes[child].keys) == FULL)
+        {
+            // Split first, so that there is always room below; then look
+            // again, since the key that came up may be the one wanted.
+            BTree::split(t, n, i);
+            continue;
+        }
+        n = child;
+    }
+    None
+}
+
+// Joins child `i` of `n`, the key after it and child `i + 1` into one node.
+fn BTree::merge<K, V>(ref<BTree<K, V>, exclusive> t, usize n, usize i)
+{
+    usize left = t.nodes[n].kids[i];
+    usize right = Vec::remove(&mut t.nodes[n].kids, i + 1);
+    K key = Vec::remove(&mut t.nodes[n].keys, i);
+    V val = Vec::remove(&mut t.nodes[n].vals, i);
+    Vec::push(&mut t.nodes[left].keys, key);
+    Vec::push(&mut t.nodes[left].vals, val);
+    Vec<K> keys = replace(&mut t.nodes[right].keys, Vec::new());
+    Vec::append(&mut t.nodes[left].keys, keys);
+    Vec<V> vals = replace(&mut t.nodes[right].vals, Vec::new());
+    Vec::append(&mut t.nodes[left].vals, vals);
+    Vec<usize> kids = replace(&mut t.nodes[right].kids, Vec::new());
+    Vec::append(&mut t.nodes[left].kids, kids);
+    Vec::push(&mut t.spare, right);
+}
+
+// Makes sure child `i` of `n` has at least T keys, by taking one from a
+// sibling through the parent, or by merging with a sibling. Returns the
+// position of the child that now holds what child `i` held.
+fn BTree::fill<K, V>(ref<BTree<K, V>, exclusive> t, usize n, usize i) : usize
+{
+    usize child = t.nodes[n].kids[i];
+    if (Vec::len(&t.nodes[child].keys) >= T) { return i; }
+    usize last = Vec::len(&t.nodes[n].keys);
+    if (i > 0)
+    {
+        usize left = t.nodes[n].kids[i - 1];
+        if (Vec::len(&t.nodes[left].keys) >= T)
+        {
+            // The left sibling's last key goes up, the parent's comes down.
+            K up = Option::unwrap(Vec::pop(&mut t.nodes[left].keys));
+            V up_val = Option::unwrap(Vec::pop(&mut t.nodes[left].vals));
+            K down = replace(&mut t.nodes[n].keys[i - 1], up);
+            V down_val = replace(&mut t.nodes[n].vals[i - 1], up_val);
+            Vec::insert(&mut t.nodes[child].keys, 0, down);
+            Vec::insert(&mut t.nodes[child].vals, 0, down_val);
+            if (Some(kid) = Vec::pop(&mut t.nodes[left].kids)) { Vec::insert(&mut t.nodes[child].kids, 0, kid); }
+            return i;
+        }
+    }
+    if (i < last)
+    {
+        usize right = t.nodes[n].kids[i + 1];
+        if (Vec::len(&t.nodes[right].keys) >= T)
+        {
+            K up = Vec::remove(&mut t.nodes[right].keys, 0);
+            V up_val = Vec::remove(&mut t.nodes[right].vals, 0);
+            K down = replace(&mut t.nodes[n].keys[i], up);
+            V down_val = replace(&mut t.nodes[n].vals[i], up_val);
+            Vec::push(&mut t.nodes[child].keys, down);
+            Vec::push(&mut t.nodes[child].vals, down_val);
+            if (Vec::len(&t.nodes[right].kids) > 0)
+            {
+                usize kid = Vec::remove(&mut t.nodes[right].kids, 0);
+                Vec::push(&mut t.nodes[child].kids, kid);
+            }
+            return i;
+        }
+        BTree::merge(t, n, i);
+        return i;
+    }
+    BTree::merge(t, n, i - 1);
+    i - 1
+}
+
+// Removes and returns the largest (or smallest) entry under node `n`,
+// which has at least T keys or is the root.
+fn BTree::take_end<K, V>(ref<BTree<K, V>, exclusive> t, usize from, bool largest) : Entry<K, V>
+{
+    usize n = from;
+    while (Vec::len(&t.nodes[n].kids) > 0)
+    {
+        usize i = if (largest) { Vec::len(&t.nodes[n].keys) } else { 0 };
+        i = BTree::fill(t, n, i);
+        // A merge may have moved the end: it is still the last (or first) child.
+        if (largest) { i = Vec::len(&t.nodes[n].keys); }
+        n = t.nodes[n].kids[i];
+    }
+    if (largest)
+    {
+        Entry { .key = Option::unwrap(Vec::pop(&mut t.nodes[n].keys)), .val = Option::unwrap(Vec::pop(&mut t.nodes[n].vals)) }
+    }
+    else
+    {
+        Entry { .key = Vec::remove(&mut t.nodes[n].keys, 0), .val = Vec::remove(&mut t.nodes[n].vals, 0) }
+    }
+}
+
+// Removes `key`; its value, if it was there.
+fn BTree::remove<K: ordered, V>(ref<BTree<K, V>, exclusive> t, ref<K, shared> key) : Option<V>
+{
+    usize n = t.root;
+    while (true)
+    {
+        if (n == t.root && Vec::len(&t.nodes[n].keys) == 0 && Vec::len(&t.nodes[n].kids) > 0)
+        {
+            // A merge emptied the root: the tree gets shorter.
+            usize only = Option::unwrap(Vec::pop(&mut t.nodes[n].kids));
+            Vec::push(&mut t.spare, n);
+            t.root = only;
+            n = only;
+        }
+        usize i = lower(&t.nodes[n].keys, key);
+        bool here = i < Vec::len(&t.nodes[n].keys) && !(*key < t.nodes[n].keys[i]);
+        if (Vec::len(&t.nodes[n].kids) == 0)
+        {
+            if (!here) { return None; }
+            _ = Vec::remove(&mut t.nodes[n].keys, i);
+            t.count -= 1;
+            return Some(Vec::remove(&mut t.nodes[n].vals, i));
+        }
+        if (here)
+        {
+            usize left = t.nodes[n].kids[i];
+            usize right = t.nodes[n].kids[i + 1];
+            if (Vec::len(&t.nodes[left].keys) >= T || Vec::len(&t.nodes[right].keys) >= T)
+            {
+                // Put the key just before it (or just after) in its place.
+                bool from_left = Vec::len(&t.nodes[left].keys) >= T;
+                Entry<K, V> e = BTree::take_end(t, if (from_left) { left } else { right }, from_left);
+                Entry { key: stand_in, val: stand_in_val } = e;
+                _ = replace(&mut t.nodes[n].keys[i], stand_in);
+                t.count -= 1;
+                return Some(replace(&mut t.nodes[n].vals[i], stand_in_val));
+            }
+            // Both neighbours are at their minimum: join them around the
+            // key, and remove it from the joined node.
+            BTree::merge(t, n, i);
+            n = left;
+            continue;
+        }
+        usize at = BTree::fill(t, n, i);
+        if (at == i && Vec::len(&t.nodes[t.nodes[n].kids[i]].keys) >= T && lower(&t.nodes[n].keys, key) == i)
+        {
+            n = t.nodes[n].kids[i];
+        }
+        // Otherwise the node changed under the key: look at it again.
+    }
+    None
+}
+
+fn BTree::visit<K, V>(ref<BTree<K, V>, shared> t, usize n, fn(ref<K, shared>, ref<V, shared>) each)
+{
+    bool leaf = Vec::len(&t.nodes[n].kids) == 0;
+    foreach (i in 0..Vec::len(&t.nodes[n].keys))
+    {
+        if (!leaf) { BTree::visit(t, t.nodes[n].kids[i], each); }
+        each(&t.nodes[n].keys[i], &t.nodes[n].vals[i]);
+    }
+    if (!leaf) { BTree::visit(t, t.nodes[n].kids[Vec::len(&t.nodes[n].keys)], each); }
+}
+
+// Calls `each` for every entry, smallest key first.
+fn BTree::each<K, V>(ref<BTree<K, V>, shared> t, fn(ref<K, shared>, ref<V, shared>) each)
+{
+    BTree::visit(t, t.root, each);
+}
+
+fn BTree::visit_range<K: ordered, V>(ref<BTree<K, V>, shared> t, usize n, ref<K, shared> from, ref<K, shared> to,
+                                      fn(ref<K, shared>, ref<V, shared>) each)
+{
+    bool leaf = Vec::len(&t.nodes[n].kids) == 0;
+    usize i = lower(&t.nodes[n].keys, from);
+    while (true)
+    {
+        // Only the subtrees that can hold keys in the range are entered.
+        if (!leaf) { BTree::visit_range(t, t.nodes[n].kids[i], from, to, each); }
+        if (i == Vec::len(&t.nodes[n].keys) || !(t.nodes[n].keys[i] < *to)) { break; }
+        each(&t.nodes[n].keys[i], &t.nodes[n].vals[i]);
+        i += 1;
+    }
+}
+
+// Calls `each` for every entry with from <= key < to, in order.
+fn BTree::range<K: ordered, V>(ref<BTree<K, V>, shared> t, ref<K, shared> from, ref<K, shared> to, fn(ref<K, shared>, ref<V, shared>) each)
+{
+    BTree::visit_range(t, t.root, from, to, each);
+}
+
+fn BTree::first<K, V>(ref<BTree<K, V>, shared> t) : Option<ref<K, shared>> from t
+{
+    if (t.count == 0) { return None; }
+    usize n = t.root;
+    while (Vec::len(&t.nodes[n].kids) > 0) { n = t.nodes[n].kids[0]; }
+    Some(&t.nodes[n].keys[0])
+}
+
+fn BTree::last<K, V>(ref<BTree<K, V>, shared> t) : Option<ref<K, shared>> from t
+{
+    if (t.count == 0) { return None; }
+    usize n = t.root;
+    while (Vec::len(&t.nodes[n].kids) > 0) { n = t.nodes[n].kids[Vec::len(&t.nodes[n].kids) - 1]; }
+    Some(&t.nodes[n].keys[Vec::len(&t.nodes[n].keys) - 1])
+}
+
+struct Shape
+{
+    usize depth;        // the depth of the leaves, once one has been seen
+    bool depth_known;
+    usize nodes;
+    usize keys;
+    bool sound;
+}
+
+// A key somewhere in the tree, as a bound for the keys of a subtree.
+struct Bound
+{
+    bool set;
+    usize node;
+    usize at;
+}
+
+// Checks node `n` and everything below it: sizes, order within the node,
+// equal depth of the leaves, and that every key lies strictly between
+// the keys `lo` and `hi` that bracket this subtree higher up.
+fn BTree::inspect<K: ordered, V>(ref<BTree<K, V>, shared> t, usize n, usize depth, ref<Shape, exclusive> s, Bound lo, Bound hi)
+{
+    usize k = Vec::len(&t.nodes[n].keys);
+    usize kids = Vec::len(&t.nodes[n].kids);
+    s.nodes += 1;
+    s.keys += k;
+    if (Vec::len(&t.nodes[n].vals) != k) { s.sound = false; }
+    if (k > FULL || (n != t.root && k < T - 1)) { s.sound = false; }
+    foreach (i in 1..k)
+    {
+        if (!(t.nodes[n].keys[i - 1] < t.nodes[n].keys[i])) { s.sound = false; }
+    }
+    if (k > 0)
+    {
+        if (lo.set && !(t.nodes[lo.node].keys[lo.at] < t.nodes[n].keys[0])) { s.sound = false; }
+        if (hi.set && !(t.nodes[n].keys[k - 1] < t.nodes[hi.node].keys[hi.at])) { s.sound = false; }
+    }
+    if (kids == 0)
+    {
+        if (!s.depth_known)
+        {
+            s.depth = depth;
+            s.depth_known = true;
+        }
+        else if (s.depth != depth) { s.sound = false; }
+        return;
+    }
+    if (kids != k + 1 || k == 0)
+    {
+        s.sound = false;
+        return;
+    }
+    foreach (i in 0..=k)
+    {
+        // Child i sits between this node's keys i - 1 and i; the first and
+        // last children inherit this node's own bounds on their outer side.
+        Bound below = if (i == 0) { lo } else { Bound { .set = true, .node = n, .at = i - 1 } };
+        Bound above = if (i == k) { hi } else { Bound { .set = true, .node = n, .at = i } };
+        BTree::inspect(t, t.nodes[n].kids[i], depth + 1, s, below, above);
+    }
+}
+
+fn BTree::shape<K: ordered, V>(ref<BTree<K, V>, shared> t) : Shape
+{
+    Shape s = Shape { .depth = 0, .depth_known = false, .nodes = 0, .keys = 0, .sound = true };
+    Bound none = Bound { .set = false, .node = 0, .at = 0 };
+    BTree::inspect(t, t.root, 0, &mut s, none, none);
+    if (s.keys != t.count) { s.sound = false; }
+    s
+}
+
+// Whether a walk in order gives the keys strictly rising: the whole
+// ordering, checked the slow and certain way.
+fn rising(ref<BTree<u64, u64>, shared> t) : bool
+{
+    bool ok = true;
+    bool any = false;
+    u64 previous = 0;
+    usize seen = 0;
+    BTree::each(t, [ok, any, previous, seen](ref<u64, shared> k, ref<u64, shared> v)
+    {
+        if (any && *k <= previous) { ok = false; }
+        any = true;
+        previous = *k;
+        seen += 1;
+    });
+    ok && seen == BTree::len(t)
+}
+
+struct Tally
+{
+    u64 operations;
+    u64 mismatches;
+    u64 shape_checks;
+    u64 bad_shapes;
+    usize most_keys;
+    usize deepest;
+}
+
+// Random operations on the tree and on a HashMap side by side.
+fn torture(u64 seed, u64 operations, u64 key_space) : Tally
+{
+    Rng rng = Rng::new(seed);
+    BTree<u64, u64> tree = BTree::new();
+    HashMap<u64, u64> model = HashMap::new();
+    Tally tally = Tally { .operations = operations, .mismatches = 0, .shape_checks = 0, .bad_shapes = 0, .most_keys = 0, .deepest = 0 };
+    foreach (step in 0..operations)
+    {
+        u64 key = Rng::below(&mut rng, key_space);
+        // The mix drifts between mostly inserting and mostly removing, so
+        // the tree grows tall and shrinks back to nothing several times.
+        u64 phase = step * 6 / operations;
+        u64 insert_odds = if (phase % 2 == 0) { 60 } else { 15 };
+        u64 dice = Rng::below(&mut rng, 100);
+        if (dice < insert_odds)
+        {
+            u64 val = Rng::next_u64(&mut rng);
+            Option<u64> was = BTree::insert(&mut tree, key, val);
+            Option<u64> should = HashMap::insert(&mut model, key, val);
+            if (was != should) { tally.mismatches += 1; }
+        }
+        else if (dice < 80)
+        {
+            Option<u64> was = BTree::remove(&mut tree, &key);
+            Option<u64> should = HashMap::remove(&mut model, key);
+            if (was != should) { tally.mismatches += 1; }
+        }
+        else
+        {
+            u64 got = match (BTree::get(&tree, &key))
+            {
+                Some(v) : *v,
+                None    : 0,
+            };
+            u64 should = match (HashMap::get(&model, key))
+            {
+                Some(v) : *v,
+                None    : 0,
+            };
+            if (got != should || BTree::contains(&tree, &key) != HashMap::contains(&model, key)) { tally.mismatches += 1; }
+        }
+        if (BTree::len(&tree) != HashMap::len(&model)) { tally.mismatches += 1; }
+        tally.most_keys = max(tally.most_keys, BTree::len(&tree));
+        if (step % 5000 == 0 || step + 1 == operations)
+        {
+            Shape s = BTree::shape(&tree);
+            tally.shape_checks += 1;
+            tally.deepest = max(tally.deepest, s.depth + 1);
+            if (!s.sound || !rising(&tree)) { tally.bad_shapes += 1; }
+        }
+    }
+    // At the end: the tree's keys, in order, are exactly the model's, sorted.
+    Vec<u64> expected = Vec::new();
+    foreach (k, v in &model) { Vec::push(&mut expected, *k); }
+    Vec::sort(&mut expected);
+    Vec<u64> got = Vec::new();
+    BTree::each(&tree, [got](ref<u64, shared> k, ref<u64, shared> v) { Vec::push(&mut got, *k); });
+    if (!Vec::eq(&got, &expected)) { tally.mismatches += 1; }
+    tally
+}
+
+unittest "a tree agrees with a HashMap through random operations"
+{
+    Tally t = torture(1, 60000, 3000);
+    assert(t.mismatches == 0 && t.bad_shapes == 0);
+}
+
+unittest "emptying a tree leaves it empty and sound"
+{
+    BTree<u64, u64> tree = BTree::new();
+    foreach (k in 0..5000: u64) { _ = BTree::insert(&mut tree, k * 7919 % 5000, k); }
+    assert(BTree::len(&tree) == 5000);
+    foreach (k in 0..5000: u64) { assert(Option::is_some(&BTree::remove(&mut tree, &k))); }
+    assert(BTree::len(&tree) == 0 && BTree::shape(&tree).sound);
+    assert(Option::is_none(&BTree::first(&tree)));
+}
+
+unittest "a range gives exactly the keys inside it"
+{
+    BTree<u64, u64> tree = BTree::new();
+    foreach (k in 0..1000: u64) { _ = BTree::insert(&mut tree, k * 3, k); }
+    u64 sum = 0;
+    u64 n = 0;
+    BTree::range(&tree, &100, &200, [sum, n](ref<u64, shared> k, ref<u64, shared> v)
+    {
+        sum += *k;
+        n += 1;
+    });
+    // 102, 105, ..., 198
+    assert(n == 33 && sum == 4950);
+}
+
+fn main() : u8
+{
+    printf("A generic B-tree map, %d to %d keys to a node.\n\n", T - 1, FULL);
+
+    printf("  Against a HashMap, with the tree's shape checked along the way:\n");
+    bool ok = true;
+    u64 t0 = monotonic_ns();
+    foreach (round in 0..4: u64)
+    {
+        u64 space = if (round == 0) { 500 } else if (round == 1) { 20000 } else { 400000 };
+        Tally t = torture(round + 1, 250000, space);
+        ok = ok && t.mismatches == 0 && t.bad_shapes == 0;
+        printf("    %d operations on keys below %6d: %d wrong answers; %d shape checks, %d failed; at most %6d keys, %d levels\n",
+               t.operations, space, t.mismatches, t.shape_checks, t.bad_shapes, t.most_keys, t.deepest);
+    }
+    printf("    (%d ms)\n", (monotonic_ns() - t0) / 1000000);
+
+    printf("\n  With text for keys: the words of a sentence, counted, come out in order.\n");
+    BTree<String, u32> words = BTree::new();
+    str text = "the quick brown fox jumps over the lazy dog and the dog does not mind because the fox is quick and the day is long";
+    foreach (w in StringView::split_whitespace(text))
+    {
+        String key = String::copy(w);
+        u32 so_far = match (BTree::get(&words, &key))
+        {
+            Some(n) : *n,
+            None    : 0,
+        };
+        _ = BTree::insert(&mut words, key, so_far + 1);
+    }
+    printf("    ");
+    BTree::each(&words, [](ref<String, shared> k, ref<u32, shared> v) { printf("%s:%d ", k, v); });
+    printf("\n    from \"d\" up to \"m\": ");
+    String from = "d";
+    String to = "m";
+    BTree::range(&words, &from, &to, [](ref<String, shared> k, ref<u32, shared> v) { printf("%s ", k); });
+    printf("\n");
+    if (Some(first) = BTree::first(&words)) { printf("    first \"%s\"", first); }
+    if (Some(last) = BTree::last(&words)) { printf(", last \"%s\", %d different words\n", last, BTree::len(&words)); }
+    ok = ok && BTree::len(&words) == 16;
+
+    printf("\n  A million random 64-bit keys, against the standard HashMap:\n");
+    usize n = 1000000;
+    Rng rng = Rng::new(99);
+    Vec<u64> keys = Vec::new();
+    foreach (i in 0..n) { Vec::push(&mut keys, Rng::next_u64(&mut rng)); }
+    BTree<u64, u64> tree = BTree::new();
+    HashMap<u64, u64> map = HashMap::new();
+
+    t0 = monotonic_ns();
+    foreach (k in &keys) { _ = BTree::insert(&mut tree, *k, *k ^ 1); }
+    u64 tree_insert = (monotonic_ns() - t0) / 1000000;
+    t0 = monotonic_ns();
+    foreach (k in &keys) { _ = HashMap::insert(&mut map, *k, *k ^ 1); }
+    u64 map_insert = (monotonic_ns() - t0) / 1000000;
+
+    u64 tree_sum = 0;
+    t0 = monotonic_ns();
+    foreach (k in &keys)
+    {
+        if (Some(v) = BTree::get(&tree, k)) { tree_sum = wrapping_add(tree_sum, *v); }
+    }
+    u64 tree_get = (monotonic_ns() - t0) / 1000000;
+    u64 map_sum = 0;
+    t0 = monotonic_ns();
+    foreach (k in &keys)
+    {
+        if (Some(v) = HashMap::get(&map, *k)) { map_sum = wrapping_add(map_sum, *v); }
+    }
+    u64 map_get = (monotonic_ns() - t0) / 1000000;
+    ok = ok && tree_sum == map_sum;
+
+    // What only the tree can do: everything in the top 1% of the key space, in order.
+    u64 lo = max_value<u64>() / 100 * 99;
+    u64 hi = max_value<u64>();
+    u64 in_range = 0;
+    t0 = monotonic_ns();
+    BTree::range(&tree, &lo, &hi, [in_range](ref<u64, shared> k, ref<u64, shared> v) { in_range += 1; });
+    u64 range_us = (monotonic_ns() - t0) / 1000;
+    u64 by_scan = 0;
+    t0 = monotonic_ns();
+    foreach (k, v in &map)
+    {
+        if (*k >= lo && *k < hi) { by_scan += 1; }
+    }
+    u64 scan_us = (monotonic_ns() - t0) / 1000;
+    ok = ok && in_range == by_scan;
+
+    Shape s = BTree::shape(&tree);
+    ok = ok && s.sound;
+    printf("                         B-tree      HashMap\n");
+    printf("    insert %d   %6d ms    %6d ms\n", n, tree_insert, map_insert);
+    printf("    look up %d  %6d ms    %6d ms\n", n, tree_get, map_get);
+    printf("    keys in the top 1%%  %6d us    %6d us   (%d keys: the tree walks to them, the map must look at everything)\n",
+           range_us, scan_us, in_range);
+    printf("    the tree: %d nodes on %d levels, %d%% full, shape %s\n", s.nodes, s.depth + 1, s.keys * 100 / (s.nodes * FULL),
+           if (s.sound) { "sound" } else { "BROKEN" });
+
+    if (ok)
+    {
+        printf("\n  Every check passed.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A CHECK FAILED.\n");
+        1
+    }
+}

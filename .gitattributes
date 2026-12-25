@@ -1,0 +1,2 @@
+# CobaltC is not known to GitHub Linguist; keep .cb files out of the language stats
+*.cb linguist-detectable=false

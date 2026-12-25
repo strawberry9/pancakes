@@ -1,0 +1,1042 @@
+// compress.cb -- a DEFLATE compressor and decompressor written from the
+// specification (RFC 1951), and a gzip tool built on them.
+//
+// DEFLATE is what zip, gzip and PNG use. Packing has two halves:
+//
+//   - LZ77: find where the text repeats itself and say "the 37 bytes
+//     from 1,204 bytes ago" instead. Hash chains find the candidates;
+//     a match is held back one step in case the next byte starts a
+//     longer one (lazy matching).
+//   - Huffman coding: give the common symbols short bit patterns. Each
+//     block gets codes built for its own contents, and the description
+//     of those codes is itself run-length and Huffman coded.
+//
+// Each block is costed three ways (own codes, the format's fixed codes,
+// or stored untouched) and written the cheapest.
+//
+// Nothing here is checked against itself alone. What this compressor
+// writes, the standard library's inflate must read back; what the
+// standard library's deflate writes, this decompressor must read back;
+// and the files `pack` writes open with the real gunzip.
+//
+//     cobc -o compress compress.cb
+//     ./compress                      the demonstration
+//     ./compress pack FILE FILE.gz    write a gzip file
+//     ./compress unpack FILE.gz FILE  read one (its checksum is verified)
+//     cobc --unittest --run compress.cb
+
+import std;
+
+const usize WINDOW = 32768;
+const usize MIN_MATCH = 3;
+const usize MAX_MATCH = 258;
+const u32 NONE = 0xFFFFFFFF;
+const u32 MATCH = 0x80000000;       // a token with this bit is a match: length - 3 in bits 16..23, distance - 1 below
+const usize BLOCK = 60000;          // tokens to a block
+const u32 END_OF_BLOCK = 256;
+
+// The format's tables: a length or a distance is sent as a symbol that
+// names a range, then some extra bits that say where in the range.
+struct Tables
+{
+    Vec<u16> len_base;
+    Vec<u8> len_extra;
+    Vec<u16> dist_base;
+    Vec<u8> dist_extra;
+    Vec<u8> len_symbol;         // for length - 3
+    Vec<u8> dist_symbol;        // for distance - 1
+    Vec<u8> fixed_lit;
+    Vec<u8> fixed_dist;
+    Vec<usize> order;           // the order in which the code-length code's lengths are sent
+}
+
+fn Tables::new() : Tables
+{
+    Tables t = Tables {
+        .len_base = Vec::from_slice(&[3: u16, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163,
+                                      195, 227, 258]),
+        .len_extra = Vec::from_slice(&[0: u8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]),
+        .dist_base = Vec::from_slice(&[1: u16, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
+                                       3073, 4097, 6145, 8193, 12289, 16385, 24577]),
+        .dist_extra = Vec::from_slice(&[0: u8, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]),
+        .len_symbol = Vec::filled(MAX_MATCH - MIN_MATCH + 1, 0: u8),
+        .dist_symbol = Vec::filled(WINDOW, 0: u8),
+        .fixed_lit = Vec::filled(288, 8: u8),
+        .fixed_dist = Vec::filled(30, 5: u8),
+        .order = Vec::from_slice(&[16: usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]),
+    };
+    foreach (s in 0..29: usize)
+    {
+        foreach (len in widen<usize>(t.len_base[s])..=MAX_MATCH) { t.len_symbol[len - MIN_MATCH] = narrow<u8>(s); }
+    }
+    foreach (s in 0..30: usize)
+    {
+        foreach (dist in widen<usize>(t.dist_base[s])..=WINDOW) { t.dist_symbol[dist - 1] = narrow<u8>(s); }
+    }
+    foreach (s in 144..256: usize) { t.fixed_lit[s] = 9; }
+    foreach (s in 256..280: usize) { t.fixed_lit[s] = 7; }
+    t
+}
+
+// ---------------------------------------------------------------- LZ77
+
+fn hash3(slice<u8, shared> d, usize i) : usize
+{
+    u32 v = (widen<u32>(d[i]) << 16) | (widen<u32>(d[i + 1]) << 8) | widen<u32>(d[i + 2]);
+    widen<usize>(wrapping_mul(v, 2654435761) >> 17)
+}
+
+struct Match
+{
+    usize len;
+    usize dist;
+}
+
+// The longest earlier copy of what starts at `i`, looking at no more
+// than `effort` candidates. `head` has the latest position for each
+// hash, `prev` the one before each position with the same hash.
+fn longest(slice<u8, shared> d, ref<Vec<u32>, shared> head, ref<Vec<u32>, shared> prev, usize i, usize effort) : Match
+{
+    usize n = slice_len(d);
+    Match best = Match { .len = 0, .dist = 0 };
+    if (i + MIN_MATCH > n) { return best; }
+    usize limit = min(MAX_MATCH, n - i);
+    u32 candidate = head[hash3(d, i)];
+    usize tries = effort;
+    while (candidate != NONE && tries > 0)
+    {
+        usize c = widen<usize>(candidate);
+        if (i - c > WINDOW) { break; }
+        // It can only beat the best so far if it agrees at the byte after it.
+        if (d[c + best.len] == d[i + best.len])
+        {
+            usize len = 0;
+            while (len < limit && d[c + len] == d[i + len]) { len += 1; }
+            if (len > best.len)
+            {
+                best = Match { .len = len, .dist = i - c };
+                if (len == limit) { break; }
+            }
+        }
+        candidate = prev[c];
+        tries -= 1;
+    }
+    // A match of three from far away costs more bits than three literals.
+    if (best.len < MIN_MATCH || (best.len == MIN_MATCH && best.dist > 4096)) { best.len = 0; }
+    best
+}
+
+fn remember(slice<u8, shared> d, ref<Vec<u32>, exclusive> head, ref<Vec<u32>, exclusive> prev, usize i)
+{
+    if (i + MIN_MATCH > slice_len(d)) { return; }
+    usize h = hash3(d, i);
+    prev[i] = head[h];
+    head[h] = narrow<u32>(i);
+}
+
+fn match_token(Match m) : u32
+{
+    MATCH | (narrow<u32>(m.len - MIN_MATCH) << 16) | narrow<u32>(m.dist - 1)
+}
+
+// The data as literals and matches.
+fn tokenize(slice<u8, shared> d, usize effort) : Vec<u32>
+{
+    usize n = slice_len(d);
+    assert(n < 0xFFFFFFFF, "this compressor takes less than 4 GB at a time");
+    Vec<u32> tokens = Vec::new();
+    Vec<u32> head = Vec::filled(32768, NONE);
+    Vec<u32> prev = Vec::filled(n, NONE);
+    Match held = Match { .len = 0, .dist = 0 };         // a match found at i - 1, not yet written
+    usize i = 0;
+    while (i < n)
+    {
+        // A long enough match in hand is not worth trying to beat.
+        Match here = if (held.len >= 64) { Match { .len = 0, .dist = 0 } } else { longest(d, &head, &prev, i, if (held.len >= 16) { effort / 4 } else { effort }) };
+        remember(d, &mut head, &mut prev, i);
+        if (held.len > 0)
+        {
+            if (here.len > held.len)
+            {
+                // The later match is longer: the byte before it goes out as itself.
+                Vec::push(&mut tokens, widen<u32>(d[i - 1]));
+                held = here;
+                i += 1;
+            }
+            else
+            {
+                Vec::push(&mut tokens, match_token(held));
+                usize end = i - 1 + held.len;
+                foreach (k in i + 1..end) { remember(d, &mut head, &mut prev, k); }
+                i = end;
+                held.len = 0;
+            }
+        }
+        else if (here.len > 0)
+        {
+            held = here;
+            i += 1;
+        }
+        else
+        {
+            Vec::push(&mut tokens, widen<u32>(d[i]));
+            i += 1;
+        }
+    }
+    if (held.len > 0) { Vec::push(&mut tokens, match_token(held)); }
+    tokens
+}
+
+// ------------------------------------------------------------- Huffman
+
+// Code lengths, none over `limit`, for symbols with these frequencies.
+// Huffman's algorithm; when the tree comes out too deep the frequencies
+// are flattened and it is built again.
+fn code_lengths(ref<Vec<u32>, shared> freq, u32 limit) : Vec<u8>
+{
+    usize n = Vec::len(freq);
+    Vec<u64> f = Vec::new();
+    usize used = 0;
+    foreach (x in freq)
+    {
+        Vec::push(&mut f, widen<u64>(*x));
+        if (*x > 0) { used += 1; }
+    }
+    // The format wants at least two codes, so that every code has a bit to send.
+    usize k = 0;
+    while (used < 2)
+    {
+        if (f[k] == 0)
+        {
+            f[k] = 1;
+            used += 1;
+        }
+        k += 1;
+    }
+    while (true)
+    {
+        // A node is its weight and its number in one integer, lightest first.
+        PriorityQueue<u64> queue = PriorityQueue::new();
+        foreach (s in 0..n)
+        {
+            if (f[s] > 0) { PriorityQueue::push(&mut queue, (f[s] << 12) | narrow<u64>(s)); }
+        }
+        Vec<usize> parent = Vec::filled(2 * n, 0: usize);
+        usize next = n;
+        while (PriorityQueue::len(&queue) > 1)
+        {
+            u64 a = Option::unwrap(PriorityQueue::pop(&mut queue));
+            u64 b = Option::unwrap(PriorityQueue::pop(&mut queue));
+            parent[narrow<usize>(a & 0xFFF)] = next;
+            parent[narrow<usize>(b & 0xFFF)] = next;
+            PriorityQueue::push(&mut queue, (((a >> 12) + (b >> 12)) << 12) | narrow<u64>(next));
+            next += 1;
+        }
+        // A parent is always made after its children, so going down the
+        // numbers from the root meets every parent before its children.
+        Vec<u32> depth = Vec::filled(next, 0: u32);
+        u32 deepest = 0;
+        usize node = next - 1;
+        while (node > 0)
+        {
+            node -= 1;
+            if (node >= n || f[node] > 0)
+            {
+                depth[node] = depth[parent[node]] + 1;
+                deepest = max(deepest, depth[node]);
+            }
+        }
+        if (deepest <= limit)
+        {
+            Vec<u8> lens = Vec::filled(n, 0: u8);
+            foreach (s in 0..n)
+            {
+                if (f[s] > 0) { lens[s] = narrow<u8>(depth[s]); }
+            }
+            return lens;
+        }
+        foreach (s in 0..n)
+        {
+            if (f[s] > 0) { f[s] = (f[s] + 1) / 2; }
+        }
+    }
+    Vec::new()
+}
+
+fn reversed(u32 code, u32 len) : u32
+{
+    u32 r = 0;
+    foreach (k in 0..len) { r |= ((code >> k) & 1) << (len - 1 - k); }
+    r
+}
+
+// The canonical codes for these lengths: shorter codes first, and
+// within a length in symbol order. They are sent top bit first, so they
+// are kept reversed, ready for a writer that sends the low bit first.
+fn canonical(ref<Vec<u8>, shared> lens) : Vec<u16>
+{
+    array<u32, 17> count = [0; 17];
+    foreach (l in lens) { count[widen<usize>(*l)] += 1; }
+    count[0] = 0;
+    array<u32, 17> next = [0; 17];
+    u32 code = 0;
+    foreach (bits in 1..=15: usize)
+    {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    Vec<u16> codes = Vec::filled(Vec::len(lens), 0: u16);
+    foreach (s in 0..Vec::len(lens))
+    {
+        usize len = widen<usize>(lens[s]);
+        if (len > 0)
+        {
+            codes[s] = narrow<u16>(reversed(next[len], narrow<u32>(len)));
+            next[len] += 1;
+        }
+    }
+    codes
+}
+
+// ---------------------------------------------------------- the writer
+
+struct Bits
+{
+    Vec<u8> out;
+    u64 acc;
+    u32 n;
+}
+
+fn Bits::put(ref<Bits, exclusive> b, u32 value, u32 count)
+{
+    b.acc |= widen<u64>(value) << b.n;
+    b.n += count;
+    while (b.n >= 8)
+    {
+        Vec::push(&mut b.out, narrow<u8>(b.acc & 0xFF));
+        b.acc >>= 8;
+        b.n -= 8;
+    }
+}
+
+fn Bits::align(ref<Bits, exclusive> b)
+{
+    if (b.n > 0) { Bits::put(b, 0, 8 - b.n); }
+}
+
+struct Kinds
+{
+    u32 stored;
+    u32 fixed;
+    u32 dynamic;
+}
+
+// What the literals and matches of a block cost in bits under these codes.
+fn body_bits(ref<Tables, shared> t, ref<Vec<u32>, shared> lit_freq, ref<Vec<u32>, shared> dist_freq, ref<Vec<u8>, shared> lit_len,
+             ref<Vec<u8>, shared> dist_len) : u64
+{
+    u64 bits = 0;
+    foreach (s in 0..Vec::len(lit_freq))
+    {
+        u64 each = widen<u64>(lit_len[s]);
+        if (s > 256) { each += widen<u64>(t.len_extra[s - 257]); }
+        bits += widen<u64>(lit_freq[s]) * each;
+    }
+    foreach (s in 0..Vec::len(dist_freq)) { bits += widen<u64>(dist_freq[s]) * widen<u64>(dist_len[s] + t.dist_extra[s]); }
+    bits
+}
+
+fn put_tokens(ref<Bits, exclusive> b, ref<Tables, shared> t, slice<u32, shared> tokens, ref<Vec<u8>, shared> lit_len, ref<Vec<u8>, shared> dist_len)
+{
+    Vec<u16> lit_code = canonical(lit_len);
+    Vec<u16> dist_code = canonical(dist_len);
+    foreach (token in tokens)
+    {
+        if ((*token & MATCH) == 0)
+        {
+            usize s = widen<usize>(*token);
+            Bits::put(b, widen<u32>(lit_code[s]), widen<u32>(lit_len[s]));
+            continue;
+        }
+        usize len = widen<usize>((*token >> 16) & 0xFF);            // length - 3
+        usize ls = widen<usize>(t.len_symbol[len]);
+        Bits::put(b, widen<u32>(lit_code[257 + ls]), widen<u32>(lit_len[257 + ls]));
+        Bits::put(b, narrow<u32>(len + MIN_MATCH) - widen<u32>(t.len_base[ls]), widen<u32>(t.len_extra[ls]));
+        usize dist = widen<usize>(*token & 0xFFFF);                 // distance - 1
+        usize ds = widen<usize>(t.dist_symbol[dist]);
+        Bits::put(b, widen<u32>(dist_code[ds]), widen<u32>(dist_len[ds]));
+        Bits::put(b, narrow<u32>(dist + 1) - widen<u32>(t.dist_base[ds]), widen<u32>(t.dist_extra[ds]));
+    }
+    Bits::put(b, widen<u32>(lit_code[256]), widen<u32>(lit_len[256]));
+}
+
+// One block: `tokens`, which stand for the bytes `raw`.
+fn put_block(ref<Bits, exclusive> b, ref<Tables, shared> t, slice<u8, shared> raw, slice<u32, shared> tokens, bool last, ref<Kinds, exclusive> kinds)
+{
+    Vec<u32> lit_freq = Vec::filled(286, 0: u32);
+    Vec<u32> dist_freq = Vec::filled(30, 0: u32);
+    foreach (token in tokens)
+    {
+        if ((*token & MATCH) == 0) { lit_freq[widen<usize>(*token)] += 1; }
+        else
+        {
+            lit_freq[257 + widen<usize>(t.len_symbol[widen<usize>((*token >> 16) & 0xFF)])] += 1;
+            dist_freq[widen<usize>(t.dist_symbol[widen<usize>(*token & 0xFFFF)])] += 1;
+        }
+    }
+    lit_freq[256] = 1;
+    Vec<u8> lit_len = code_lengths(&lit_freq, 15);
+    Vec<u8> dist_len = code_lengths(&dist_freq, 15);
+
+    // The two sets of lengths are sent as one list, with runs squeezed:
+    // 16 repeats the last length 3 to 6 times, 17 and 18 are runs of zeros.
+    usize lits = 286;
+    while (lits > 257 && lit_len[lits - 1] == 0) { lits -= 1; }
+    usize dists = 30;
+    while (dists > 1 && dist_len[dists - 1] == 0) { dists -= 1; }
+    Vec<u8> all = Vec::new();
+    Vec::extend_from(&mut all, &lit_len[0..lits]);
+    Vec::extend_from(&mut all, &dist_len[0..dists]);
+    Vec<u32> runs = Vec::new();                 // symbol, with the extra bits' value above bit 8
+    Vec<u32> run_freq = Vec::filled(19, 0: u32);
+    usize i = 0;
+    while (i < Vec::len(&all))
+    {
+        u32 v = widen<u32>(all[i]);
+        usize run = 1;
+        while (i + run < Vec::len(&all) && all[i + run] == all[i]) { run += 1; }
+        i += run;
+        if (v != 0)
+        {
+            Vec::push(&mut runs, v);
+            run -= 1;
+        }
+        while (run >= 3)
+        {
+            usize take = if (v != 0) { min(run, 6) } else { min(run, 138) };
+            u32 symbol = if (v != 0) { 16 } else if (take <= 10) { 17 } else { 18 };
+            u32 extra = narrow<u32>(take) - (if (symbol == 18) { 11 } else { 3 });
+            Vec::push(&mut runs, symbol | (extra << 8));
+            run -= take;
+        }
+        foreach (r in 0..run) { Vec::push(&mut runs, v); }
+    }
+    foreach (r in &runs) { run_freq[widen<usize>(*r & 0xFF)] += 1; }
+    Vec<u8> run_len = code_lengths(&run_freq, 7);
+    usize sent = 19;
+    while (sent > 4 && run_len[t.order[sent - 1]] == 0) { sent -= 1; }
+
+    u64 dynamic_bits = 3 + 14 + 3 * narrow<u64>(sent) + body_bits(t, &lit_freq, &dist_freq, &lit_len, &dist_len);
+    foreach (r in &runs)
+    {
+        u32 symbol = *r & 0xFF;
+        dynamic_bits += widen<u64>(run_len[widen<usize>(symbol)]) + (if (symbol == 16) { 2 } else if (symbol == 17) { 3 } else if (symbol == 18) { 7 } else { 0 });
+    }
+    u64 fixed_bits = 3 + body_bits(t, &lit_freq, &dist_freq, &t.fixed_lit, &t.fixed_dist);
+    usize size = slice_len(raw);
+    // A stored block's length is 16 bits: a longer block cannot be one.
+    u64 stored_bits = if (size > 65535) { max_value<u64>() } else { 8 * narrow<u64>(size + 5) + 7 };
+
+    Bits::put(b, if (last) { 1 } else { 0 }, 1);
+    if (stored_bits < dynamic_bits && stored_bits < fixed_bits)
+    {
+        // Left as it is, with its length written twice (the second time inverted).
+        kinds.stored += 1;
+        Bits::put(b, 0, 2);
+        Bits::align(b);
+        Bits::put(b, narrow<u32>(size), 16);
+        Bits::put(b, narrow<u32>(size) ^ 0xFFFF, 16);
+        Vec::extend_from(&mut b.out, raw);
+    }
+    else if (fixed_bits <= dynamic_bits)
+    {
+        kinds.fixed += 1;
+        Bits::put(b, 1, 2);
+        put_tokens(b, t, tokens, &t.fixed_lit, &t.fixed_dist);
+    }
+    else
+    {
+        kinds.dynamic += 1;
+        Bits::put(b, 2, 2);
+        Bits::put(b, narrow<u32>(lits - 257), 5);
+        Bits::put(b, narrow<u32>(dists - 1), 5);
+        Bits::put(b, narrow<u32>(sent - 4), 4);
+        foreach (k in 0..sent) { Bits::put(b, widen<u32>(run_len[t.order[k]]), 3); }
+        Vec<u16> run_code = canonical(&run_len);
+        foreach (r in &runs)
+        {
+            usize symbol = widen<usize>(*r & 0xFF);
+            Bits::put(b, widen<u32>(run_code[symbol]), widen<u32>(run_len[symbol]));
+            if (symbol >= 16) { Bits::put(b, *r >> 8, if (symbol == 16) { 2 } else if (symbol == 17) { 3 } else { 7 }); }
+        }
+        put_tokens(b, t, tokens, &lit_len, &dist_len);
+    }
+}
+
+// How many bytes a token stands for.
+fn span(u32 token) : usize
+{
+    if ((token & MATCH) == 0) { 1 } else { widen<usize>((token >> 16) & 0xFF) + MIN_MATCH }
+}
+
+// `data` as a raw DEFLATE stream. `effort` is how many earlier places
+// are tried for each match.
+fn pack(slice<u8, shared> data, usize effort, ref<Kinds, exclusive> kinds) : Vec<u8>
+{
+    Tables t = Tables::new();
+    Vec<u32> tokens = tokenize(data, effort);
+    Bits b = Bits { .out = Vec::new(), .acc = 0, .n = 0 };
+    usize from = 0;
+    usize byte = 0;
+    while (true)
+    {
+        usize to = min(from + BLOCK, Vec::len(&tokens));
+        usize bytes = 0;
+        foreach (k in from..to) { bytes += span(tokens[k]); }
+        put_block(&mut b, &t, &data[byte..byte + bytes], &tokens[from..to], to == Vec::len(&tokens), kinds);
+        from = to;
+        byte += bytes;
+        if (from == Vec::len(&tokens)) { break; }
+    }
+    Bits::align(&mut b);
+    Bits { out, acc, n } = b;
+    out
+}
+
+// -------------------------------------------------------- the reader
+
+fn take(slice<u8, shared> d, ref<usize, exclusive> at, u32 count) : Result<u32, String>
+{
+    u32 v = 0;
+    foreach (k in 0..count)
+    {
+        usize byte = *at >> 3;
+        if (byte >= slice_len(d)) { return Err(sprintf("the data stops in the middle")); }
+        v |= ((widen<u32>(d[byte]) >> narrow<u32>(*at & 7)) & 1) << k;
+        *at += 1;
+    }
+    Ok(v)
+}
+
+// A Huffman code for reading: how many codes there are of each length,
+// and the symbols in the order of their codes.
+struct Code
+{
+    Vec<u16> count;
+    Vec<u16> symbol;
+}
+
+fn Code::new(slice<u8, shared> lens) : Result<Code, String>
+{
+    Code c = Code { .count = Vec::filled(16, 0: u16), .symbol = Vec::filled(slice_len(lens), 0: u16) };
+    foreach (l in lens) { c.count[widen<usize>(*l)] += 1; }
+    i32 left = 1;
+    foreach (len in 1..16: usize)
+    {
+        left = left * 2 - widen<i32>(c.count[len]);
+        if (left < 0) { return Err(sprintf("more codes than a code can have")); }
+    }
+    array<u16, 16> start = [0; 16];
+    foreach (len in 1..15: usize) { start[len + 1] = start[len] + c.count[len]; }
+    foreach (s in 0..slice_len(lens))
+    {
+        usize len = widen<usize>(lens[s]);
+        if (len != 0)
+        {
+            c.symbol[widen<usize>(start[len])] = narrow<u16>(s);
+            start[len] += 1;
+        }
+    }
+    Ok(c)
+}
+
+// Reads one symbol: bit by bit, until the bits so far are a code of
+// their length. With canonical codes that is a subtraction to test.
+fn Code::read(ref<Code, shared> c, slice<u8, shared> d, ref<usize, exclusive> at) : Result<usize, String>
+{
+    i32 code = 0;
+    i32 first = 0;
+    i32 index = 0;
+    foreach (len in 1..16: usize)
+    {
+        code |= narrow<i32>(take(d, at, 1)?);
+        i32 count = widen<i32>(c.count[len]);
+        if (code - count < first) { return Ok(widen<usize>(c.symbol[narrow<usize>(index + code - first)])); }
+        index += count;
+        first = (first + count) * 2;
+        code *= 2;
+    }
+    Err(sprintf("a bit pattern that is no symbol's code"))
+}
+
+// The bytes a raw DEFLATE stream stands for, at most `most` of them.
+fn unpack(slice<u8, shared> d, usize most) : Result<Vec<u8>, String>
+{
+    Tables t = Tables::new();
+    Vec<u8> out = Vec::new();
+    usize at = 0;
+    while (true)
+    {
+        bool last = take(d, &mut at, 1)? == 1;
+        u32 kind = take(d, &mut at, 2)?;
+        if (kind == 0)
+        {
+            at = (at + 7) / 8 * 8;
+            u32 size = take(d, &mut at, 16)?;
+            if (take(d, &mut at, 16)? != (size ^ 0xFFFF)) { return Err(sprintf("a stored block's two lengths disagree")); }
+            usize from = at / 8;
+            usize to = from + widen<usize>(size);
+            if (to > slice_len(d)) { return Err(sprintf("the data stops in the middle")); }
+            if (Vec::len(&out) + widen<usize>(size) > most) { return Err(sprintf("more than %d bytes", most)); }
+            Vec::extend_from(&mut out, &d[from..to]);
+            at = to * 8;
+        }
+        else if (kind == 3) { return Err(sprintf("a block of a kind that does not exist")); }
+        else
+        {
+            Vec<u8> lens = Vec::new();
+            usize lits = 288;
+            if (kind == 1)
+            {
+                Vec::extend_from(&mut lens, &t.fixed_lit);
+                Vec::extend_from(&mut lens, &t.fixed_dist);
+            }
+            else
+            {
+                lits = widen<usize>(take(d, &mut at, 5)?) + 257;
+                usize dists = widen<usize>(take(d, &mut at, 5)?) + 1;
+                usize sent = widen<usize>(take(d, &mut at, 4)?) + 4;
+                if (lits > 286 || dists > 30) { return Err(sprintf("more symbols than the format has")); }
+                Vec<u8> run_len = Vec::filled(19, 0: u8);
+                foreach (k in 0..sent) { run_len[t.order[k]] = narrow<u8>(take(d, &mut at, 3)?); }
+                Code run_code = Code::new(&run_len)?;
+                while (Vec::len(&lens) < lits + dists)
+                {
+                    usize symbol = Code::read(&run_code, d, &mut at)?;
+                    if (symbol < 16)
+                    {
+                        Vec::push(&mut lens, narrow<u8>(symbol));
+                        continue;
+                    }
+                    u8 what = 0;
+                    usize times = 0;
+                    if (symbol == 16)
+                    {
+                        if (Vec::len(&lens) == 0) { return Err(sprintf("a repeat with nothing to repeat")); }
+                        what = lens[Vec::len(&lens) - 1];
+                        times = 3 + widen<usize>(take(d, &mut at, 2)?);
+                    }
+                    else if (symbol == 17) { times = 3 + widen<usize>(take(d, &mut at, 3)?); }
+                    else { times = 11 + widen<usize>(take(d, &mut at, 7)?); }
+                    if (Vec::len(&lens) + times > lits + dists) { return Err(sprintf("a run of lengths past the end")); }
+                    foreach (k in 0..times) { Vec::push(&mut lens, what); }
+                }
+                if (lens[256] == 0) { return Err(sprintf("a block with no way to end")); }
+            }
+            Code lit_code = Code::new(&lens[0..lits])?;
+            Code dist_code = Code::new(&lens[lits..$])?;
+            while (true)
+            {
+                usize symbol = Code::read(&lit_code, d, &mut at)?;
+                if (symbol == 256) { break; }
+                if (symbol < 256)
+                {
+                    if (Vec::len(&out) >= most) { return Err(sprintf("more than %d bytes", most)); }
+                    Vec::push(&mut out, narrow<u8>(symbol));
+                    continue;
+                }
+                if (symbol > 285) { return Err(sprintf("a length symbol that does not exist")); }
+                usize ls = symbol - 257;
+                usize len = widen<usize>(t.len_base[ls]) + widen<usize>(take(d, &mut at, widen<u32>(t.len_extra[ls]))?);
+                usize ds = Code::read(&dist_code, d, &mut at)?;
+                if (ds > 29) { return Err(sprintf("a distance symbol that does not exist")); }
+                usize dist = widen<usize>(t.dist_base[ds]) + widen<usize>(take(d, &mut at, widen<u32>(t.dist_extra[ds]))?);
+                if (dist > Vec::len(&out)) { return Err(sprintf("a copy from before the beginning")); }
+                if (Vec::len(&out) + len > most) { return Err(sprintf("more than %d bytes", most)); }
+                // Byte by byte, because a copy may overlap what it writes:
+                // "the last byte, 200 times" is distance 1, length 200.
+                usize from = Vec::len(&out) - dist;
+                foreach (k in 0..len)
+                {
+                    u8 byte = out[from + k];
+                    Vec::push(&mut out, byte);
+                }
+            }
+        }
+        if (last) { break; }
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------- gzip
+
+fn put_u32(ref<Vec<u8>, exclusive> v, u32 x)
+{
+    foreach (k in 0..4: u32) { Vec::push(v, narrow<u8>((x >> (8 * k)) & 0xFF)); }
+}
+
+fn get_u32(slice<u8, shared> d, usize at) : u32
+{
+    widen<u32>(d[at]) | (widen<u32>(d[at + 1]) << 8) | (widen<u32>(d[at + 2]) << 16) | (widen<u32>(d[at + 3]) << 24)
+}
+
+// A gzip file (RFC 1952): ten bytes of header, the DEFLATE stream, the
+// CRC-32 of the original and its length.
+fn gzip(slice<u8, shared> data) : Vec<u8>
+{
+    Kinds kinds = Kinds { .stored = 0, .fixed = 0, .dynamic = 0 };
+    Vec<u8> file = Vec::from_slice(&[0x1f: u8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
+    Vec<u8> body = pack(data, 128, &mut kinds);
+    Vec::append(&mut file, body);
+    put_u32(&mut file, crc32(data));
+    put_u32(&mut file, narrow<u32>(slice_len(data) & 0xFFFFFFFF));
+    file
+}
+
+fn gunzip(slice<u8, shared> f, usize most) : Result<Vec<u8>, String>
+{
+    usize n = slice_len(f);
+    if (n < 18 || f[0] != 0x1f || f[1] != 0x8b) { return Err(sprintf("this is not a gzip file")); }
+    if (f[2] != 8) { return Err(sprintf("a compression method other than DEFLATE")); }
+    u8 flags = f[3];
+    usize at = 10;
+    if ((flags & 4) != 0)
+    {
+        if (at + 2 > n) { return Err(sprintf("the header stops in the middle")); }
+        at += 2 + widen<usize>(f[at]) + widen<usize>(f[at + 1]) * 256;
+    }
+    // A file name and a comment, each ended by a zero byte.
+    foreach (flag in [8: u8, 16])
+    {
+        if ((flags & flag) != 0)
+        {
+            while (at < n && f[at] != 0) { at += 1; }
+            at += 1;
+        }
+    }
+    if ((flags & 2) != 0) { at += 2; }
+    if (at + 8 > n) { return Err(sprintf("the header stops in the middle")); }
+    Vec<u8> out = unpack(&f[at..n - 8], most)?;
+    if (crc32(&out) != get_u32(f, n - 8)) { return Err(sprintf("the checksum does not match: the file is damaged")); }
+    if (narrow<u32>(Vec::len(&out) & 0xFFFFFFFF) != get_u32(f, n - 4)) { return Err(sprintf("the length does not match: the file is damaged")); }
+    Ok(out)
+}
+
+// ------------------------------------------------- the demonstration
+
+struct Sample
+{
+    str name;
+    Vec<u8> data;
+}
+
+fn prose(ref<Rng, exclusive> rng, usize size) : Vec<u8>
+{
+    array<str, 96> words = ["the", "of", "and", "a", "to", "in", "is", "that", "it", "was", "for", "on", "with", "as", "be", "at", "by", "this",
+                            "had", "not", "but", "from", "or", "have", "an", "they", "which", "one", "were", "her", "all", "she", "there",
+                            "would", "their", "we", "him", "been", "has", "when", "who", "will", "more", "no", "if", "out", "so", "said", "what",
+                            "up", "its", "about", "into", "than", "them", "can", "only", "other", "new", "some", "could", "time", "these",
+                            "two", "may", "then", "do", "first", "any", "my", "now", "such", "like", "our", "over", "man", "me", "even", "most",
+                            "made", "after", "also", "did", "many", "before", "must", "through", "years", "where", "much", "your", "way",
+                            "well", "down", "should", "because"];
+    String s = String::new();
+    while (StringView::len(&s) < size)
+    {
+        usize length = 4 + narrow<usize>(Rng::below(rng, 12));
+        foreach (k in 0..length)
+        {
+            // Squaring a uniform number favours the front of the list, as
+            // real text favours its commonest words.
+            f64 u = Rng::unit_f64(rng);
+            str w = words[min(95, to_int<usize>(u * u * 96.0))];
+            if (k == 0)
+            {
+                String::push_ascii(&mut s, ascii_to_upper(str_byte(w, 0)));
+                String::append(&mut s, &w[1..$]);
+            }
+            else { String::appendf(&mut s, " %s", w); }
+        }
+        String::append(&mut s, if (Rng::below(rng, 6) == 0) { ".\n" } else { ". " });
+    }
+    Vec::from_slice(&StringView::as_bytes(&s)[0..size])
+}
+
+fn log_lines(ref<Rng, exclusive> rng, usize size) : Vec<u8>
+{
+    array<str, 5> what = ["request served", "cache miss", "connection opened", "connection closed", "retrying upstream"];
+    String s = String::new();
+    u64 ms = 34013589;
+    while (StringView::len(&s) < size)
+    {
+        ms += Rng::below(rng, 900);
+        String::appendf(&mut s, "2026-03-14 %02d:%02d:%02d.%03d %s worker-%d %s id=%d in %d ms\n", ms / 3600000 % 24, ms / 60000 % 60,
+                        ms / 1000 % 60, ms % 1000, if (Rng::below(rng, 12) == 0) { "WARN " } else { "INFO " }, Rng::below(rng, 8),
+                        what[narrow<usize>(Rng::below(rng, 5))], 48000 + Rng::below(rng, 5000), Rng::below(rng, 250));
+    }
+    Vec::from_slice(&StringView::as_bytes(&s)[0..size])
+}
+
+fn letters(ref<Rng, exclusive> rng, usize size, str alphabet) : Vec<u8>
+{
+    Vec<u8> v = Vec::new();
+    foreach (k in 0..size) { Vec::push(&mut v, str_byte(alphabet, narrow<usize>(Rng::below(rng, narrow<u64>(str_len(alphabet)))))); }
+    v
+}
+
+fn random_bytes(ref<Rng, exclusive> rng, usize size) : Vec<u8>
+{
+    Vec<u8> v = Vec::new();
+    foreach (k in 0..size) { Vec::push(&mut v, narrow<u8>(Rng::below(rng, 256))); }
+    v
+}
+
+// Counters as 32-bit binary numbers: structure, but not text.
+fn counters(usize size) : Vec<u8>
+{
+    Vec<u8> v = Vec::new();
+    u32 x = 1000;
+    while (Vec::len(&v) < size)
+    {
+        put_u32(&mut v, x);
+        x += 3;
+    }
+    v
+}
+
+// Checks one input all three ways and prints its line.
+fn trial(ref<Sample, shared> s) : bool
+{
+    usize size = Vec::len(&s.data);
+    Kinds kinds = Kinds { .stored = 0, .fixed = 0, .dynamic = 0 };
+    u64 t0 = monotonic_ns();
+    Vec<u8> mine = pack(&s.data, 128, &mut kinds);
+    u64 pack_ns = max(1, monotonic_ns() - t0);
+    Vec<u8> theirs = deflate(&s.data);
+
+    // Theirs reads mine.
+    bool a = match (inflate(&mine, size))
+    {
+        Ok(back) : slice_eq(&back, &s.data),
+        Err(e)   : false,
+    };
+    // Mine reads mine.
+    t0 = monotonic_ns();
+    Result<Vec<u8>, String> again = unpack(&mine, size);
+    u64 unpack_ns = max(1, monotonic_ns() - t0);
+    bool b = match (&again)
+    {
+        Ok(back) : slice_eq(back, &s.data),
+        Err(e)   : false,
+    };
+    // Mine reads theirs.
+    bool c = match (unpack(&theirs, size))
+    {
+        Ok(back) : slice_eq(&back, &s.data),
+        Err(e)   : false,
+    };
+    printf("    %-26s %8d  %8d  %8d  ", s.name, size, Vec::len(&mine), Vec::len(&theirs));
+    if (size > 0) { printf("%5.1f%%  ", to_float<f64>(Vec::len(&mine)) * 100.0 / to_float<f64>(size)); } else { printf("     -  "); }
+    if (size >= 100000)
+    {
+        printf("%5.0f  %5.0f  ", to_float<f64>(size) * 1000.0 / to_float<f64>(pack_ns), to_float<f64>(size) * 1000.0 / to_float<f64>(unpack_ns));
+    }
+    else { printf("    -      -  "); }
+    printf("%d/%d/%d  ", kinds.dynamic, kinds.fixed, kinds.stored);
+    foreach (ok in [a, b, c]) { printf("%s", if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" }); }
+    printf("\n");
+    a && b && c
+}
+
+// Small inputs of every awkward shape: tiny alphabets, long runs, copies
+// of earlier pieces, and lengths around the limits.
+fn awkward(ref<Rng, exclusive> rng) : Vec<u8>
+{
+    usize size = narrow<usize>(Rng::below(rng, if (Rng::below(rng, 4) == 0) { 12 } else { 6000 }));
+    u64 alphabet = if (Rng::below(rng, 3) == 0) { 256 } else { 1 + Rng::below(rng, 6) };
+    Vec<u8> v = Vec::new();
+    while (Vec::len(&v) < size)
+    {
+        u64 kind = Rng::below(rng, 4);
+        usize run = 1 + narrow<usize>(Rng::below(rng, 600));
+        if (kind == 0 && Vec::len(&v) > 0)
+        {
+            // Copy from somewhere earlier, possibly overlapping the end.
+            usize from = narrow<usize>(Rng::below(rng, narrow<u64>(Vec::len(&v))));
+            foreach (k in 0..run)
+            {
+                u8 byte = v[from + k];
+                Vec::push(&mut v, byte);
+            }
+        }
+        else if (kind == 1)
+        {
+            u8 byte = narrow<u8>(Rng::below(rng, alphabet));
+            foreach (k in 0..run) { Vec::push(&mut v, byte); }
+        }
+        else
+        {
+            foreach (k in 0..run / 8 + 1) { Vec::push(&mut v, narrow<u8>(Rng::below(rng, alphabet))); }
+        }
+    }
+    Vec::truncate(&mut v, size);
+    v
+}
+
+fn round_trips(ref<Vec<u8>, shared> data) : bool
+{
+    Kinds kinds = Kinds { .stored = 0, .fixed = 0, .dynamic = 0 };
+    usize size = Vec::len(data);
+    Vec<u8> mine = pack(data, 1 + size % 40, &mut kinds);
+    bool a = match (inflate(&mine, size))
+    {
+        Ok(back) : slice_eq(&back, data),
+        Err(e)   : false,
+    };
+    bool b = match (unpack(&mine, size))
+    {
+        Ok(back) : slice_eq(&back, data),
+        Err(e)   : false,
+    };
+    bool c = match (unpack(&deflate(data), size))
+    {
+        Ok(back) : slice_eq(&back, data),
+        Err(e)   : false,
+    };
+    a && b && c
+}
+
+unittest "what pack writes, the standard inflate and unpack both read"
+{
+    Rng rng = Rng::new(5);
+    foreach (round in 0..150: u32) { assert(round_trips(&awkward(&mut rng))); }
+}
+
+unittest "the empty input and a single byte survive"
+{
+    Vec<u8> nothing = Vec::new();
+    assert(round_trips(&nothing));
+    assert(round_trips(&Vec::from_slice(&[b'x'])));
+}
+
+unittest "a damaged gzip file is refused"
+{
+    Rng rng = Rng::new(6);
+    Vec<u8> data = prose(&mut rng, 3000);
+    Vec<u8> file = gzip(&data);
+    assert(Result::is_ok(&gunzip(&file, 3000)));
+    file[Vec::len(&file) / 2] ^= 0x10;
+    assert(Result::is_err(&gunzip(&file, 3000)));
+}
+
+fn demonstration() : bool
+{
+    Rng rng = Rng::new(2026);
+    Vec<Sample> samples = Vec::new();
+    Vec::push(&mut samples, Sample { .name = "prose", .data = prose(&mut rng, 1000000) });
+    Vec::push(&mut samples, Sample { .name = "a server's log", .data = log_lines(&mut rng, 1000000) });
+    Vec::push(&mut samples, Sample { .name = "DNA: four letters", .data = letters(&mut rng, 500000, "ACGT") });
+    Vec::push(&mut samples, Sample { .name = "32-bit counters", .data = counters(400000) });
+    Vec::push(&mut samples, Sample { .name = "one byte, a million times", .data = Vec::filled(1000000, 0: u8) });
+    Vec::push(&mut samples, Sample { .name = "random bytes", .data = random_bytes(&mut rng, 300000) });
+    Vec::push(&mut samples, Sample { .name = "\"hello hello hello\"", .data = Vec::from_slice(StringView::as_bytes("hello hello hello")) });
+    Vec::push(&mut samples, Sample { .name = "a single byte", .data = Vec::from_slice(&[b'x']) });
+    Vec::push(&mut samples, Sample { .name = "nothing at all", .data = Vec::new() });
+
+    printf("  Each input packed here and by the standard library's deflate. The three checks are:\n");
+    printf("  the library reads what this wrote; this reads what it wrote; this reads what the library wrote.\n\n");
+    printf("    \u{1b}[1minput                         bytes    packed  library   ratio   MB/s: in, out  blocks  checks\u{1b}[0m\n");
+    bool ok = true;
+    foreach (s in &samples) { ok = trial(s) && ok; }
+    printf("    (blocks: with their own codes / the fixed codes / stored as they are)\n");
+
+    usize rounds = 400;
+    usize good = 0;
+    foreach (round in 0..rounds)
+    {
+        if (round_trips(&awkward(&mut rng))) { good += 1; }
+    }
+    printf("\n  %d small awkward inputs (tiny alphabets, long runs, overlapping copies), each all three ways: %d correct.\n", rounds, good);
+    ok = ok && good == rounds;
+
+    // Damage: a decompressor must refuse nonsense, not crash on it, and
+    // the gzip checksum must catch whatever still decodes.
+    Vec<u8> original = prose(&mut rng, 4000);
+    Vec<u8> file = gzip(&original);
+    usize refused = 0;
+    usize intact = 0;
+    usize fooled = 0;
+    foreach (round in 0..3000: u32)
+    {
+        Vec<u8> bad = Vec::clone(&file);
+        if (round % 5 == 0) { Vec::truncate(&mut bad, narrow<usize>(Rng::below(&mut rng, narrow<u64>(Vec::len(&file))))); }
+        else
+        {
+            foreach (k in 0..1 + Rng::below(&mut rng, 3))
+            {
+                usize where = narrow<usize>(Rng::below(&mut rng, narrow<u64>(Vec::len(&bad))));
+                bad[where] ^= narrow<u8>(1 << narrow<u32>(Rng::below(&mut rng, 8)));
+            }
+        }
+        match (gunzip(&bad, 100000))
+        {
+            Ok(back) : {
+                if (slice_eq(&back, &original)) { intact += 1; } else { fooled += 1; }
+            },
+            Err(e) : { refused += 1; },
+        }
+    }
+    printf("  3000 damaged gzip files (bits flipped, ends cut off): %d refused, %d still gave the original\n", refused, intact);
+    printf("  (the damage fell in a header field nothing depends on), %d gave something else.\n", fooled);
+    ok && fooled == 0 && refused > 2500
+}
+
+fn main() : u8
+{
+    if (arg_count() == 0)
+    {
+        printf("DEFLATE from the specification: LZ77 with lazy matching, Huffman codes built per block.\n\n");
+        if (demonstration())
+        {
+            printf("\n  Every check passed.\n");
+            return 0;
+        }
+        printf("\n  A CHECK FAILED.\n");
+        return 1;
+    }
+    String mode = Result::unwrap_or(arg(0), String::new());
+    if (arg_count() != 3 || (mode != "pack" && mode != "unpack"))
+    {
+        eprintf("usage: compress pack FILE FILE.gz | compress unpack FILE.gz FILE\n");
+        return 2;
+    }
+    String from = Result::unwrap_or(arg(1), String::new());
+    String to = Result::unwrap_or(arg(2), String::new());
+    Vec<u8> input = match (read_bytes(&from))
+    {
+        Ok(bytes) : bytes,
+        Err(e) : {
+            eprintf("compress: %s cannot be read\n", &from);
+            return 1;
+        },
+    };
+    Vec<u8> output = Vec::new();
+    if (mode == "pack") { output = gzip(&input); }
+    else
+    {
+        match (gunzip(&input, 0x7FFFFFFF))
+        {
+            Ok(bytes) : { output = bytes; },
+            Err(e) : {
+                eprintf("compress: %s: %s\n", &from, &e);
+                return 1;
+            },
+        }
+    }
+    if (Err(e) = write_bytes(&to, &output))
+    {
+        eprintf("compress: %s cannot be written\n", &to);
+        return 1;
+    }
+    printf("%s: %d bytes -> %s: %d bytes\n", &from, Vec::len(&input), &to, Vec::len(&output));
+    0
+}

@@ -1,0 +1,804 @@
+// suffix.cb -- suffix arrays in linear time, the Burrows-Wheeler transform, and searching with it.
+//
+// The suffix array of a text is the list of its suffixes in dictionary
+// order, each given by where it starts. With it, every question about
+// substrings becomes a question about a sorted list. Sorting the
+// suffixes by comparing them takes far too long when the text repeats
+// itself; SA-IS (Nong, Zhang and Chan, 2009) builds the array in time
+// proportional to the text, whatever the text.
+//
+// SA-IS in one paragraph. Call a suffix S-type if it is smaller than
+// the suffix one place to its right, L-type if larger. An S-type
+// position whose left neighbour is L-type is a "valley" (LMS). If the
+// valleys' suffixes are in order, one left-to-right pass puts every
+// L-type suffix in order after them, and one right-to-left pass every
+// S-type: "induced sorting". To order the valleys, run the same two
+// passes on them unsorted, which sorts the pieces between valleys;
+// name each distinct piece by its rank; the names, in text order, are a
+// string at most half as long, whose suffix array (found by recursion)
+// is the order of the valleys.
+//
+// On top of the array:
+//   - the longest repeated substring and the number of distinct
+//     substrings, from the common prefixes of neighbours (Kasai's
+//     algorithm, also linear);
+//   - the Burrows-Wheeler transform (1994): the character before each
+//     suffix, in suffix order; it is the text rearranged so that it
+//     compresses well, and the text can be recovered from it alone;
+//   - Ferragina and Manzini's backward search (2000), which counts the
+//     occurrences of a pattern in time proportional to the pattern and
+//     independent of the text.
+//
+//     cobc -o suffix suffix.cb
+//     ./suffix                         the demonstration
+//     ./suffix FILE [PATTERN ...]      index a file; count and locate patterns
+//     cobc --unittest --run suffix.cb
+
+import std;
+
+const u32 EMPTY = 0xFFFFFFFF;
+
+// ------------------------------------------------------------------ SA-IS
+
+fn is_valley(slice<bool, shared> is_s, usize p) : bool
+{
+    p > 0 && is_s[p] && !is_s[p - 1]
+}
+
+// Induced sorting. Given the valleys in `order`, fills `sa` so that, if
+// `order` is sorted, all suffixes are; and if it is not, at least the
+// pieces between valleys are. `s` ends with a unique smallest symbol.
+fn induce(slice<u32, shared> s, usize k, slice<bool, shared> is_s, slice<u32, shared> order, ref<Vec<u32>, exclusive> sa)
+{
+    usize n = slice_len(s);
+    // The suffixes starting with symbol c fill sa[start[c] .. start[c + 1]].
+    Vec<u32> start = Vec::filled(k + 1, 0: u32);
+    foreach (c in s) { start[widen<usize>(*c) + 1] += 1; }
+    foreach (c in 0..k) { start[c + 1] += start[c]; }
+    foreach (i in 0..n) { sa[i] = EMPTY; }
+    // Valleys go to the ends of their buckets, in the order given.
+    Vec<u32> tail = Vec::from_slice(&start[1..k + 1]);
+    usize i = slice_len(order);
+    while (i > 0)
+    {
+        i -= 1;
+        usize c = widen<usize>(s[widen<usize>(order[i])]);
+        tail[c] -= 1;
+        sa[widen<usize>(tail[c])] = order[i];
+    }
+    // Left to right: each suffix in place puts the L-type suffix that
+    // starts one character before it at the front of its bucket.
+    Vec<u32> head = Vec::from_slice(&start[0..k]);
+    foreach (at in 0..n)
+    {
+        u32 j = sa[at];
+        if (j == EMPTY || j == 0 || is_s[widen<usize>(j) - 1]) { continue; }
+        usize c = widen<usize>(s[widen<usize>(j) - 1]);
+        sa[widen<usize>(head[c])] = j - 1;
+        head[c] += 1;
+    }
+    // Right to left: the same for S-type suffixes, at the backs of the buckets.
+    tail = Vec::from_slice(&start[1..k + 1]);
+    usize at = n;
+    while (at > 0)
+    {
+        at -= 1;
+        u32 j = sa[at];
+        if (j == EMPTY || j == 0 || !is_s[widen<usize>(j) - 1]) { continue; }
+        usize c = widen<usize>(s[widen<usize>(j) - 1]);
+        tail[c] -= 1;
+        sa[widen<usize>(tail[c])] = j - 1;
+    }
+}
+
+// Whether the pieces starting at valleys a and b (each running to the
+// next valley, inclusive) are the same, symbol for symbol and type for type.
+fn same_piece(slice<u32, shared> s, slice<bool, shared> is_s, usize a, usize b) : bool
+{
+    usize d = 0;
+    while (true)
+    {
+        if (s[a + d] != s[b + d] || is_s[a + d] != is_s[b + d]) { return false; }
+        if (d > 0)
+        {
+            bool end_a = is_valley(is_s, a + d);
+            bool end_b = is_valley(is_s, b + d);
+            if (end_a && end_b) { return true; }
+            if (end_a != end_b) { return false; }
+        }
+        d += 1;
+    }
+    false
+}
+
+// The suffix array of `s`, whose symbols are below `k` and whose last
+// symbol is smaller than every other and appears nowhere else.
+fn sais(slice<u32, shared> s, usize k) : Vec<u32>
+{
+    usize n = slice_len(s);
+    if (n == 1) { return Vec::from_slice(&[0: u32]); }
+    Vec<bool> is_s = Vec::filled(n, false);
+    is_s[n - 1] = true;
+    usize i = n - 1;
+    while (i > 0)
+    {
+        i -= 1;
+        is_s[i] = s[i] < s[i + 1] || (s[i] == s[i + 1] && is_s[i + 1]);
+    }
+    Vec<u32> valleys = Vec::new();
+    foreach (p in 1..n)
+    {
+        if (is_valley(&is_s, p)) { Vec::push(&mut valleys, narrow<u32>(p)); }
+    }
+    Vec<u32> sa = Vec::filled(n, EMPTY);
+    induce(s, k, &is_s, &valleys, &mut sa);
+    // The pieces are now in order: name them.
+    Vec<u32> name = Vec::filled(n, EMPTY);
+    u32 names = 0;
+    usize previous = n;
+    foreach (at in 0..n)
+    {
+        usize p = widen<usize>(sa[at]);
+        if (!is_valley(&is_s, p)) { continue; }
+        if (previous != n && !same_piece(s, &is_s, previous, p)) { names += 1; }
+        name[p] = names;
+        previous = p;
+    }
+    names += 1;
+    Vec<u32> reduced = Vec::new();
+    foreach (p in &valleys) { Vec::push(&mut reduced, name[widen<usize>(*p)]); }
+    // The order of the valleys: read off when every piece is different,
+    // otherwise the suffix array of the names.
+    Vec<u32> order = Vec::filled(Vec::len(&valleys), 0: u32);
+    if (widen<usize>(names) == Vec::len(&valleys))
+    {
+        foreach (j, r in &reduced) { order[widen<usize>(*r)] = narrow<u32>(j); }
+    }
+    else { order = sais(&reduced, widen<usize>(names)); }
+    foreach (j in 0..Vec::len(&order)) { order[j] = valleys[widen<usize>(order[j])]; }
+    induce(s, k, &is_s, &order, &mut sa);
+    sa
+}
+
+// The suffix array of `text`: entry i is where the i-th smallest suffix starts.
+fn suffix_array(slice<u8, shared> text) : Vec<u32>
+{
+    Vec<u32> s = Vec::new();
+    Vec::reserve(&mut s, slice_len(text) + 1);
+    foreach (c in text) { Vec::push(&mut s, widen<u32>(*c) + 1); }
+    Vec::push(&mut s, 0);
+    Vec<u32> with_end = sais(&s, 257);
+    Vec::from_slice(&with_end[1..slice_len(text) + 1])
+}
+
+// ------------------------------------------------- checking and the slow way
+
+fn suffix_less(slice<u8, shared> text, usize a, usize b) : bool
+{
+    usize n = slice_len(text);
+    usize d = 0;
+    while (true)
+    {
+        if (a + d == n) { return a != b; }
+        if (b + d == n) { return false; }
+        if (text[a + d] != text[b + d]) { return text[a + d] < text[b + d]; }
+        d += 1;
+    }
+    false
+}
+
+// The suffix array by merge sort with direct comparison of suffixes.
+fn suffix_array_slowly(slice<u8, shared> text) : Vec<u32>
+{
+    usize n = slice_len(text);
+    Vec<u32> a = Vec::new();
+    foreach (i in 0..n) { Vec::push(&mut a, narrow<u32>(i)); }
+    Vec<u32> b = Vec::filled(n, 0: u32);
+    usize width = 1;
+    while (width < n)
+    {
+        usize lo = 0;
+        while (lo < n)
+        {
+            usize mid = min(lo + width, n);
+            usize hi = min(lo + 2 * width, n);
+            usize x = lo;
+            usize y = mid;
+            foreach (out in lo..hi)
+            {
+                if (x < mid && (y == hi || !suffix_less(text, widen<usize>(a[y]), widen<usize>(a[x]))))
+                {
+                    b[out] = a[x];
+                    x += 1;
+                }
+                else
+                {
+                    b[out] = a[y];
+                    y += 1;
+                }
+            }
+            lo = hi;
+        }
+        foreach (i in 0..n) { a[i] = b[i]; }
+        width *= 2;
+    }
+    a
+}
+
+// Whether `sa` is the suffix array of `text`, in linear time and
+// without sorting anything (Burkhardt and Karkkainen): it lists every
+// position once, first characters never decrease, and where two
+// neighbours start with the same character, the suffixes after that
+// character are in the order the array itself gives them.
+fn is_suffix_array(slice<u8, shared> text, slice<u32, shared> sa) : bool
+{
+    usize n = slice_len(text);
+    if (slice_len(sa) != n) { return false; }
+    Vec<u32> rank = Vec::filled(n + 1, EMPTY);
+    foreach (i, p in sa)
+    {
+        if (widen<usize>(*p) >= n || rank[widen<usize>(*p)] != EMPTY) { return false; }
+        rank[widen<usize>(*p)] = narrow<u32>(i + 1);
+    }
+    rank[n] = 0;        // the empty suffix comes first
+    foreach (i in 1..n)
+    {
+        usize a = widen<usize>(sa[i - 1]);
+        usize b = widen<usize>(sa[i]);
+        if (text[a] > text[b]) { return false; }
+        if (text[a] == text[b] && rank[a + 1] >= rank[b + 1]) { return false; }
+    }
+    true
+}
+
+// ----------------------------------------------------- common prefixes
+
+// lcp[i] is how many characters suffixes sa[i - 1] and sa[i] share at
+// their start (Kasai and others, 2001). Going through the suffixes in
+// text order, the shared length drops by at most one from one to the
+// next, so the comparing never starts again from nothing.
+fn common_prefixes(slice<u8, shared> text, slice<u32, shared> sa) : Vec<u32>
+{
+    usize n = slice_len(text);
+    Vec<u32> rank = Vec::filled(n, 0: u32);
+    foreach (i, p in sa) { rank[widen<usize>(*p)] = narrow<u32>(i); }
+    Vec<u32> lcp = Vec::filled(n, 0: u32);
+    usize h = 0;
+    foreach (i in 0..n)
+    {
+        usize r = widen<usize>(rank[i]);
+        if (r == 0)
+        {
+            h = 0;
+            continue;
+        }
+        usize j = widen<usize>(sa[r - 1]);
+        while (i + h < n && j + h < n && text[i + h] == text[j + h]) { h += 1; }
+        lcp[r] = narrow<u32>(h);
+        if (h > 0) { h -= 1; }
+    }
+    lcp
+}
+
+// How many different substrings the text has: every suffix contributes
+// its prefixes, less those it shares with the suffix before it.
+fn distinct_substrings(usize n, slice<u32, shared> lcp) : u64
+{
+    u64 total = widen<u64>(n) * (widen<u64>(n) + 1) / 2;
+    foreach (l in lcp) { total -= widen<u64>(*l); }
+    total
+}
+
+// ------------------------------------------- Burrows-Wheeler and searching
+
+const usize STEP = 128;
+
+// The text's suffixes in order, with the empty suffix as row 0, and
+// for each row the character that precedes its suffix. `before[c]` is
+// how many rows start with something smaller than c; `marks` holds,
+// for every STEP-th row, how often each character has appeared in
+// `last` above it.
+struct Index
+{
+    usize n;
+    Vec<u8> last;
+    usize whole;        // the row of the whole text, which nothing precedes
+    Vec<u32> before;
+    Vec<u32> marks;
+    Vec<u32> sa;
+}
+
+fn Index::new(slice<u8, shared> text) : Index
+{
+    usize n = slice_len(text);
+    Vec<u32> sa = suffix_array(text);
+    Vec<u8> last = Vec::filled(n + 1, 0: u8);
+    usize whole = 0;
+    if (n > 0) { last[0] = text[n - 1]; }
+    foreach (i, p in &sa)
+    {
+        if (*p == 0) { whole = i + 1; } else { last[i + 1] = text[widen<usize>(*p) - 1]; }
+    }
+    Vec<u32> before = Vec::filled(257, 1: u32);
+    Vec<u32> seen = Vec::filled(256, 0: u32);
+    Vec<u32> marks = Vec::new();
+    foreach (row in 0..n + 2)
+    {
+        if (row % STEP == 0) { Vec::extend_from(&mut marks, &seen); }
+        if (row <= n && row != whole) { seen[widen<usize>(last[row])] += 1; }
+    }
+    foreach (c in 0: usize..256) { before[c + 1] = before[c] + seen[c]; }
+    Index { .n = n, .last = last, .whole = whole, .before = before, .marks = marks, .sa = sa }
+}
+
+// How often `c` appears in `last` above row `row`.
+fn Index::occurrences(ref<Index, shared> x, u8 c, usize row) : usize
+{
+    usize block = row / STEP;
+    usize count = widen<usize>(x.marks[block * 256 + widen<usize>(c)]);
+    foreach (r in block * STEP..row)
+    {
+        if (x.last[r] == c && r != x.whole) { count += 1; }
+    }
+    count
+}
+
+struct Rows
+{
+    usize lo;
+    usize hi;
+}
+
+// The rows whose suffixes start with `pattern`. The pattern is read
+// backwards: knowing the rows that start with its last j characters,
+// those that start with one more character c in front are found from
+// two counts of c in `last`, wherever in the text they are.
+fn Index::rows(ref<Index, shared> x, slice<u8, shared> pattern) : Rows
+{
+    usize lo = 0;
+    usize hi = x.n + 1;
+    usize i = slice_len(pattern);
+    while (i > 0 && lo < hi)
+    {
+        i -= 1;
+        u8 c = pattern[i];
+        lo = widen<usize>(x.before[widen<usize>(c)]) + Index::occurrences(x, c, lo);
+        hi = widen<usize>(x.before[widen<usize>(c)]) + Index::occurrences(x, c, hi);
+    }
+    Rows { .lo = lo, .hi = max(lo, hi) }
+}
+
+fn Index::count(ref<Index, shared> x, slice<u8, shared> pattern) : usize
+{
+    Rows r = Index::rows(x, pattern);
+    if (slice_len(pattern) == 0) { x.n + 1 } else { r.hi - r.lo }
+}
+
+// Where the pattern occurs, in increasing order.
+fn Index::find(ref<Index, shared> x, slice<u8, shared> pattern) : Vec<u32>
+{
+    Rows r = Index::rows(x, pattern);
+    Vec<u32> out = Vec::new();
+    if (slice_len(pattern) == 0) { return out; }
+    foreach (row in r.lo..r.hi) { Vec::push(&mut out, x.sa[row - 1]); }
+    Vec::sort(&mut out);
+    out
+}
+
+// The transform as it is usually written: `last`, with `end` standing
+// where the whole text's row has nothing before it.
+fn Index::transform(ref<Index, shared> x, u8 end) : Vec<u8>
+{
+    Vec<u8> out = Vec::clone(&x.last);
+    out[x.whole] = end;
+    out
+}
+
+// The text, from `last`, `before` and the counts alone: the character
+// before the empty suffix is the text's last, and the row of the suffix
+// that starts with that character is found by the same counting step
+// the search uses; and so on backwards to the first.
+fn Index::text(ref<Index, shared> x) : Vec<u8>
+{
+    Vec<u8> out = Vec::filled(x.n, 0: u8);
+    usize row = 0;
+    usize k = x.n;
+    while (k > 0)
+    {
+        k -= 1;
+        u8 c = x.last[row];
+        out[k] = c;
+        row = widen<usize>(x.before[widen<usize>(c)]) + Index::occurrences(x, c, row);
+    }
+    out
+}
+
+fn count_slowly(slice<u8, shared> text, slice<u8, shared> pattern) : usize
+{
+    usize n = slice_len(text);
+    usize m = slice_len(pattern);
+    usize count = 0;
+    if (m == 0 || m > n) { return 0; }
+    foreach (i in 0..n - m + 1)
+    {
+        usize d = 0;
+        while (d < m && text[i + d] == pattern[d]) { d += 1; }
+        if (d == m) { count += 1; }
+    }
+    count
+}
+
+// ------------------------------------------------------------------ demos
+
+fn check(bool ok, ref<u32, exclusive> failures) : str
+{
+    if (!ok) { *failures += 1; }
+    if (ok) { "ok" } else { "WRONG" }
+}
+
+// Bytes made fit to print.
+fn show(slice<u8, shared> bytes) : String
+{
+    String out = "";
+    foreach (b in bytes)
+    {
+        if (*b == b'\n') { String::append(&mut out, "\\n"); }
+        else { String::push_ascii(&mut out, if (*b >= 32 && *b < 127) { *b } else { b'.' }); }
+    }
+    out
+}
+
+fn fibonacci_word(usize at_least) : Vec<u8>
+{
+    Vec<u8> a = Vec::from_slice(&[b'a']);
+    Vec<u8> b = Vec::from_slice(&[b'a', b'b']);
+    while (Vec::len(&b) < at_least)
+    {
+        Vec<u8> next = Vec::clone(&b);
+        Vec::extend_from(&mut next, &a);
+        a = b;
+        b = next;
+    }
+    b
+}
+
+fn random_bytes(ref<Rng, exclusive> r, usize n, u64 alphabet) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    u64 base = if (alphabet == 256) { 0 } else { 97 };
+    foreach (i in 0..n) { Vec::push(&mut out, narrow<u8>(base + Rng::below(r, alphabet))); }
+    out
+}
+
+// Something like prose: words drawn from a short list, the early ones
+// far more often, in sentences.
+fn prose(ref<Rng, exclusive> r, usize at_least) : Vec<u8>
+{
+    array<str, 64> words = ["the", "of", "and", "a", "to", "in", "is", "that", "it", "was", "for", "on", "are", "as", "with", "his", "they",
+        "at", "be", "this", "from", "have", "or", "one", "had", "by", "word", "but", "not", "what", "all", "were", "when", "we", "there", "can",
+        "an", "your", "which", "their", "said", "if", "do", "will", "each", "about", "how", "up", "out", "them", "then", "she", "many", "some",
+        "so", "these", "would", "other", "into", "has", "more", "her", "two", "like"];
+    Vec<u8> out = Vec::new();
+    usize in_sentence = 0;
+    while (Vec::len(&out) < at_least)
+    {
+        u64 roll = Rng::below(r, 64 * 64);
+        str word = words[narrow<usize>(roll * roll / (64 * 64 * 64))];
+        Vec::extend_from(&mut out, StringView::as_bytes(word));
+        in_sentence += 1;
+        if (in_sentence > 4 && Rng::below(r, 8) == 0)
+        {
+            Vec::extend_from(&mut out, StringView::as_bytes(if (Rng::below(r, 6) == 0) { ".\n" } else { ". " }));
+            in_sentence = 0;
+        }
+        else { Vec::push(&mut out, b' '); }
+    }
+    out
+}
+
+fn ms(u64 from, u64 to) : String
+{
+    sprintf("%d.%d", (to - from) / 1000000, (to - from) / 100000 % 10)
+}
+
+fn longest_repeat(slice<u32, shared> sa, slice<u32, shared> lcp) : Rows
+{
+    usize best = 0;
+    foreach (i in 0..slice_len(lcp))
+    {
+        if (lcp[i] > lcp[best]) { best = i; }
+    }
+    if (slice_len(lcp) == 0) { return Rows { .lo = 0, .hi = 0 }; }
+    Rows { .lo = widen<usize>(sa[best]), .hi = widen<usize>(sa[best]) + widen<usize>(lcp[best]) }
+}
+
+fn index_file(StringView path) : u8
+{
+    Vec<u8> text = match (read_bytes(path))
+    {
+        Ok(bytes) : bytes,
+        Err(e)    :
+        {
+            eprintf("suffix: cannot read %s\n", path);
+            return 2;
+        },
+    };
+    u64 t0 = monotonic_ns();
+    Index x = Index::new(&text);
+    u64 t1 = monotonic_ns();
+    Vec<u32> lcp = common_prefixes(&text, &x.sa);
+    Rows repeat = longest_repeat(&x.sa, &lcp);
+    printf("%s: %d bytes, indexed in %s ms\n", path, x.n, &ms(t0, t1));
+    printf("distinct substrings: %d\n", distinct_substrings(x.n, &lcp));
+    printf("longest repeated substring: %d bytes, at %d: \"%s%s\"\n", repeat.hi - repeat.lo, repeat.lo,
+        &show(&text[repeat.lo..min(repeat.hi, repeat.lo + 70)]), if (repeat.hi - repeat.lo > 70) { "..." } else { "" });
+    foreach (i in 1..arg_count())
+    {
+        String pattern = match (arg(i)) { Ok(p) : p, Err(e) : "" };
+        Vec<u32> places = Index::find(&x, StringView::as_bytes(&pattern));
+        printf("\"%s\": %d", &pattern, Vec::len(&places));
+        foreach (k, p in &places)
+        {
+            if (k == 8)
+            {
+                printf(" ...");
+                break;
+            }
+            printf("%s%d", if (k == 0) { " at " } else { ", " }, *p);
+        }
+        printf("\n");
+    }
+    0
+}
+
+fn main() : u8
+{
+    if (arg_count() > 0)
+    {
+        String path = match (arg(0)) { Ok(p) : p, Err(e) : "" };
+        return index_file(&path);
+    }
+    u32 failures = 0;
+    Rng r = Rng::new(2009);
+
+    printf("1. mississippi\n");
+    str word = "mississippi";
+    slice<u8, shared> w = StringView::as_bytes(word);
+    Index small = Index::new(w);
+    Vec<u32> small_lcp = common_prefixes(w, &small.sa);
+    printf("   row  starts  shares  before  suffix\n");
+    foreach (i, p in &small.sa)
+    {
+        printf("   %3d  %6d  %6d  %6s  %s\n", i + 1, *p, small_lcp[i], &show(&[if (*p == 0) { b'$' } else { w[widen<usize>(*p) - 1] }]),
+            &word[widen<usize>(*p)..$]);
+    }
+    Vec<u8> transform = Index::transform(&small, b'$');
+    printf("   the transform, read down \"before\" from the empty suffix: %s  %s\n", &show(&transform),
+        check(show(&transform) == "ipssm$pissii", &mut failures));
+    printf("   \"ssi\" occurs %d times, \"issi\" at %d and %d; %d distinct substrings  %s\n", Index::count(&small, StringView::as_bytes("ssi")),
+        Index::find(&small, StringView::as_bytes("issi"))[0], Index::find(&small, StringView::as_bytes("issi"))[1],
+        distinct_substrings(11, &small_lcp),
+        check(Index::count(&small, StringView::as_bytes("ssi")) == 2 && distinct_substrings(11, &small_lcp) == 53, &mut failures));
+
+    printf("\n2. Against sorting the suffixes by comparing them\n");
+    printf("   %-28s %9s %10s %14s\n", "text", "bytes", "SA-IS ms", "merge sort ms");
+    array<str, 6> kinds = ["random bytes", "random a and b", "prose", "one letter repeated", "ab repeated", "a Fibonacci word"];
+    array<usize, 6> sizes = [300000, 300000, 300000, 4000, 4000, 4000];
+    foreach (k in 0..6)
+    {
+        Vec<u8> text = if (k == 0) { random_bytes(&mut r, sizes[k], 256) } else if (k == 1) { random_bytes(&mut r, sizes[k], 2) }
+            else if (k == 2) { prose(&mut r, sizes[k]) } else if (k == 3) { Vec::filled(sizes[k], b'a') }
+            else if (k == 4) { random_bytes(&mut r, 0, 2) } else { fibonacci_word(sizes[k]) };
+        if (k == 4)
+        {
+            foreach (i in 0..sizes[k]) { Vec::push(&mut text, if (i % 2 == 0) { b'a' } else { b'b' }); }
+        }
+        u64 t0 = monotonic_ns();
+        Vec<u32> fast = suffix_array(&text);
+        u64 t1 = monotonic_ns();
+        Vec<u32> slow = suffix_array_slowly(&text);
+        u64 t2 = monotonic_ns();
+        printf("   %-28s %9d %10s %14s  %s\n", kinds[k], Vec::len(&text), &ms(t0, t1), &ms(t1, t2),
+            check(Vec::eq(&fast, &slow) && is_suffix_array(&text, &fast), &mut failures));
+    }
+
+    printf("\n3. The same three kinds of repetition, a million bytes each\n");
+    foreach (k in 3..6)
+    {
+        Vec<u8> text = if (k == 3) { Vec::filled(1000000, b'a') } else if (k == 5) { fibonacci_word(1000000) } else { Vec::new() };
+        if (k == 4)
+        {
+            foreach (i in 0..1000000) { Vec::push(&mut text, if (i % 2 == 0) { b'a' } else { b'b' }); }
+        }
+        u64 t0 = monotonic_ns();
+        Vec<u32> fast = suffix_array(&text);
+        u64 t1 = monotonic_ns();
+        printf("   %-28s %9d %10s ms; a valid suffix array  %s\n", kinds[k], Vec::len(&text), &ms(t0, t1),
+            check(is_suffix_array(&text, &fast), &mut failures));
+    }
+
+    printf("\n4. Four million bytes of something like prose\n");
+    Vec<u8> text = prose(&mut r, 4000000);
+    // A sentence that is certainly there three times.
+    str needle = "It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness.";
+    array<usize, 3> planted = [500000, 2000001, 3999000];
+    foreach (at in planted)
+    {
+        foreach (i, c in StringView::as_bytes(needle)) { text[at + i] = *c; }
+    }
+    u64 t0 = monotonic_ns();
+    Index x = Index::new(&text);
+    u64 t1 = monotonic_ns();
+    Vec<u32> lcp = common_prefixes(&text, &x.sa);
+    u64 t2 = monotonic_ns();
+    printf("   %d bytes indexed in %s ms (common prefixes: %s ms); a valid suffix array  %s\n", x.n, &ms(t0, t1), &ms(t1, t2),
+        check(is_suffix_array(&text, &x.sa), &mut failures));
+    Rows repeat = longest_repeat(&x.sa, &lcp);
+    printf("   longest repeated substring, %d bytes: \"%s...\"  %s\n", repeat.hi - repeat.lo, &show(&text[repeat.lo..repeat.lo + 44]),
+        check(repeat.hi - repeat.lo >= StringView::len(needle) && count_slowly(&text, &text[repeat.lo..repeat.hi]) >= 2, &mut failures));
+    printf("   distinct substrings: %d\n", distinct_substrings(x.n, &lcp));
+    Vec<u32> places = Index::find(&x, StringView::as_bytes(needle));
+    printf("   the planted sentence is found at %d, %d and %d  %s\n", places[0], places[1], places[2],
+        check(Vec::len(&places) == 3 && widen<usize>(places[0]) == planted[0] && widen<usize>(places[1]) == planted[1]
+            && widen<usize>(places[2]) == planted[2], &mut failures));
+    // Patterns cut from the text at random, and some that are not in it.
+    Vec<usize> starts = Vec::new();
+    Vec<usize> lengths = Vec::new();
+    foreach (i in 0..20000)
+    {
+        Vec::push(&mut lengths, 2 + narrow<usize>(Rng::below(&mut r, 30)));
+        Vec::push(&mut starts, narrow<usize>(Rng::below(&mut r, widen<u64>(x.n - 40))));
+    }
+    u64 t3 = monotonic_ns();
+    usize total = 0;
+    foreach (i in 0..20000) { total += Index::count(&x, &text[starts[i]..starts[i] + lengths[i]]); }
+    u64 t4 = monotonic_ns();
+    usize agree = 0;
+    usize scanned = 0;
+    foreach (i in 0..40)
+    {
+        Vec<u8> pattern = Vec::from_slice(&text[starts[i]..starts[i] + lengths[i]]);
+        if (i % 4 == 3) { pattern[0] = b'#'; }          // no such character in the text
+        usize by_scan = count_slowly(&text, &pattern);
+        scanned += by_scan;
+        if (Index::count(&x, &pattern) == by_scan && Vec::len(&Index::find(&x, &pattern)) == by_scan) { agree += 1; }
+    }
+    u64 t5 = monotonic_ns();
+    printf("   20,000 patterns counted in %s ms (%d occurrences); 40 of them recounted by reading the text: %s ms, %d agree  %s\n", &ms(t3, t4),
+        total, &ms(t4, t5), agree, check(agree == 40 && scanned > 0, &mut failures));
+    u64 t6 = monotonic_ns();
+    Vec<u8> back = Index::text(&x);
+    u64 t7 = monotonic_ns();
+    printf("   the text rebuilt from its transform in %s ms: identical  %s\n", &ms(t6, t7), check(Vec::eq(&back, &text), &mut failures));
+
+    if (failures > 0)
+    {
+        printf("\n%d checks failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    0
+}
+
+// Everything that can be checked about one text, against the slow ways.
+fn sound(slice<u8, shared> text) : bool
+{
+    usize n = slice_len(text);
+    Vec<u32> sa = suffix_array(text);
+    if (!Vec::eq(&sa, &suffix_array_slowly(text)) || !is_suffix_array(text, &sa)) { return false; }
+    Vec<u32> lcp = common_prefixes(text, &sa);
+    foreach (i in 1..n)
+    {
+        usize a = widen<usize>(sa[i - 1]);
+        usize b = widen<usize>(sa[i]);
+        usize h = 0;
+        while (a + h < n && b + h < n && text[a + h] == text[b + h]) { h += 1; }
+        if (widen<usize>(lcp[i]) != h) { return false; }
+    }
+    Index x = Index::new(text);
+    if (!Vec::eq(&Index::text(&x), &Vec::from_slice(text))) { return false; }
+    // Every substring of up to four characters starting in the first twelve places, and some that are absent.
+    foreach (start in 0..min(n, 12))
+    {
+        foreach (len in 1..min(n - start, 4) + 1)
+        {
+            Vec<u8> pattern = Vec::from_slice(&text[start..start + len]);
+            if (Index::count(&x, &pattern) != count_slowly(text, &pattern)) { return false; }
+            Vec<u32> places = Index::find(&x, &pattern);
+            foreach (p in &places)
+            {
+                if (!Vec::eq(&Vec::from_slice(&text[widen<usize>(*p)..widen<usize>(*p) + len]), &pattern)) { return false; }
+            }
+            pattern[len - 1] = if (pattern[len - 1] == b'a') { b'b' } else { b'a' };
+            if (Index::count(&x, &pattern) != count_slowly(text, &pattern)) { return false; }
+        }
+    }
+    true
+}
+
+unittest "known answers"
+{
+    assert(Vec::eq(&suffix_array(StringView::as_bytes("banana")), &Vec::from_slice(&[5: u32, 3, 1, 0, 4, 2])));
+    assert(Vec::len(&suffix_array(&Vec::new<u8>())) == 0 && Vec::eq(&suffix_array(&[7]), &Vec::from_slice(&[0: u32])));
+    Index x = Index::new(StringView::as_bytes("banana"));
+    assert(show(&Index::transform(&x, b'$')) == "annb$aa");
+    assert(Index::count(&x, StringView::as_bytes("ana")) == 2 && Index::count(&x, StringView::as_bytes("nab")) == 0);
+    assert(Vec::eq(&Index::find(&x, StringView::as_bytes("a")), &Vec::from_slice(&[1: u32, 3, 5])));
+    assert(Vec::eq(&common_prefixes(StringView::as_bytes("banana"), &x.sa), &Vec::from_slice(&[0: u32, 1, 3, 0, 0, 2])));
+    // banana has 15 distinct substrings.
+    assert(distinct_substrings(6, &common_prefixes(StringView::as_bytes("banana"), &x.sa)) == 15);
+    Index empty = Index::new(&Vec::new<u8>());
+    assert(Index::count(&empty, &[b'a']) == 0 && Vec::len(&Index::text(&empty)) == 0);
+}
+
+unittest "every text over a and b up to 13 letters, and over a, b, c up to 8"
+{
+    foreach (n in 1: usize..14)
+    {
+        Vec<u8> text = Vec::filled(n, b'a');
+        foreach (code in 0: usize..(1: usize) << narrow<u32>(n))
+        {
+            foreach (i in 0..n) { text[i] = b'a' + narrow<u8>((code >> narrow<u32>(i)) & 1); }
+            assert(sound(&text), "%s", &show(&text));
+        }
+    }
+    foreach (n in 1: usize..9)
+    {
+        Vec<u8> text = Vec::filled(n, b'a');
+        usize codes = 1;
+        foreach (i in 0..n) { codes *= 3; }
+        foreach (code in 0..codes)
+        {
+            usize rest = code;
+            foreach (i in 0..n)
+            {
+                text[i] = b'a' + narrow<u8>(rest % 3);
+                rest /= 3;
+            }
+            assert(sound(&text), "%s", &show(&text));
+        }
+    }
+}
+
+unittest "random texts, repetitive texts, and a wrong array refused"
+{
+    Rng r = Rng::new(5);
+    foreach (round in 0..400)
+    {
+        usize n = narrow<usize>(Rng::below(&mut r, 600));
+        u64 alphabet = if (round % 3 == 0) { 256 } else { 1 + Rng::below(&mut r, 5) };
+        Vec<u8> text = random_bytes(&mut r, n, alphabet);
+        // Some with a block repeated, which makes the recursion go deep.
+        if (round % 4 == 1 && n > 8)
+        {
+            foreach (i in n / 4..n) { text[i] = text[i % (n / 4)]; }
+        }
+        assert(sound(&text));
+    }
+    assert(sound(&fibonacci_word(3000)) && sound(&Vec::filled(2000, b'z')));
+    Vec<u8> text = prose(&mut r, 5000);
+    Vec<u32> sa = suffix_array(&text);
+    assert(is_suffix_array(&text, &sa));
+    Vec::swap(&mut sa, 100, 101);
+    assert(!is_suffix_array(&text, &sa));
+    sa[100] = sa[101];
+    assert(!is_suffix_array(&text, &sa));
+    // Distinct substrings, against writing them all down.
+    foreach (round in 0..60)
+    {
+        usize n = 1 + narrow<usize>(Rng::below(&mut r, 40));
+        Vec<u8> small = random_bytes(&mut r, n, 1 + Rng::below(&mut r, 3));
+        Vec<String> all = Vec::new();
+        foreach (i in 0..n)
+        {
+            foreach (j in i + 1..n + 1) { Vec::push(&mut all, show(&small[i..j])); }
+        }
+        Vec::sort(&mut all);
+        u64 distinct = 0;
+        foreach (i in 0..Vec::len(&all))
+        {
+            if (i == 0 || all[i] != all[i - 1]) { distinct += 1; }
+        }
+        assert(distinct_substrings(n, &common_prefixes(&small, &suffix_array(&small))) == distinct);
+    }
+}

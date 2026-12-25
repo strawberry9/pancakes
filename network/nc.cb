@@ -1,0 +1,371 @@
+// nc.cb -- netcat: standard input and output joined to a socket.
+//
+// What comes in on standard input goes out on the connection, and what
+// arrives on the connection goes to standard output, byte for byte, so
+// it carries text typed by hand and binary files alike. Two threads do
+// it, one for each direction, each blocked on its own read; a pair of
+// atomics is all they share.
+//
+//     cobc -o nc nc.cb
+//     ./nc example.com 80              connect (TCP)
+//     ./nc -l 9000                     listen, serve one connection
+//     ./nc -u 127.0.0.1 9000           UDP; with -l, talk to whoever writes first
+//     ./nc -z -v host 22               only see whether the port takes a connection
+//     ./nc -x host 80                  also show the traffic as a hex dump on standard error
+//     ./nc -l 9000 > copy.bin   and   ./nc -q host 9000 < file.bin     move a file
+//
+// When standard input ends the sending side is closed, and the program
+// waits for the peer to finish. When the peer closes first, what happens
+// depends on who is typing: at a terminal the program ends, since there
+// is nobody left to talk to; with a file or a pipe as input it goes on
+// sending, because a peer that has nothing to say closes its sending
+// side at once and still wants the file.
+
+import std;
+
+unsafe extern fn isatty(i32 fd) : i32;
+
+struct Session
+{
+    bool at_terminal;           // standard input is a person, not a file
+    Atomic<u64> sent;
+    Atomic<u64> received;
+    AtomicBool local_done;      // standard input has ended
+    bool hex;
+    bool verbose;
+    u64 start_ns;
+    u64 wait_ms;
+}
+
+// Up to 16 KiB of standard input, appended to `out`; 0 at its end.
+fn read_stdin(ref<Vec<u8>, exclusive> out) : usize
+{
+    array<u8, 16384> buf = [0; 16384];
+    isize n = unsafe { stdin_read(rawptr_of(&mut buf[0]), 16384) };
+    if (n <= 0) { return 0; }
+    usize got = narrow<usize>(n);
+    Vec::extend_from(out, &buf[0..got]);
+    got
+}
+
+fn write_stdout(slice<u8, shared> data)
+{
+    usize done = 0;
+    while (done < slice_len(data))
+    {
+        isize n = unsafe { stdout_write(rawptr_of(&data[done]), slice_len(data) - done) };
+        if (n <= 0) { exit(1); }       // nobody is reading our output any more
+        done += narrow<usize>(n);
+    }
+}
+
+// The classic dump: an offset, sixteen bytes in hex, the same as text.
+// Built whole and written with one call, so the two directions' dumps
+// do not cut into each other.
+fn hex_dump(str arrow, slice<u8, shared> data, u64 offset)
+{
+    String out = String::new();
+    usize n = slice_len(data);
+    usize row = 0;
+    while (row < n)
+    {
+        String::appendf(&mut out, "%s %08x ", arrow, offset + widen<u64>(row));
+        foreach (i in row..row + 16)
+        {
+            if (i < n) { String::appendf(&mut out, " %02x", data[i]); } else { String::append(&mut out, "   "); }
+            if (i == row + 7) { String::push_ascii(&mut out, b' '); }
+        }
+        String::append(&mut out, "  |");
+        foreach (i in row..min(row + 16, n))
+        {
+            String::push_ascii(&mut out, if (data[i] >= 0x20 && data[i] < 0x7f) { data[i] } else { b'.' });
+        }
+        String::append(&mut out, "|\n");
+        row += 16;
+    }
+    eprintf("%s", &out);
+}
+
+fn report(ref<Session, shared> s)
+{
+    if (!s.verbose) { return; }
+    u64 ms = (monotonic_ns() - s.start_ns) / 1000000;
+    eprintf("nc: sent %d bytes, received %d bytes, in %d.%03d s\n", Atomic::load(&s.sent), Atomic::load(&s.received),
+        ms / 1000, ms % 1000);
+}
+
+// The connection's bytes to standard output, until the peer closes.
+fn tcp_inbound(TcpStream conn, ref<Session, shared> s)
+{
+    Vec<u8> buf = Vec::new();
+    while (true)
+    {
+        Vec::clear(&mut buf);
+        match (TcpStream::read(&mut conn, &mut buf, 65536))
+        {
+            Ok(n)  :
+            {
+                if (n == 0) { break; }
+                if (s.hex) { hex_dump("<", &buf, Atomic::load(&s.received)); }
+                _ = Atomic::fetch_add(&s.received, widen<u64>(n));
+                write_stdout(&buf);
+            },
+            Err(_) : { break; },
+        }
+    }
+    // The peer has finished sending. A person at a terminal is told so by
+    // the program ending; a file is still sent to its end.
+    if (s.at_terminal && !AtomicBool::load(&s.local_done))
+    {
+        report(s);
+        exit(0);
+    }
+}
+
+fn tcp_session(TcpStream conn, ref<Session, shared> s) : u8
+{
+    TcpStream inbound = match (TcpStream::try_clone(&conn))
+    {
+        Ok(c)  : c,
+        Err(e) :
+        {
+            eprintf("nc: %s\n", NetError::text(&e));
+            return 1;
+        },
+    };
+    handle<void> reader = spawn(tcp_inbound, inbound, s);
+    Vec<u8> buf = Vec::new();
+    while (true)
+    {
+        Vec::clear(&mut buf);
+        usize n = read_stdin(&mut buf);
+        if (n == 0) { break; }
+        if (s.hex) { hex_dump(">", &buf, Atomic::load(&s.sent)); }
+        if (Err(_) = TcpStream::write(&mut conn, &buf)) { break; }
+        _ = Atomic::fetch_add(&s.sent, widen<u64>(n));
+    }
+    AtomicBool::store(&s.local_done, true);
+    _ = TcpStream::shutdown_write(&mut conn);
+    join(reader);
+    report(s);
+    0
+}
+
+// Datagrams have no end, so after standard input ends the reader gives
+// the peer `wait_ms` of silence and then stops.
+fn udp_inbound(UdpSocket u, ref<Session, shared> s)
+{
+    UdpSocket::set_read_timeout_ms(&mut u, max(s.wait_ms, 100));
+    while (true)
+    {
+        match (UdpSocket::recv(&mut u, 65536))
+        {
+            Ok(data)      :
+            {
+                if (s.hex) { hex_dump("<", &data, Atomic::load(&s.received)); }
+                _ = Atomic::fetch_add(&s.received, widen<u64>(Vec::len(&data)));
+                write_stdout(&data);
+            },
+            Err(TimedOut) : if (AtomicBool::load(&s.local_done)) { break; },
+            Err(e)        :
+            {
+                // "Refused" is the answer to a datagram nobody was listening for.
+                eprintf("nc: %s\n", NetError::text(&e));
+                if (!AtomicBool::load(&s.local_done)) { exit(1); }
+                break;
+            },
+        }
+    }
+}
+
+fn udp_session(UdpSocket u, ref<Session, shared> s) : u8
+{
+    UdpSocket inbound = match (UdpSocket::try_clone(&u))
+    {
+        Ok(c)  : c,
+        Err(e) :
+        {
+            eprintf("nc: %s\n", NetError::text(&e));
+            return 1;
+        },
+    };
+    handle<void> reader = spawn(udp_inbound, inbound, s);
+    Vec<u8> buf = Vec::new();
+    while (true)
+    {
+        Vec::clear(&mut buf);
+        usize n = read_stdin(&mut buf);
+        if (n == 0) { break; }
+        if (s.hex) { hex_dump(">", &buf, Atomic::load(&s.sent)); }
+        if (Err(e) = UdpSocket::send(&mut u, &buf))
+        {
+            eprintf("nc: %s\n", NetError::text(&e));
+            break;
+        }
+        _ = Atomic::fetch_add(&s.sent, widen<u64>(n));
+    }
+    AtomicBool::store(&s.local_done, true);
+    join(reader);
+    report(s);
+    0
+}
+
+fn bind_addr(StringView host, u16 port) : Result<SocketAddr, String>
+{
+    if (StringView::len(host) == 0) { return Ok(SocketAddr::new(IpAddr::unspecified_v4(), port)); }
+    match (resolve(host, port))
+    {
+        Ok(v)  : if (Vec::len(&v) > 0) { Ok(v[0]) } else { Err(sprintf("%s has no address", host)) },
+        Err(e) : Err(sprintf("%s: %s", host, NetError::text(&e))),
+    }
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("nc [options] HOST PORT   |   nc -l [options] [ADDRESS] PORT"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    bool listen = Args::flag(&mut a, "listen", "l", "wait for a connection instead of making one");
+    bool udp = Args::flag(&mut a, "udp", "u", "use UDP datagrams instead of a TCP connection");
+    bool zero = Args::flag(&mut a, "zero", "z", "only report whether the port takes a connection");
+    bool verbose = Args::flag(&mut a, "verbose", "v", "say what is happening, on standard error");
+    bool hex = Args::flag(&mut a, "hex", "x", "show the traffic as a hex dump, on standard error");
+    String wait = Option::unwrap_or(Args::option(&mut a, "wait", "w", "SECONDS", "give up connecting, or waiting for UDP replies, after this long (default 5)"), "5");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    usize n = Vec::len(&rest);
+    if (help || n == 0 || n > 2 || (n == 1 && !listen))
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    u16 port = match (StringView::parse<u16>(&rest[n - 1]))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &rest[n - 1])); },
+    };
+    u64 wait_ms = match (StringView::parse<u64>(&wait))
+    {
+        Ok(s)  : s * 1000,
+        Err(_) : { return Err(sprintf("`%s` is not a number of seconds", &wait)); },
+    };
+    StringView host = if (n == 2) { &rest[0] } else { "" };
+    Session s = Session {
+        .at_terminal = unsafe { isatty(0) } != 0,
+        .sent = Atomic::new(0),
+        .received = Atomic::new(0),
+        .local_done = AtomicBool::new(false),
+        .hex = hex,
+        .verbose = verbose,
+        .start_ns = monotonic_ns(),
+        .wait_ms = if (udp && !listen) { min(wait_ms, 2000) } else { wait_ms },
+    };
+
+    if (listen)
+    {
+        SocketAddr at = bind_addr(host, port)?;
+        if (udp)
+        {
+            UdpSocket u = match (UdpSocket::bind(at))
+            {
+                Ok(u)  : u,
+                Err(e) : { return Err(sprintf("cannot listen at %s: %s", &SocketAddr::text(&at), NetError::text(&e))); },
+            };
+            if (verbose) { eprintf("nc: waiting for a datagram at %s\n", &SocketAddr::text(&UdpSocket::local_addr(&u))); }
+            // Whoever writes first becomes the peer.
+            Datagram first = match (UdpSocket::recv_from(&mut u, 65536))
+            {
+                Ok(d)  : d,
+                Err(e) : { return Err(String::copy(NetError::text(&e))); },
+            };
+            if (verbose) { eprintf("nc: datagrams from %s\n", &SocketAddr::text(&first.from)); }
+            if (Err(e) = UdpSocket::connect(&mut u, first.from)) { return Err(String::copy(NetError::text(&e))); }
+            if (hex) { hex_dump("<", &first.data, 0); }
+            _ = Atomic::fetch_add(&s.received, widen<u64>(Vec::len(&first.data)));
+            write_stdout(&first.data);
+            s.start_ns = monotonic_ns();
+            return Ok(udp_session(u, &s));
+        }
+        TcpListener l = match (TcpListener::bind(at))
+        {
+            Ok(l)  : l,
+            Err(e) : { return Err(sprintf("cannot listen at %s: %s", &SocketAddr::text(&at), NetError::text(&e))); },
+        };
+        if (verbose) { eprintf("nc: listening at %s\n", &SocketAddr::text(&TcpListener::local_addr(&l))); }
+        TcpStream conn = match (TcpListener::accept(&mut l))
+        {
+            Ok(c)  : c,
+            Err(e) : { return Err(String::copy(NetError::text(&e))); },
+        };
+        drop(l);        // one connection is all this serves
+        if (verbose) { eprintf("nc: connection from %s\n", &SocketAddr::text(&TcpStream::peer_addr(&conn))); }
+        s.start_ns = monotonic_ns();
+        return Ok(tcp_session(conn, &s));
+    }
+
+    Vec<SocketAddr> addrs = match (resolve(host, port))
+    {
+        Ok(v)  : v,
+        Err(e) : { return Err(sprintf("%s: %s", host, NetError::text(&e))); },
+    };
+    if (udp)
+    {
+        if (Vec::len(&addrs) == 0) { return Err(sprintf("%s has no address", host)); }
+        SocketAddr to = addrs[0];
+        IpAddr any = match (to.ip)
+        {
+            V4(_) : IpAddr::unspecified_v4(),
+            V6(_) : IpAddr::unspecified_v6(),
+        };
+        UdpSocket u = match (UdpSocket::bind(SocketAddr::new(any, 0)))
+        {
+            Ok(u)  : u,
+            Err(e) : { return Err(String::copy(NetError::text(&e))); },
+        };
+        if (Err(e) = UdpSocket::connect(&mut u, to)) { return Err(String::copy(NetError::text(&e))); }
+        if (verbose) { eprintf("nc: datagrams to %s\n", &SocketAddr::text(&to)); }
+        if (zero) { return Ok(0); }
+        return Ok(udp_session(u, &s));
+    }
+    // Every address the name has is tried, in order, until one connects.
+    String why = sprintf("%s has no address", host);
+    foreach (at in &addrs)
+    {
+        u64 start = monotonic_ns();
+        match (TcpStream::connect_timeout(*at, wait_ms))
+        {
+            Ok(conn) :
+            {
+                if (verbose || zero)
+                {
+                    eprintf("nc: connected to %s in %d.%d ms\n", &SocketAddr::text(at), (monotonic_ns() - start) / 1000000,
+                        (monotonic_ns() - start) / 100000 % 10);
+                }
+                if (zero) { return Ok(0); }
+                s.start_ns = monotonic_ns();
+                return Ok(tcp_session(conn, &s));
+            },
+            Err(e)   :
+            {
+                why = sprintf("%s: %s", &SocketAddr::text(at), NetError::text(&e));
+                if (verbose) { eprintf("nc: %s\n", &why); }
+            },
+        }
+    }
+    Err(why)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("nc: %s\n", &e);
+            1
+        },
+    }
+}

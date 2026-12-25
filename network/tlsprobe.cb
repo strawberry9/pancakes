@@ -1,0 +1,669 @@
+// tlsprobe.cb -- what a TLS server negotiates, and what its certificates say.
+//
+// For each host the program makes a TLS 1.3 connection with the
+// standard library's own TLS, verified against the system's trusted
+// roots, and reports
+//
+//   - how long the TCP connection and the handshake took,
+//   - the key exchange (and whether it is post-quantum), the cipher
+//     suite and the signature scheme that were negotiated,
+//   - every certificate the server sent: who it is for and who issued
+//     it (the names decoded from their DER here, by hand), the dates
+//     and the days left, the alternative names, the key, the serial
+//     number and the SHA-256 fingerprint.
+//
+// With --probe it then asks the server the same question many times
+// over, in parallel, offering one key-exchange group or one cipher
+// suite at a time, to find out everything the server accepts and not
+// only what it prefers.
+//
+// The exit status makes it a monitor: 0 when all is well, 1 when a
+// certificate runs out within --warn-days, 2 when a host fails.
+//
+//     cobc -o tlsprobe tlsprobe.cb
+//     ./tlsprobe example.com
+//     ./tlsprobe --probe cloudflare.com github.com:443
+//     ./tlsprobe -w 30 --head https://www.wikipedia.org/
+//     ./tlsprobe --pem example.com          the server's own certificate, as PEM
+//     cobc --unittest --run tlsprobe.cb
+
+import std;
+
+struct Options
+{
+    i64 warn_days;
+    bool probe;
+    bool head;
+    bool pem;
+}
+
+// ------------------------------------------------------------------ names
+
+fn group_text(ref<TlsGroup, shared> g) : str
+{
+    match (g)
+    {
+        GroupX25519         : "X25519",
+        GroupP256           : "secp256r1",
+        GroupP384           : "secp384r1",
+        GroupX25519MlKem768 : "X25519MLKEM768",
+        GroupP256MlKem768   : "SecP256r1MLKEM768",
+        GroupP384MlKem1024  : "SecP384r1MLKEM1024",
+        GroupMlKem768       : "MLKEM768",
+        GroupMlKem1024      : "MLKEM1024",
+    }
+}
+
+fn group_kind(ref<TlsGroup, shared> g) : str
+{
+    match (g)
+    {
+        GroupX25519    : "classical",
+        GroupP256      : "classical",
+        GroupP384      : "classical",
+        GroupMlKem768  : "post-quantum",
+        GroupMlKem1024 : "post-quantum",
+        _              : "post-quantum hybrid",
+    }
+}
+
+fn suite_text(ref<TlsSuite, shared> s) : str
+{
+    match (s)
+    {
+        SuiteAes256GcmSha384        : "TLS_AES_256_GCM_SHA384",
+        SuiteAes128GcmSha256        : "TLS_AES_128_GCM_SHA256",
+        SuiteChaCha20Poly1305Sha256 : "TLS_CHACHA20_POLY1305_SHA256",
+    }
+}
+
+fn hash_text(ref<HashKind, shared> h) : str
+{
+    match (h)
+    {
+        Sha1     : "SHA-1",
+        Sha2_256 : "SHA-256",
+        Sha2_384 : "SHA-384",
+        Sha2_512 : "SHA-512",
+    }
+}
+
+fn mldsa_text(ref<MlDsaParams, shared> p) : str
+{
+    match (p)
+    {
+        MlDsa44 : "ML-DSA-44",
+        MlDsa65 : "ML-DSA-65",
+        MlDsa87 : "ML-DSA-87",
+    }
+}
+
+fn scheme_text(ref<SignatureScheme, shared> s) : String
+{
+    match (s)
+    {
+        RsaPkcs1(h)          : sprintf("RSA PKCS#1 v1.5 with %s", hash_text(h)),
+        RsaPss(h)            : sprintf("RSA-PSS with %s", hash_text(h)),
+        Ecdsa(h)             : sprintf("ECDSA with %s", hash_text(h)),
+        Ed25519              : "Ed25519",
+        MlDsa(p)             : String::copy(mldsa_text(p)),
+        UnsupportedSignature : "an algorithm this program does not know",
+    }
+}
+
+fn key_text(ref<CertKey, shared> k) : String
+{
+    match (k)
+    {
+        RsaKey(rsa)     : sprintf("RSA, %d bits", BigUint::bit_len(&rsa.n)),
+        EcKey(ec)       : String::copy(match (ec.curve) { P256 : "EC, P-256", P384 : "EC, P-384" }),
+        Ed25519Key(_)   : "Ed25519",
+        MlDsaPublic(ml) : String::copy(mldsa_text(&ml.params)),
+        UnsupportedKey  : "a kind of key this program does not know",
+    }
+}
+
+// --------------------------------------------------- distinguished names
+
+// An object identifier's dotted form: the first byte holds two numbers,
+// the rest are in base 128 with the top bit meaning "more follows".
+fn oid_text(slice<u8, shared> oid) : String
+{
+    String out = String::new();
+    if (slice_len(oid) == 0) { return out; }
+    String::appendf(&mut out, "%d.%d", min(oid[0] / 40, 2), if (oid[0] >= 80) { oid[0] - 80 } else { oid[0] % 40 });
+    u64 value = 0;
+    foreach (i in 1..slice_len(oid))
+    {
+        value = (value << 7) | widen<u64>(oid[i] & 0x7f);
+        if ((oid[i] & 0x80) == 0)
+        {
+            String::appendf(&mut out, ".%d", value);
+            value = 0;
+        }
+        else if (value > 0xffffffffffff) { break; }       // not a real identifier
+    }
+    out
+}
+
+fn attribute_label(slice<u8, shared> oid) : String
+{
+    if (slice_len(oid) == 3 && oid[0] == 0x55 && oid[1] == 0x04)
+    {
+        str short = match (oid[2])
+        {
+            3  : "CN", 5 : "serialNumber", 6 : "C", 7 : "L", 8 : "ST", 9 : "street", 10 : "O", 11 : "OU",
+            15 : "businessCategory", 17 : "postalCode", 97 : "organizationIdentifier",
+            _  : "",
+        };
+        if (str_len(short) > 0) { return String::copy(short); }
+    }
+    if (to_hex(oid) == "2a864886f70d010901") { return "emailAddress"; }
+    if (to_hex(oid) == "0992268993f22c640119") { return "DC"; }
+    oid_text(oid)
+}
+
+// A name attribute's value as text. The string types differ in how they
+// encode characters: UTF8String, PrintableString and IA5String are (or
+// are subsets of) UTF-8, BMPString is UTF-16, big end first.
+fn value_text(slice<u8, shared> bytes, u8 tag) : String
+{
+    String out = String::new();
+    if (tag == 0x1e)
+    {
+        usize i = 0;
+        while (i + 1 < slice_len(bytes))
+        {
+            u32 unit = (widen<u32>(bytes[i]) << 8) | widen<u32>(bytes[i + 1]);
+            i += 2;
+            if (unit >= 0xd800 && unit < 0xdc00 && i + 1 < slice_len(bytes))
+            {
+                // The first half of a surrogate pair; the second completes it.
+                u32 low = (widen<u32>(bytes[i]) << 8) | widen<u32>(bytes[i + 1]);
+                if (low >= 0xdc00 && low < 0xe000)
+                {
+                    unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                    i += 2;
+                }
+            }
+            if (unit >= 0xd800 && unit < 0xe000) { unit = 0xfffd; }
+            String::push_code_point(&mut out, unit);
+        }
+        return out;
+    }
+    match (StringView::from_utf8(bytes))
+    {
+        Ok(text) :
+        {
+            foreach (ch in StringView::chars(text))
+            {
+                // A comma or backslash inside a value is escaped, as RFC 4514 writes names.
+                if (ch == "," || ch == "\\" || ch == "+") { String::push_ascii(&mut out, b'\\'); }
+                if (Some(cp) = StringView::code_point(ch))
+                {
+                    if (cp < 0x20 || cp == 0x7f) { continue; }
+                }
+                String::append(&mut out, ch);
+            }
+        },
+        // Latin-1, as old TeletexStrings are in practice.
+        Err(_)   : foreach (b in bytes) { String::push_code_point(&mut out, widen<u32>(*b)); },
+    }
+    out
+}
+
+// A distinguished name, from its DER: a SEQUENCE of SETs, each of
+// SEQUENCEs of an identifier and a value. Written most significant
+// part first, as certificates store it: `C=US, O=Example, CN=example.com`.
+fn name_text(slice<u8, shared> der) : String
+{
+    String out = String::new();
+    Der name = match (der_read(der, 0))
+    {
+        Some(d) : d,
+        None    : { return "(a name that cannot be read)"; },
+    };
+    if (name.tag != 0x30) { return "(a name that cannot be read)"; }
+    usize at = name.start;
+    while (at < name.end)
+    {
+        Der set = match (der_read(der, at))
+        {
+            Some(d) : d,
+            None    : { break; },
+        };
+        usize inner = set.start;
+        while (inner < set.end)
+        {
+            Der pair = match (der_read(der, inner))
+            {
+                Some(d) : d,
+                None    : { break; },
+            };
+            if (Some(oid) = der_read(der, pair.start))
+            {
+                if (Some(value) = der_read(der, oid.next))
+                {
+                    if (StringView::len(&out) > 0) { String::append(&mut out, ", "); }
+                    String::appendf(&mut out, "%s=%s", &attribute_label(&der[oid.start..oid.end]),
+                        &value_text(&der[value.start..value.end], value.tag));
+                }
+            }
+            inner = pair.next;
+        }
+        at = set.next;
+    }
+    if (StringView::len(&out) == 0) { "(empty)" } else { out }
+}
+
+// Bytes as pairs of hex digits with colons between, the way
+// fingerprints are usually shown.
+fn colon_hex(slice<u8, shared> bytes) : String
+{
+    String out = String::new();
+    foreach (i, b in bytes)
+    {
+        if (i > 0) { String::push_ascii(&mut out, b':'); }
+        String::appendf(&mut out, "%02x", *b);
+    }
+    out
+}
+
+fn pem_text(slice<u8, shared> der) : String
+{
+    String b64 = base64_encode(der);
+    String out = "-----BEGIN CERTIFICATE-----\n";
+    usize at = 0;
+    while (at < StringView::len(&b64))
+    {
+        usize end = min(at + 64, StringView::len(&b64));
+        String::appendf(&mut out, "%s\n", &b64[at..end]);
+        at = end;
+    }
+    String::append(&mut out, "-----END CERTIFICATE-----\n");
+    out
+}
+
+// ---------------------------------------------------------------- targets
+
+struct Target
+{
+    String host;
+    u16 port;
+}
+
+// `host`, `host:port`, `[v6]:port`, or a URL, of which only the host
+// and port are used.
+fn parse_target(StringView text) : Result<Target, String>
+{
+    StringView rest = text;
+    if (Some(at) = StringView::find(rest, "://")) { rest = &rest[at + 3..$]; }
+    if (Some(slash) = StringView::find(rest, "/")) { rest = &rest[0..slash]; }
+    u16 port = 443;
+    StringView host = rest;
+    if (StringView::starts_with(rest, "["))
+    {
+        usize close = match (StringView::find(rest, "]"))
+        {
+            Some(c) : c,
+            None    : { return Err(sprintf("`%s` has a `[` with no `]`", text)); },
+        };
+        host = &rest[1..close];
+        rest = &rest[close + 1..$];
+        if (StringView::len(rest) > 0 && !StringView::starts_with(rest, ":")) { return Err(sprintf("`%s` is not HOST or HOST:PORT", text)); }
+        if (StringView::len(rest) > 0) { rest = &rest[1..$]; } else { rest = "443"; }
+    }
+    else if (Some(colon) = StringView::rfind(rest, ":"))
+    {
+        // More than one colon and no brackets: an IPv6 address by itself.
+        if (Option::unwrap(StringView::find(rest, ":")) != colon) { rest = "443"; }
+        else
+        {
+            host = &rest[0..colon];
+            rest = &rest[colon + 1..$];
+        }
+    }
+    else
+    {
+        rest = "443";
+    }
+    port = match (StringView::parse<u16>(rest))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", rest)); },
+    };
+    if (StringView::len(host) == 0) { return Err(sprintf("`%s` names no host", text)); }
+    Ok(Target { .host = StringView::to_ascii_lower(host), .port = port })
+}
+
+// ----------------------------------------------------------------- probes
+
+struct Probe
+{
+    String what;
+    String kind;
+    bool accepted;
+    String why;
+}
+
+// One handshake offering exactly what `config` holds; whether the
+// server went along with it.
+fn attempt(SocketAddr addr, ref<String, shared> host, ref<TrustStore, shared> roots, TlsConfig config, String what, String kind) : Probe
+{
+    match (TcpStream::connect_timeout(addr, 5000))
+    {
+        Ok(tcp) :
+        {
+            match (TlsStream::client_until(tcp, host, roots, &config, monotonic_ns() + 8000000000, 5000))
+            {
+                Ok(tls)              :
+                {
+                    _ = TlsStream::close(&mut tls);
+                    Probe { .what = what, .kind = kind, .accepted = true, .why = String::new() }
+                },
+                // A refusal of what was offered is the expected "no" and needs no explaining.
+                Err(PeerAlert(_))    : Probe { .what = what, .kind = kind, .accepted = false, .why = String::new() },
+                Err(HandshakeFailed) : Probe { .what = what, .kind = kind, .accepted = false, .why = String::new() },
+                Err(e)               : Probe { .what = what, .kind = kind, .accepted = false, .why = String::copy(TlsError::text(&e)) },
+            }
+        },
+        Err(e)  : Probe { .what = what, .kind = kind, .accepted = false, .why = String::copy(NetError::text(&e)) },
+    }
+}
+
+fn probe_all(SocketAddr addr, ref<String, shared> host, ref<TrustStore, shared> roots)
+{
+    Vec<handle<Probe>> running = Vec::new();
+    foreach (g in [GroupX25519MlKem768, GroupP256MlKem768, GroupP384MlKem1024, GroupMlKem768, GroupMlKem1024, GroupX25519,
+        GroupP256, GroupP384])
+    {
+        TlsConfig config = TlsConfig::standard();
+        config.groups = Vec::from_slice(&[g]);
+        config.key_shares = Vec::from_slice(&[g]);
+        Vec::push(&mut running, spawn(attempt, addr, host, roots, config, String::copy(group_text(&g)), String::copy(group_kind(&g))));
+    }
+    foreach (s in [SuiteAes256GcmSha384, SuiteAes128GcmSha256, SuiteChaCha20Poly1305Sha256])
+    {
+        TlsConfig config = TlsConfig::standard();
+        config.suites = Vec::from_slice(&[s]);
+        Vec::push(&mut running, spawn(attempt, addr, host, roots, config, String::copy(suite_text(&s)), String::new()));
+    }
+    Vec<Probe> results = Vec::new();
+    while (Some(h) = Vec::pop(&mut running)) { Vec::push(&mut results, join(h)); }
+    Vec::reverse(&mut results);
+    printf("\n  offered alone, the server accepts\n");
+    foreach (i, p in &results)
+    {
+        if (i == 0) { printf("    key exchange\n"); }
+        if (i == 8) { printf("    cipher suite\n"); }
+        String why = if (p.accepted || StringView::len(&p.why) == 0) { String::new() } else { sprintf("  (%s)", &p.why) };
+        printf("      %-4s %-30s %s%s\n", if (p.accepted) { "yes" } else { "no" }, &p.what, &p.kind, &why);
+    }
+}
+
+// ----------------------------------------------------------------- report
+
+fn day_text(ref<DateTime, shared> t) : String
+{
+    sprintf("%04d-%02d-%02d", t.year, t.month, t.day)
+}
+
+fn print_certificate(usize index, ref<Certificate, shared> c, i64 now) : i64
+{
+    i64 days = (DateTime::to_unix(&c.not_after) - now) / 86400;
+    printf("\n  %d  subject   %s\n", index, &name_text(&c.subject));
+    printf("     issuer    %s\n", &name_text(&c.issuer));
+    printf("     valid     %s to %s  ", &day_text(&c.not_before), &day_text(&c.not_after));
+    if (days < 0) { printf("(EXPIRED %d days ago)\n", -days); } else { printf("(%d days left)\n", days); }
+    if (Vec::len(&c.dns_names) > 0 || Vec::len(&c.ip_addresses) > 0)
+    {
+        printf("     names     ");
+        usize shown = 0;
+        foreach (n in &c.dns_names)
+        {
+            if (shown == 8) { break; }
+            printf("%s%s", if (shown > 0) { ", " } else { "" }, n);
+            shown += 1;
+        }
+        foreach (ip in &c.ip_addresses)
+        {
+            if (shown == 8) { break; }
+            printf("%s%s", if (shown > 0) { ", " } else { "" }, &IpAddr::text(ip));
+            shown += 1;
+        }
+        usize all = Vec::len(&c.dns_names) + Vec::len(&c.ip_addresses);
+        if (all > shown) { printf(", and %d more", all - shown); }
+        printf("\n");
+    }
+    printf("     key       %s%s\n", &key_text(&c.key), if (c.is_ca) { "  (a certificate authority)" } else { "" });
+    printf("     signed    %s\n", &scheme_text(&c.scheme));
+    printf("     serial    %s\n", &colon_hex(&c.serial));
+    printf("     sha256    %s\n", &colon_hex(&sha256(&c.der)));
+    days
+}
+
+// The answer to a HEAD request: the status, and the headers that say
+// something about the server and its TLS policy.
+fn head_request(ref<TlsStream, exclusive> tls, StringView host)
+{
+    String request = sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: tlsprobe\r\nAccept: */*\r\nConnection: close\r\n\r\n", host);
+    if (Err(e) = TlsStream::write_text(tls, &request))
+    {
+        printf("\n  HEAD /        failed: %s\n", TlsError::text(&e));
+        return;
+    }
+    bool first = true;
+    while (Ok(Some(line)) = TlsStream::read_line(tls))
+    {
+        if (StringView::len(&line) == 0) { break; }
+        if (first)
+        {
+            printf("\n  HEAD /        %s\n", &line);
+            first = false;
+            continue;
+        }
+        String lower = StringView::to_ascii_lower(&line);
+        foreach (wanted in ["server:", "strict-transport-security:", "alt-svc:", "location:", "via:"])
+        {
+            if (StringView::starts_with(&lower, wanted)) { printf("                %s\n", &line); }
+        }
+    }
+    if (first) { printf("\n  HEAD /        no answer\n"); }
+}
+
+// Inspects one host. 0: fine. 1: a certificate runs out soon. 2: failed.
+fn inspect(ref<Target, shared> t, ref<TrustStore, shared> roots, ref<Options, shared> o) : u8
+{
+    if (!o.pem) { printf("%s:%d\n", &t.host, t.port); }
+    Vec<SocketAddr> addrs = match (resolve(&t.host, t.port))
+    {
+        Ok(v)  : v,
+        Err(e) :
+        {
+            printf("  cannot be resolved: %s\n", NetError::text(&e));
+            return 2;
+        },
+    };
+    if (Vec::len(&addrs) == 0)
+    {
+        printf("  has no address\n");
+        return 2;
+    }
+    SocketAddr addr = addrs[0];
+    u64 t0 = monotonic_ns();
+    TcpStream tcp = match (TcpStream::connect_timeout(addr, 5000))
+    {
+        Ok(s)  : s,
+        Err(e) :
+        {
+            printf("  %s: %s\n", &SocketAddr::text(&addr), NetError::text(&e));
+            return 2;
+        },
+    };
+    u64 t1 = monotonic_ns();
+    TlsConfig config = TlsConfig::standard();
+    TlsStream tls = match (TlsStream::client_until(tcp, &t.host, roots, &config, t1 + 10000000000, 5000))
+    {
+        Ok(s)                : s,
+        Err(CertRejected(e)) :
+        {
+            printf("  address       %s\n  the certificate chain was REJECTED: %s\n", &IpAddr::text(&addr.ip), CertError::text(&e));
+            return 2;
+        },
+        Err(e)               :
+        {
+            printf("  address       %s\n  the handshake failed: %s\n", &IpAddr::text(&addr.ip), TlsError::text(&e));
+            // This program speaks TLS 1.3 only, and that is how an older server says no.
+            if (PeerAlert(code) = e)
+            {
+                if (code == 40 || code == 70) { printf("  (a server that offers only TLS 1.2 or older answers this way)\n"); }
+            }
+            return 2;
+        },
+    };
+    u64 t2 = monotonic_ns();
+    slice<Certificate, shared> chain = TlsStream::peer_chain(&tls);
+    if (o.pem)
+    {
+        if (slice_len(chain) > 0) { printf("%s", &pem_text(&chain[0].der)); }
+        return 0;
+    }
+    TlsInfo info = TlsStream::info(&tls);
+    printf("  address       %s\n", &IpAddr::text(&addr.ip));
+    printf("  timing        connect %d.%d ms, handshake %d.%d ms\n", (t1 - t0) / 1000000, (t1 - t0) / 100000 % 10, (t2 - t1) / 1000000,
+        (t2 - t1) / 100000 % 10);
+    printf("  protocol      TLS 1.3\n");
+    printf("  key exchange  %s  (%s)\n", group_text(&info.group), group_kind(&info.group));
+    printf("  cipher suite  %s\n", suite_text(&info.suite));
+    printf("  signature     %s\n", &scheme_text(&info.scheme));
+    printf("  chain         %d certificate%s, verified against the system's roots for %s\n", slice_len(chain),
+        if (slice_len(chain) == 1) { "" } else { "s" }, &t.host);
+    i64 now = unix_seconds();
+    i64 least = max_value<i64>();
+    foreach (i, c in chain) { least = min(least, print_certificate(i, c, now)); }
+    u8 status = 0;
+    if (least < o.warn_days)
+    {
+        printf("\n  WARNING: a certificate runs out in %d days (the limit asked for is %d)\n", least, o.warn_days);
+        status = 1;
+    }
+    if (o.head) { head_request(&mut tls, &t.host); }
+    _ = TlsStream::close(&mut tls);
+    if (o.probe)
+    {
+        flush_stdout();
+        probe_all(addr, &t.host, roots);
+    }
+    status
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("tlsprobe [options] HOST[:PORT]..."))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String warn = Option::unwrap_or(Args::option(&mut a, "warn-days", "w", "N", "exit with status 1 when a certificate has fewer days left (default 14)"), "14");
+    bool probe = Args::flag(&mut a, "probe", "p", "try every key-exchange group and cipher suite on its own");
+    bool head = Args::flag(&mut a, "head", "", "send a HEAD request and show the server's answer");
+    bool pem = Args::flag(&mut a, "pem", "", "print only the server's certificate, as PEM");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) == 0)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    Options o = Options {
+        .warn_days = match (StringView::parse<i64>(&warn))
+        {
+            Ok(n)  : n,
+            Err(_) : { return Err(sprintf("`%s` is not a number of days", &warn)); },
+        },
+        .probe = probe,
+        .head = head,
+        .pem = pem,
+    };
+    TrustStore roots = match (TrustStore::system())
+    {
+        Ok(r)  : r,
+        Err(e) : { return Err(sprintf("the system's trusted roots cannot be read: %s", FileError::text(&e))); },
+    };
+    u8 worst = 0;
+    foreach (i, text in &rest)
+    {
+        Target t = parse_target(text)?;
+        if (i > 0 && !pem) { printf("\n"); }
+        worst = max(worst, inspect(&t, &roots, &o));
+        flush_stdout();
+    }
+    Ok(worst)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("tlsprobe: %s\n", &e);
+            2
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "targets"
+{
+    Target t = Result::unwrap(parse_target("Example.COM"));
+    assert(t.host == "example.com" && t.port == 443);
+    t = Result::unwrap(parse_target("example.com:8443"));
+    assert(t.host == "example.com" && t.port == 8443);
+    t = Result::unwrap(parse_target("https://www.example.com/a/b?c=d:1"));
+    assert(t.host == "www.example.com" && t.port == 443);
+    t = Result::unwrap(parse_target("[2001:db8::1]:993"));
+    assert(t.host == "2001:db8::1" && t.port == 993);
+    t = Result::unwrap(parse_target("2001:db8::1"));
+    assert(t.host == "2001:db8::1" && t.port == 443);
+    assert(Result::is_err(&parse_target("example.com:https")));
+    assert(Result::is_err(&parse_target(":443")));
+    assert(Result::is_err(&parse_target("[::1")));
+}
+
+unittest "object identifiers"
+{
+    assert(oid_text(&Result::unwrap(from_hex("2a864886f70d01010b"))) == "1.2.840.113549.1.1.11");       // sha256WithRSAEncryption
+    assert(oid_text(&Result::unwrap(from_hex("550403"))) == "2.5.4.3");
+    assert(oid_text(&Result::unwrap(from_hex("2b0601040182371502"))) == "1.3.6.1.4.1.311.21.2");
+    assert(attribute_label(&Result::unwrap(from_hex("55040a"))) == "O");
+    assert(attribute_label(&Result::unwrap(from_hex("2b0601040182373c020103"))) == "1.3.6.1.4.1.311.60.2.1.3");
+}
+
+unittest "a distinguished name is decoded from its DER"
+{
+    // C=US, O=Example\, Inc (UTF8String), CN=example.com, built by hand.
+    Vec<u8> der = Result::unwrap(from_hex(
+        "303a310b300906035504061302555331153013060355040a0c0c4578616d706c652c20496e633114301206035504030c0b6578616d706c652e636f6d"));
+    assert(name_text(&der) == "C=US, O=Example\\, Inc, CN=example.com");
+    // A BMPString value, "Zoë" and a character outside the basic plane as a surrogate pair.
+    assert(value_text(&Result::unwrap(from_hex("005a006f00ebd83dde00")), 0x1e) == "Zoë😀");
+    assert(name_text(&Result::unwrap(from_hex("0500"))) == "(a name that cannot be read)");
+    assert(name_text(&Result::unwrap(from_hex("3000"))) == "(empty)");
+    // Cut anywhere, a name is still text and never a fault.
+    foreach (cut in 0..Vec::len(&der)) { _ = name_text(&der[0..cut]); }
+}
+
+unittest "fingerprints and PEM"
+{
+    assert(colon_hex(&[0: u8, 0xab, 0x10]) == "00:ab:10");
+    Vec<u8> bytes = Vec::new();
+    foreach (i in 0..100) { Vec::push(&mut bytes, narrow<u8>(i)); }
+    String pem = pem_text(&bytes);
+    Vec<StringView> lines = StringView::lines(&pem);
+    assert(Vec::len(&lines) == 5 && StringView::len(lines[1]) == 64 && StringView::len(lines[2]) == 64 && StringView::len(lines[3]) == 8);
+    String joined = sprintf("%s%s%s", lines[1], lines[2], lines[3]);
+    assert(Vec::eq(&Result::unwrap(base64_decode(&joined)), &bytes));
+}

@@ -1,0 +1,579 @@
+// lighthouse.cb -- a short text adventure. A storm is coming in, a ship
+// is making for the rocks, and the lighthouse is dark.
+//
+// Type what you want to do in a word or two: `go north` (or just `n`),
+// `take lantern`, `look`, `examine rug`, `inventory`. The tide comes and
+// goes while you play, and the ship does not wait.
+//
+//     cobc -o lighthouse lighthouse.cb
+//     ./lighthouse           play
+//     ./lighthouse demo      watch it being solved (spoils the puzzles)
+
+import std;
+
+const usize BEACH = 0;
+const usize COTTAGE = 1;
+const usize CELLAR = 2;
+const usize PATH = 3;
+const usize FOOT = 4;
+const usize STAIRS = 5;
+const usize GALLERY = 6;
+const usize CAVE = 7;
+
+const usize MATCHES = 0;
+const usize LANTERN = 1;
+const usize OIL = 2;
+const usize ROPE = 3;
+const usize KEY = 4;
+const usize ITEMS = 5;
+
+const usize CARRIED = 100;
+const usize GONE = 101;
+const u32 SHIP_ARRIVES = 80;
+
+struct State
+{
+    usize room;
+    array<usize, 5> place;      // where each thing is: a room, CARRIED or GONE
+    u32 turn;
+    u32 matches;
+    bool rug_moved;
+    bool trap_open;
+    bool lantern_lit;
+    bool door_unlocked;
+    bool rope_tied;
+    bool lamp_filled;
+    bool lamp_lit;
+    bool over;
+}
+
+fn item_name(usize item) : str
+{
+    match (item)
+    {
+        0 : "a box of matches",
+        1 : "a storm lantern",
+        2 : "a can of lamp oil",
+        3 : "a coil of rope",
+        _ : "an iron key",
+    }
+}
+
+fn item_of(StringView word) : Option<usize>
+{
+    if (word == "matches" || word == "match" || word == "box") { Some(MATCHES) }
+    else if (word == "lantern") { Some(LANTERN) }
+    else if (word == "oil" || word == "can") { Some(OIL) }
+    else if (word == "rope" || word == "coil") { Some(ROPE) }
+    else if (word == "key") { Some(KEY) }
+    else { None }
+}
+
+// The sea is out for half of every sixteen turns.
+fn tide_low(u32 turn) : bool
+{
+    turn % 16 >= 8
+}
+
+fn has(ref<State, shared> s, usize item) : bool
+{
+    s.place[item] == CARRIED
+}
+
+fn here(ref<State, shared> s, usize item) : bool
+{
+    s.place[item] == CARRIED || s.place[item] == s.room
+}
+
+// The cellar is the only dark place, and the lantern the only light.
+fn can_see(ref<State, shared> s) : bool
+{
+    s.room != CELLAR || (s.lantern_lit && here(s, LANTERN))
+}
+
+fn describe(ref<State, shared> s)
+{
+    printf("\n");
+    if (!can_see(s))
+    {
+        printf("\u{1b}[1mThe cellar\u{1b}[0m\n");
+        printf("It is pitch dark, and smells of salt and paraffin. The ladder back up\n");
+        printf("is behind you. You could break your neck feeling about down here.\n");
+        return;
+    }
+    match (s.room)
+    {
+        0 : {
+            printf("\u{1b}[1mThe beach\u{1b}[0m\n");
+            printf("Grey shingle under a sky the colour of slate. The wind is getting up.\n");
+            printf("A keeper's cottage stands to the east, and a path climbs north along\n");
+            printf("the cliff toward the lighthouse.\n");
+            if (tide_low(s.turn)) { printf("The tide is out: to the west, the mouth of a sea cave stands clear of the water.\n"); }
+            else { printf("The tide is in: to the west, waves boom in and out of a cave mouth.\n"); }
+        },
+        1 : {
+            printf("\u{1b}[1mThe keeper's cottage\u{1b}[0m\n");
+            printf("One room, long empty: a table, a cold stove, a hook by the door. A rag\n");
+            if (s.rug_moved)
+            {
+                printf("rug lies heaped in the corner, and where it was there is a trapdoor,\n");
+                printf("%s. The door leads west to the beach.\n", if (s.trap_open) { "open on a ladder going down" } else { "shut" });
+            }
+            else
+            {
+                printf("rug covers the middle of the floor. The door leads west to the beach.\n");
+            }
+        },
+        2 : {
+            printf("\u{1b}[1mThe cellar\u{1b}[0m\n");
+            printf("The lantern shows shelves of empty jars, a workbench, and cobwebs older\n");
+            printf("than you are. A ladder goes up to the cottage.\n");
+        },
+        3 : {
+            printf("\u{1b}[1mThe cliff path\u{1b}[0m\n");
+            printf("The path is narrow and the drop is not. Far out, between squalls, you\n");
+            printf("can see the lights of a ship. The beach is south, the lighthouse north.\n");
+        },
+        4 : {
+            printf("\u{1b}[1mThe foot of the lighthouse\u{1b}[0m\n");
+            printf("The tower goes up white into the murk, dark at the top where it should\n");
+            printf("not be. Its door, to the north, is oak banded with iron, and %s.\n",
+                   if (s.door_unlocked) { "stands open" } else { "is locked" });
+            printf("The path goes back south.\n");
+        },
+        5 : {
+            printf("\u{1b}[1mInside the tower\u{1b}[0m\n");
+            printf("A stone stair winds up the wall, but a whole turn of it has fallen in,\n");
+            printf("leaving a gap twice your height. Above the gap an iron ring is set in\n");
+            if (s.rope_tied) { printf("the wall, and your rope hangs from it. The door is south.\n"); }
+            else { printf("the wall. The door is south.\n"); }
+        },
+        6 : {
+            printf("\u{1b}[1mThe lamp room\u{1b}[0m\n");
+            printf("Glass all round, rattling in the wind, and the sea a long way down. In\n");
+            printf("the middle stands the great lamp in its cage of lenses.\n");
+            if (s.lamp_lit) { printf("It is burning, and the beam sweeps out over the water.\n"); }
+            else if (s.lamp_filled) { printf("Its reservoir is full; the wick is waiting.\n"); }
+            else { printf("Its reservoir is bone dry.\n"); }
+            printf("The stair goes down.\n");
+        },
+        _ : {
+            printf("\u{1b}[1mThe sea cave\u{1b}[0m\n");
+            printf("Wet rock, dripping, and the sound of the sea much too close. Left behind\n");
+            printf("by the tide is a pool, clear to the bottom. The way out is east.\n");
+        },
+    }
+    foreach (item in 0..ITEMS)
+    {
+        if (s.place[item] == s.room)
+        {
+            if (item == KEY && s.room == CAVE) { printf("Something dark lies at the bottom of the pool: an iron key.\n"); }
+            else if (item == LANTERN && s.room == COTTAGE) { printf("A storm lantern hangs on the hook.\n"); }
+            else if (item == MATCHES && s.room == COTTAGE) { printf("There is a box of matches on the table.\n"); }
+            else { printf("There is %s here.\n", item_name(item)); }
+        }
+    }
+}
+
+fn inventory(ref<State, shared> s)
+{
+    bool any = false;
+    foreach (item in 0..ITEMS)
+    {
+        if (has(s, item))
+        {
+            if (!any) { printf("You are carrying:\n"); }
+            any = true;
+            if (item == LANTERN && s.lantern_lit) { printf("  a storm lantern, lit\n"); }
+            else if (item == MATCHES) { printf("  a box of matches (%d left)\n", s.matches); }
+            else { printf("  %s\n", item_name(item)); }
+        }
+    }
+    if (!any) { printf("You are carrying nothing.\n"); }
+}
+
+// Where a direction leads from here, or why it does not.
+fn go(ref<State, exclusive> s, StringView dir)
+{
+    usize from = s.room;
+    bool n = dir == "n" || dir == "north";
+    bool so = dir == "s" || dir == "south";
+    bool e = dir == "e" || dir == "east";
+    bool w = dir == "w" || dir == "west";
+    bool u = dir == "u" || dir == "up";
+    bool d = dir == "d" || dir == "down";
+    bool inward = dir == "in" || dir == "inside";
+    bool out = dir == "out" || dir == "outside";
+    if (from == BEACH && n) { s.room = PATH; }
+    else if (from == BEACH && e) { s.room = COTTAGE; }
+    else if (from == BEACH && (w || inward))
+    {
+        if (tide_low(s.turn)) { s.room = CAVE; }
+        else { printf("The cave mouth is full of sea. You would be dashed to pieces. Perhaps when the tide is out.\n"); }
+    }
+    else if (from == COTTAGE && (w || out)) { s.room = BEACH; }
+    else if (from == COTTAGE && d)
+    {
+        if (s.trap_open) { s.room = CELLAR; }
+        else if (s.rug_moved) { printf("The trapdoor is shut.\n"); }
+        else { printf("There is no way down that you can see.\n"); }
+    }
+    else if (from == CELLAR && (u || out)) { s.room = COTTAGE; }
+    else if (from == PATH && so) { s.room = BEACH; }
+    else if (from == PATH && n) { s.room = FOOT; }
+    else if (from == FOOT && so) { s.room = PATH; }
+    else if (from == FOOT && (n || inward))
+    {
+        if (s.door_unlocked) { s.room = STAIRS; }
+        else { printf("The door is locked, and has kept out worse weather than you.\n"); }
+    }
+    else if (from == STAIRS && (so || out)) { s.room = FOOT; }
+    else if (from == STAIRS && u)
+    {
+        if (s.rope_tied)
+        {
+            printf("You go up the rope hand over hand, and do not look down.\n");
+            s.room = GALLERY;
+        }
+        else { printf("The gap in the stair is far too high to jump, and the wall is smooth.\n"); }
+    }
+    else if (from == GALLERY && d) { s.room = STAIRS; }
+    else if (from == CAVE && (e || out)) { s.room = BEACH; }
+    else { printf("You cannot go that way.\n"); }
+    if (s.room != from) { describe(s); }
+}
+
+fn take(ref<State, exclusive> s, StringView noun)
+{
+    if (Some(item) = item_of(noun))
+    {
+        if (has(s, item)) { printf("You already have it.\n"); }
+        else if (s.place[item] != s.room || !can_see(s)) { printf("You see no such thing here.\n"); }
+        else
+        {
+            s.place[item] = CARRIED;
+            if (item == KEY) { printf("You plunge your arm in to the shoulder. The water is bitterly cold. You have the key.\n"); }
+            else { printf("Taken.\n"); }
+        }
+    }
+    else if (noun == "rug") { printf("It is filthy, and you have no use for it. You could move it, though.\n"); }
+    else { printf("You see no such thing here.\n"); }
+}
+
+fn drop_item(ref<State, exclusive> s, StringView noun)
+{
+    if (Some(item) = item_of(noun))
+    {
+        if (has(s, item))
+        {
+            s.place[item] = s.room;
+            printf("Dropped.\n");
+            return;
+        }
+    }
+    printf("You are not carrying that.\n");
+}
+
+fn examine(ref<State, shared> s, StringView noun)
+{
+    if (!can_see(s)) { printf("You cannot see a thing.\n"); }
+    else if (noun == "rug" && s.room == COTTAGE)
+    {
+        if (s.rug_moved) { printf("A rag rug, heaped in the corner.\n"); }
+        else { printf("A rag rug. One corner does not lie flat, as if something under it stood proud of the floor.\n"); }
+    }
+    else if ((noun == "trapdoor" || noun == "door") && s.room == COTTAGE && s.rug_moved) { printf("A trapdoor with an iron ring to lift it by.\n"); }
+    else if ((noun == "door" || noun == "lock") && s.room == FOOT) { printf("Oak and iron. The keyhole is big enough to put a finger in.\n"); }
+    else if ((noun == "ring" || noun == "gap" || noun == "stair" || noun == "stairs") && s.room == STAIRS)
+    {
+        printf("The ring is as thick as your wrist: keepers hauled oil up on it. A rope through that would hold anyone.\n");
+    }
+    else if (noun == "lamp" && s.room == GALLERY)
+    {
+        if (s.lamp_filled) { printf("The reservoir is full and the wick is wet with oil.\n"); }
+        else { printf("A brass reservoir with a filler cap, a wick as broad as your hand, and not a drop of oil.\n"); }
+    }
+    else if (noun == "pool" && s.room == CAVE)
+    {
+        if (s.place[KEY] == CAVE) { printf("Among the pebbles at the bottom lies an iron key. The last keeper must have dropped it here.\n"); }
+        else { printf("Pebbles, and a crab who wants nothing to do with you.\n"); }
+    }
+    else if (noun == "ship" || noun == "sea") { printf("She is closer than she was.\n"); }
+    else if (Some(item) = item_of(noun))
+    {
+        if (!here(s, item)) { printf("You see no such thing here.\n"); }
+        else if (item == MATCHES) { printf("%d left. Keep them dry.\n", s.matches); }
+        else if (item == LANTERN) { printf("%s\n", if (s.lantern_lit) { "It burns with a small steady flame." } else { "It has oil in it, and is not lit." }); }
+        else if (item == OIL) { printf("Heavy, and full. Enough for one long night.\n"); }
+        else if (item == ROPE) { printf("Tarred hemp, sound, about four times your height.\n"); }
+        else { printf("An iron key the length of your hand, rusty but whole.\n"); }
+    }
+    else { printf("You see nothing special.\n"); }
+}
+
+fn light(ref<State, exclusive> s, StringView noun)
+{
+    if (!has(s, MATCHES)) { printf("You have nothing to light it with.\n"); }
+    else if (s.matches == 0) { printf("The box is empty.\n"); }
+    else if (noun == "lantern")
+    {
+        if (!here(s, LANTERN)) { printf("You have no lantern.\n"); }
+        else if (s.lantern_lit) { printf("It is already lit.\n"); }
+        else
+        {
+            s.matches -= 1;
+            s.lantern_lit = true;
+            printf("The match flares, the wick catches, and the lantern throws a warm circle of light.\n");
+            if (s.room == CELLAR) { describe(s); }
+        }
+    }
+    else if (noun == "lamp" && s.room == GALLERY)
+    {
+        if (s.lamp_lit) { printf("It is already burning.\n"); }
+        else if (!s.lamp_filled) { printf("There is no sense in wasting a match on a dry wick.\n"); }
+        else
+        {
+            s.matches -= 1;
+            s.lamp_lit = true;
+            s.over = true;
+            printf("\nThe wick takes the flame slowly, then all at once. The lenses catch it\n");
+            printf("and throw it out across the water, a white arm turning in the dark.\n\n");
+            printf("Out past the rocks, the ship's lights waver, and swing away to the south.\n");
+            printf("She will be in harbour by morning, and never know your name.\n\n");
+            printf("\u{1b}[1mYou lit the lighthouse in %d turns.\u{1b}[0m\n", s.turn + 1);
+        }
+    }
+    else if (noun == "match" || noun == "matches")
+    {
+        s.matches -= 1;
+        printf("It burns down to your fingers and goes out. %d left.\n", s.matches);
+    }
+    else { printf("That will not burn.\n"); }
+}
+
+// Everything else: one verb at a time.
+fn other(ref<State, exclusive> s, StringView verb, StringView noun)
+{
+    if (verb == "move" || verb == "push" || verb == "pull" || verb == "lift" || verb == "roll")
+    {
+        if (noun == "rug" && s.room == COTTAGE)
+        {
+            if (s.rug_moved) { printf("You have moved it already.\n"); }
+            else
+            {
+                s.rug_moved = true;
+                printf("You drag the rug aside in a cloud of dust. Under it is a trapdoor.\n");
+            }
+        }
+        else if ((noun == "trapdoor" || noun == "ring") && s.room == COTTAGE && s.rug_moved) { open(s, noun); }
+        else { printf("Nothing comes of that.\n"); }
+    }
+    else if (verb == "open" || verb == "unlock") { open(s, noun); }
+    else if (verb == "fill" || verb == "pour" || verb == "empty")
+    {
+        if (s.room != GALLERY) { printf("There is nothing here that wants filling.\n"); }
+        else if (!has(s, OIL)) { printf("You have no oil.\n"); }
+        else
+        {
+            s.lamp_filled = true;
+            s.place[OIL] = GONE;
+            printf("You unscrew the cap and pour until the can is empty. The wick darkens as it drinks.\n");
+        }
+    }
+    else if (verb == "tie" || verb == "throw" || verb == "attach" || verb == "fasten")
+    {
+        if (!has(s, ROPE)) { printf("You have nothing to tie.\n"); }
+        else if (s.room != STAIRS) { printf("There is nothing here worth tying a rope to.\n"); }
+        else
+        {
+            s.rope_tied = true;
+            s.place[ROPE] = GONE;
+            printf("On the third throw the rope goes through the ring. You haul it level and knot it fast.\n");
+        }
+    }
+    else if (verb == "climb")
+    {
+        if (s.room == STAIRS) { go(s, "up"); }
+        else if (s.room == COTTAGE && s.trap_open) { go(s, "down"); }
+        else if (s.room == CELLAR) { go(s, "up"); }
+        else { printf("There is nothing here to climb.\n"); }
+    }
+    else if (verb == "wait" || verb == "z") { printf("You wait. The wind does not.\n"); }
+    else { printf("I do not know how to do that. (Try `help`.)\n"); }
+}
+
+fn open(ref<State, exclusive> s, StringView noun)
+{
+    if (s.room == COTTAGE && s.rug_moved && (noun == "trapdoor" || noun == "door" || noun == "ring"))
+    {
+        if (s.trap_open) { printf("It is open.\n"); }
+        else
+        {
+            s.trap_open = true;
+            printf("The trapdoor comes up with a groan. A ladder goes down into the dark.\n");
+        }
+    }
+    else if (s.room == FOOT && (noun == "door" || noun == "lock" || noun == "lighthouse"))
+    {
+        if (s.door_unlocked) { printf("It is open.\n"); }
+        else if (!has(s, KEY)) { printf("It is locked, and you have no key.\n"); }
+        else
+        {
+            s.door_unlocked = true;
+            printf("The key turns as if it were oiled yesterday. The door swings inward.\n");
+        }
+    }
+    else { printf("You cannot open that.\n"); }
+}
+
+fn help()
+{
+    printf("Say what to do in one or two words. Some that work:\n");
+    printf("  n s e w up down in out      look (l)      inventory (i)\n");
+    printf("  take THING    drop THING    examine THING (x)    open THING\n");
+    printf("  move, light, fill, tie, climb, wait    quit\n");
+}
+
+// What the storm and the sea do after each turn.
+fn weather(ref<State, exclusive> s)
+{
+    s.turn += 1;
+    if (s.over) { return; }
+    if (s.room == CAVE && !tide_low(s.turn))
+    {
+        printf("\nThe sea comes back into the cave all at once, lifts you off your feet,\n");
+        printf("and throws you out onto the shingle, soaked and coughing.\n");
+        s.room = BEACH;
+        describe(s);
+    }
+    else if (s.room == BEACH && tide_low(s.turn) != tide_low(s.turn - 1))
+    {
+        if (tide_low(s.turn)) { printf("\nThe tide has gone out. The cave mouth to the west stands clear.\n"); }
+        else { printf("\nThe tide is coming in. The sea is back in the cave mouth.\n"); }
+    }
+    if (s.turn == 25) { printf("\nIt has begun to rain, hard and sideways.\n"); }
+    else if (s.turn == 50) { printf("\nThunder. The ship's lights are much nearer, and she has not turned.\n"); }
+    else if (s.turn == 70) { printf("\nYou can hear her bell now, over the wind. There is very little time.\n"); }
+    else if (s.turn >= SHIP_ARRIVES)
+    {
+        s.over = true;
+        printf("\nA sound comes up from the rocks that you will not forget: timber, and\n");
+        printf("then nothing. The lighthouse stood dark, and the ship is gone.\n\n");
+        printf("\u{1b}[1mYou were too late.\u{1b}[0m\n");
+    }
+}
+
+fn obey(ref<State, exclusive> s, StringView line)
+{
+    String lower = StringView::to_ascii_lower(line);
+    // The first two words that are not padding are the verb and the noun.
+    StringView verb = "";
+    StringView noun = "";
+    StringView third = "";
+    usize found = 0;
+    foreach (word in StringView::split_whitespace(&lower))
+    {
+        if (word == "the" || word == "a" || word == "an" || word == "to" || word == "at" || word == "with")
+        {
+            continue;
+        }
+        if (found == 0) { verb = word; }
+        else if (found == 1) { noun = word; }
+        else if (found == 2) { third = word; }
+        found += 1;
+    }
+    if (found == 0) { return; }
+    // `pick up lantern` means `take lantern`.
+    if (verb == "pick" && noun == "up") { noun = third; }
+    if (verb == "quit" || verb == "q")
+    {
+        s.over = true;
+        printf("You turn your back on the sea.\n");
+        return;
+    }
+    if (verb == "help" || verb == "?") { help(); return; }
+    if (verb == "i" || verb == "inventory" || verb == "inv") { inventory(s); return; }
+    if (verb == "look" || verb == "l")
+    {
+        if (found > 1) { examine(s, noun); } else { describe(s); }
+        return;
+    }
+    if (verb == "go" || verb == "walk" || verb == "run") { go(s, noun); }
+    else if (verb == "n" || verb == "s" || verb == "e" || verb == "w" || verb == "u" || verb == "d" || verb == "north"
+             || verb == "south" || verb == "east" || verb == "west" || verb == "up" || verb == "down" || verb == "in" || verb == "out"
+             || verb == "inside" || verb == "outside") { go(s, verb); }
+    else if (verb == "take" || verb == "get" || verb == "grab" || verb == "pick") { take(s, noun); }
+    else if (verb == "drop" || verb == "leave") { drop_item(s, noun); }
+    else if (verb == "x" || verb == "examine" || verb == "inspect" || verb == "read" || verb == "search") { examine(s, noun); }
+    else if (verb == "light" || verb == "strike" || verb == "ignite") { light(s, noun); }
+    else { other(s, verb, noun); }
+    weather(s);
+}
+
+fn main()
+{
+    bool demo = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(text) = arg(0)) { demo = &text == "demo"; }
+    }
+    State s = State {
+        .room = BEACH,
+        .place = [COTTAGE, COTTAGE, CELLAR, CELLAR, CAVE],
+        .turn = 0,
+        .matches = 4,
+        .rug_moved = false,
+        .trap_open = false,
+        .lantern_lit = false,
+        .door_unlocked = false,
+        .rope_tied = false,
+        .lamp_filled = false,
+        .lamp_lit = false,
+        .over = false,
+    };
+    printf("\n\u{1b}[1mTHE LIGHTHOUSE\u{1b}[0m\n\n");
+    printf("The mail boat put you ashore an hour ago and would not stay. The keeper\n");
+    printf("has been dead a month, the relief is not due till spring, and tonight,\n");
+    printf("of all nights, there is a ship standing in toward the rocks.\n");
+    describe(&s);
+    if (demo)
+    {
+        array<str, 21> script = [
+            "east", "take matches", "take lantern", "examine rug", "move rug", "open trapdoor", "light lantern",
+            "down", "take oil", "take rope", "up", "west", "west", "take key", "east", "north", "north",
+            "unlock door", "north", "tie rope", "climb",
+        ];
+        foreach (step in script)
+        {
+            printf("\n\u{1b}[38;2;120;200;255m> %s\u{1b}[0m\n", step);
+            flush_stdout();
+            sleep_ms(700);
+            obey(&mut s, step);
+        }
+        array<str, 3> ending = ["examine lamp", "fill lamp", "light lamp"];
+        foreach (step in ending)
+        {
+            printf("\n\u{1b}[38;2;120;200;255m> %s\u{1b}[0m\n", step);
+            flush_stdout();
+            sleep_ms(700);
+            obey(&mut s, step);
+        }
+        return;
+    }
+    while (!s.over)
+    {
+        printf("\n> ");
+        flush_stdout();
+        Option<String> line = match (read_line())
+        {
+            Ok(l)  : l,
+            Err(e) : None,
+        };
+        if (Some(text) = line) { obey(&mut s, &text); }
+        else
+        {
+            printf("\n");
+            break;
+        }
+    }
+}

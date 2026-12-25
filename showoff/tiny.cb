@@ -1,0 +1,1031 @@
+// tiny.cb -- a whole programming language in one file: a lexer, a
+// one-pass compiler with constant folding, a bytecode virtual machine
+// and a disassembler.
+//
+// The language, Tiny, has integers, arrays, functions with recursion,
+// `let`, `if`/`else`, `while`, `return` and `print`:
+//
+//     fn fib(n) { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+//     fn main() { print "fib(27) = ", fib(27); }
+//
+// The compiler reads the source once and writes instructions for a stack
+// machine as it goes; expressions made only of constants are worked out
+// while compiling. Mistakes in a program are reported with their line,
+// both when compiling and when running (overflow, division by zero, an
+// index out of range), and never bring the machine itself down.
+//
+//     cobc -o tiny tiny.cb
+//     ./tiny                 five programs, each checked against its expected output
+//     ./tiny prog.tiny       run a program
+//     ./tiny -d prog.tiny    show its bytecode instead
+
+import std;
+
+enum Op : u8
+{
+    Push,           // push the constant `arg`
+    Pop,
+    Load,           // push local number `arg`
+    Store,          // pop into local number `arg`
+    Add, Sub, Mul, Div, Mod, Neg, Not,
+    Lt, Le, Gt, Ge, Eq, Ne,
+    Jump,           // go to instruction `arg`
+    JumpIfZero,     // pop; go to `arg` if it was 0
+    Call,           // call function number `arg`
+    Return,         // pop the result, drop the frame, push the result
+    Print,          // pop and print a number
+    PrintText,      // print text number `arg`
+    NewArray,       // pop a length, push a new array of zeros
+    Get,            // pop index and array, push the element
+    Set,            // pop value, index and array, store the element
+    Len,            // pop an array, push its length
+    Halt,
+}
+
+struct Inst
+{
+    Op op;
+    i64 arg;
+}
+
+struct Func
+{
+    String name;
+    usize arity;
+    usize entry;        // its first instruction
+    usize locals;       // parameters and `let`s: the size of its frame
+    bool defined;
+    u32 first_use;      // the line of the first call, for "not defined"
+}
+
+struct Program
+{
+    Vec<Inst> code;
+    Vec<u32> line;      // the source line each instruction came from
+    Vec<Func> funcs;
+    Vec<String> texts;
+    usize folded;       // operations worked out while compiling
+}
+
+const u8 NUMBER = 0;
+const u8 NAME = 1;
+const u8 TEXT = 2;
+const u8 SYMBOL = 3;
+const u8 END = 4;
+
+struct Token
+{
+    u8 kind;
+    i64 number;
+    usize from;         // its text is src[from .. to]
+    usize to;
+    u32 line;
+}
+
+fn lex(StringView src) : Result<Vec<Token>, String>
+{
+    slice<u8, shared> b = StringView::as_bytes(src);
+    usize n = slice_len(b);
+    Vec<Token> toks = Vec::new();
+    usize i = 0;
+    u32 line = 1;
+    while (i < n)
+    {
+        u8 c = b[i];
+        if (c == b'\n')
+        {
+            line += 1;
+            i += 1;
+        }
+        else if (ascii_is_space(c)) { i += 1; }
+        else if (c == b'/' && i + 1 < n && b[i + 1] == b'/')
+        {
+            while (i < n && b[i] != b'\n') { i += 1; }
+        }
+        else if (ascii_is_digit(c))
+        {
+            usize from = i;
+            i64 value = 0;
+            while (i < n && ascii_is_digit(b[i]))
+            {
+                Option<i64> next = checked_mul(value, 10);
+                if (Some(v) = next) { next = checked_add(v, widen<i64>(b[i] - b'0')); }
+                if (Some(v) = next) { value = v; }
+                else { return Err(sprintf("line %d: this number is too large", line)); }
+                i += 1;
+            }
+            Vec::push(&mut toks, Token { .kind = NUMBER, .number = value, .from = from, .to = i, .line = line });
+        }
+        else if (ascii_is_alpha(c) || c == b'_')
+        {
+            usize from = i;
+            while (i < n && (ascii_is_alnum(b[i]) || b[i] == b'_')) { i += 1; }
+            Vec::push(&mut toks, Token { .kind = NAME, .number = 0, .from = from, .to = i, .line = line });
+        }
+        else if (c == b'"')
+        {
+            usize from = i + 1;
+            i += 1;
+            while (i < n && b[i] != b'"' && b[i] != b'\n') { i += 1; }
+            if (i >= n || b[i] != b'"') { return Err(sprintf("line %d: this text has no closing quote", line)); }
+            Vec::push(&mut toks, Token { .kind = TEXT, .number = 0, .from = from, .to = i, .line = line });
+            i += 1;
+        }
+        else
+        {
+            usize len = 1;
+            if (i + 1 < n)
+            {
+                u8 d = b[i + 1];
+                bool pair = (d == b'=' && (c == b'=' || c == b'!' || c == b'<' || c == b'>'))
+                    || (c == b'&' && d == b'&') || (c == b'|' && d == b'|');
+                if (pair) { len = 2; }
+            }
+            if (len == 1 && !StringView::contains("+-*/%<>=!(){}[],;", &src[i..i + 1]))
+            {
+                return Err(sprintf("line %d: `%s` means nothing here", line, &src[i..i + 1]));
+            }
+            Vec::push(&mut toks, Token { .kind = SYMBOL, .number = 0, .from = i, .to = i + len, .line = line });
+            i += len;
+        }
+    }
+    Vec::push(&mut toks, Token { .kind = END, .number = 0, .from = n, .to = n, .line = line });
+    Ok(toks)
+}
+
+struct Compiler
+{
+    String src;
+    Vec<Token> toks;
+    usize at;
+    Program p;
+    Vec<String> scope;      // the names of the current function's locals, by slot
+    usize most_locals;
+    usize barrier;          // instructions before this one may be jumped to: no folding across it
+}
+
+fn Compiler::line(ref<Compiler, shared> c) : u32
+{
+    c.toks[c.at].line
+}
+
+fn Compiler::fail(ref<Compiler, shared> c, str what) : String
+{
+    Token t = c.toks[c.at];
+    if (t.kind == END) { sprintf("line %d: %s, but the program ends here", t.line, what) }
+    else { sprintf("line %d: %s, but found `%s`", t.line, what, &c.src[t.from..t.to]) }
+}
+
+// Whether the current token is the symbol or word `s`.
+fn Compiler::is(ref<Compiler, shared> c, StringView s) : bool
+{
+    Token t = c.toks[c.at];
+    (t.kind == SYMBOL || t.kind == NAME) && &c.src[t.from..t.to] == s
+}
+
+fn Compiler::take(ref<Compiler, exclusive> c, StringView s) : bool
+{
+    if (Compiler::is(c, s))
+    {
+        c.at += 1;
+        return true;
+    }
+    false
+}
+
+fn Compiler::need(ref<Compiler, exclusive> c, StringView s, str what) : Result<void, String>
+{
+    if (Compiler::take(c, s)) { Ok(()) } else { Err(Compiler::fail(c, what)) }
+}
+
+fn Compiler::name(ref<Compiler, exclusive> c, str what) : Result<String, String>
+{
+    Token t = c.toks[c.at];
+    if (t.kind != NAME) { return Err(Compiler::fail(c, what)); }
+    c.at += 1;
+    Ok(String::copy(&c.src[t.from..t.to]))
+}
+
+fn Compiler::emit(ref<Compiler, exclusive> c, Op op, i64 arg) : usize
+{
+    Vec::push(&mut c.p.code, Inst { .op = op, .arg = arg });
+    Vec::push(&mut c.p.line, c.toks[if (c.at > 0) { c.at - 1 } else { 0 }].line);
+    Vec::len(&c.p.code) - 1
+}
+
+// The number of the next instruction, as a place to jump to.
+fn Compiler::here(ref<Compiler, exclusive> c) : i64
+{
+    c.barrier = Vec::len(&c.p.code);
+    narrow<i64>(c.barrier)
+}
+
+// Makes the jump at instruction `jump` come here.
+fn Compiler::land(ref<Compiler, exclusive> c, usize jump)
+{
+    i64 target = Compiler::here(c);
+    c.p.code[jump].arg = target;
+}
+
+fn fold(Op op, i64 a, i64 b) : Option<i64>
+{
+    match (op)
+    {
+        Op::Add : checked_add(a, b),
+        Op::Sub : checked_sub(a, b),
+        Op::Mul : checked_mul(a, b),
+        Op::Div : checked_div(a, b),
+        Op::Mod : checked_rem(a, b),
+        Op::Lt  : Some(if (a < b) { 1 } else { 0 }),
+        Op::Le  : Some(if (a <= b) { 1 } else { 0 }),
+        Op::Gt  : Some(if (a > b) { 1 } else { 0 }),
+        Op::Ge  : Some(if (a >= b) { 1 } else { 0 }),
+        Op::Eq  : Some(if (a == b) { 1 } else { 0 }),
+        Op::Ne  : Some(if (a != b) { 1 } else { 0 }),
+        _       : None,
+    }
+}
+
+// Emits a two-operand instruction, or, when both operands are constants
+// just pushed, replaces all three by the answer. What cannot be worked
+// out safely (an overflow, a division by zero) is left for the run.
+fn Compiler::binary_op(ref<Compiler, exclusive> c, Op op)
+{
+    usize n = Vec::len(&c.p.code);
+    if (n >= 2 && n - 2 >= c.barrier && c.p.code[n - 1].op == Op::Push && c.p.code[n - 2].op == Op::Push)
+    {
+        if (Some(v) = fold(op, c.p.code[n - 2].arg, c.p.code[n - 1].arg))
+        {
+            Vec::truncate(&mut c.p.code, n - 1);
+            Vec::truncate(&mut c.p.line, n - 1);
+            c.p.code[n - 2].arg = v;
+            c.p.folded += 1;
+            return;
+        }
+    }
+    _ = Compiler::emit(c, op, 0);
+}
+
+fn Compiler::unary_op(ref<Compiler, exclusive> c, Op op)
+{
+    usize n = Vec::len(&c.p.code);
+    if (n >= 1 && n - 1 >= c.barrier && c.p.code[n - 1].op == Op::Push)
+    {
+        i64 a = c.p.code[n - 1].arg;
+        Option<i64> v = if (op == Op::Neg) { checked_neg(a) } else { Some(if (a == 0) { 1 } else { 0 }) };
+        if (Some(folded) = v)
+        {
+            c.p.code[n - 1].arg = folded;
+            c.p.folded += 1;
+            return;
+        }
+    }
+    _ = Compiler::emit(c, op, 0);
+}
+
+fn Compiler::slot(ref<Compiler, shared> c, StringView name) : Option<usize>
+{
+    usize i = Vec::len(&c.scope);
+    while (i > 0)
+    {
+        i -= 1;
+        if (&c.scope[i] == name) { return Some(i); }
+    }
+    None
+}
+
+// The number of the function `name`, known or yet to be defined.
+fn Compiler::func(ref<Compiler, exclusive> c, String name, usize arity, u32 line) : usize
+{
+    foreach (i, f in &c.p.funcs)
+    {
+        if (f.name == name) { return i; }
+    }
+    Vec::push(&mut c.p.funcs, Func { .name = name, .arity = arity, .entry = 0, .locals = 0, .defined = false, .first_use = line });
+    Vec::len(&c.p.funcs) - 1
+}
+
+// How tightly a two-operand operator binds; 0 for anything else.
+fn Compiler::binding(ref<Compiler, shared> c) : u32
+{
+    if (c.toks[c.at].kind != SYMBOL) { 0 }
+    else if (Compiler::is(c, "||")) { 1 }
+    else if (Compiler::is(c, "&&")) { 2 }
+    else if (Compiler::is(c, "==") || Compiler::is(c, "!=")) { 3 }
+    else if (Compiler::is(c, "<") || Compiler::is(c, "<=") || Compiler::is(c, ">") || Compiler::is(c, ">=")) { 4 }
+    else if (Compiler::is(c, "+") || Compiler::is(c, "-")) { 5 }
+    else if (Compiler::is(c, "*") || Compiler::is(c, "/") || Compiler::is(c, "%")) { 6 }
+    else { 0 }
+}
+
+fn Compiler::expression(ref<Compiler, exclusive> c, u32 least) : Result<void, String>
+{
+    Compiler::unary(c)?;
+    while (true)
+    {
+        u32 bind = Compiler::binding(c);
+        if (bind == 0 || bind < least) { break; }
+        Token t = c.toks[c.at];
+        c.at += 1;
+        u8 first = StringView::as_bytes(&c.src)[t.from];
+        bool two = t.to - t.from == 2;
+        if (bind <= 2)
+        {
+            // a && b, a || b: the right side runs only if it can matter.
+            // Both give exactly 0 or 1.
+            if (bind == 1)
+            {
+                usize try_right = Compiler::emit(c, Op::JumpIfZero, 0);
+                _ = Compiler::emit(c, Op::Push, 1);
+                usize done = Compiler::emit(c, Op::Jump, 0);
+                Compiler::land(c, try_right);
+                Compiler::expression(c, bind + 1)?;
+                _ = Compiler::emit(c, Op::Push, 0);
+                _ = Compiler::emit(c, Op::Ne, 0);
+                Compiler::land(c, done);
+            }
+            else
+            {
+                usize give_up = Compiler::emit(c, Op::JumpIfZero, 0);
+                Compiler::expression(c, bind + 1)?;
+                _ = Compiler::emit(c, Op::Push, 0);
+                _ = Compiler::emit(c, Op::Ne, 0);
+                usize done = Compiler::emit(c, Op::Jump, 0);
+                Compiler::land(c, give_up);
+                _ = Compiler::emit(c, Op::Push, 0);
+                Compiler::land(c, done);
+            }
+            continue;
+        }
+        Compiler::expression(c, bind + 1)?;
+        Op op = match (first)
+        {
+            b'+' : Op::Add,
+            b'-' : Op::Sub,
+            b'*' : Op::Mul,
+            b'/' : Op::Div,
+            b'%' : Op::Mod,
+            b'<' : if (two) { Op::Le } else { Op::Lt },
+            b'>' : if (two) { Op::Ge } else { Op::Gt },
+            b'=' : Op::Eq,
+            _    : Op::Ne,
+        };
+        Compiler::binary_op(c, op);
+    }
+    Ok(())
+}
+
+fn Compiler::unary(ref<Compiler, exclusive> c) : Result<void, String>
+{
+    if (Compiler::take(c, "-"))
+    {
+        Compiler::unary(c)?;
+        Compiler::unary_op(c, Op::Neg);
+        return Ok(());
+    }
+    if (Compiler::take(c, "!"))
+    {
+        Compiler::unary(c)?;
+        Compiler::unary_op(c, Op::Not);
+        return Ok(());
+    }
+    Compiler::primary(c)?;
+    while (Compiler::take(c, "["))
+    {
+        Compiler::expression(c, 1)?;
+        Compiler::need(c, "]", "`]` is expected after an index")?;
+        _ = Compiler::emit(c, Op::Get, 0);
+    }
+    Ok(())
+}
+
+fn Compiler::primary(ref<Compiler, exclusive> c) : Result<void, String>
+{
+    Token t = c.toks[c.at];
+    if (t.kind == NUMBER)
+    {
+        c.at += 1;
+        _ = Compiler::emit(c, Op::Push, t.number);
+        return Ok(());
+    }
+    if (Compiler::take(c, "("))
+    {
+        Compiler::expression(c, 1)?;
+        return Compiler::need(c, ")", "`)` is expected");
+    }
+    if (t.kind != NAME) { return Err(Compiler::fail(c, "a value is expected")); }
+    String name = Compiler::name(c, "a name is expected")?;
+    if (!Compiler::take(c, "("))
+    {
+        if (Some(slot) = Compiler::slot(c, &name))
+        {
+            _ = Compiler::emit(c, Op::Load, narrow<i64>(slot));
+            return Ok(());
+        }
+        return Err(sprintf("line %d: no variable is called `%s`", t.line, &name));
+    }
+    usize args = 0;
+    while (!Compiler::is(c, ")"))
+    {
+        Compiler::expression(c, 1)?;
+        args += 1;
+        if (!Compiler::take(c, ",")) { break; }
+    }
+    Compiler::need(c, ")", "`)` is expected after the arguments")?;
+    if (&name == "array" || &name == "len")
+    {
+        if (args != 1) { return Err(sprintf("line %d: `%s` takes one argument", t.line, &name)); }
+        _ = Compiler::emit(c, if (&name == "array") { Op::NewArray } else { Op::Len }, 0);
+        return Ok(());
+    }
+    usize f = Compiler::func(c, name, args, t.line);
+    if (c.p.funcs[f].arity != args)
+    {
+        return Err(sprintf("line %d: `%s` takes %d arguments, and this call gives %d", t.line, &c.p.funcs[f].name, c.p.funcs[f].arity, args));
+    }
+    _ = Compiler::emit(c, Op::Call, narrow<i64>(f));
+    Ok(())
+}
+
+fn Compiler::block(ref<Compiler, exclusive> c) : Result<void, String>
+{
+    Compiler::need(c, "{", "`{` is expected")?;
+    usize outer = Vec::len(&c.scope);
+    while (!Compiler::is(c, "}"))
+    {
+        if (c.toks[c.at].kind == END) { return Err(Compiler::fail(c, "`}` is expected")); }
+        Compiler::statement(c)?;
+    }
+    c.at += 1;
+    // The block's own variables end with it.
+    Vec::truncate(&mut c.scope, outer);
+    Ok(())
+}
+
+fn Compiler::statement(ref<Compiler, exclusive> c) : Result<void, String>
+{
+    if (Compiler::take(c, "let"))
+    {
+        String name = Compiler::name(c, "a name is expected after `let`")?;
+        Compiler::need(c, "=", "`=` is expected")?;
+        Compiler::expression(c, 1)?;
+        Compiler::need(c, ";", "`;` is expected")?;
+        Vec::push(&mut c.scope, name);
+        c.most_locals = max(c.most_locals, Vec::len(&c.scope));
+        _ = Compiler::emit(c, Op::Store, narrow<i64>(Vec::len(&c.scope) - 1));
+    }
+    else if (Compiler::take(c, "if"))
+    {
+        Compiler::expression(c, 1)?;
+        usize skip = Compiler::emit(c, Op::JumpIfZero, 0);
+        Compiler::block(c)?;
+        if (Compiler::take(c, "else"))
+        {
+            usize done = Compiler::emit(c, Op::Jump, 0);
+            Compiler::land(c, skip);
+            if (Compiler::is(c, "if")) { Compiler::statement(c)?; } else { Compiler::block(c)?; }
+            Compiler::land(c, done);
+        }
+        else { Compiler::land(c, skip); }
+    }
+    else if (Compiler::take(c, "while"))
+    {
+        i64 top = Compiler::here(c);
+        Compiler::expression(c, 1)?;
+        usize leave = Compiler::emit(c, Op::JumpIfZero, 0);
+        Compiler::block(c)?;
+        _ = Compiler::emit(c, Op::Jump, top);
+        Compiler::land(c, leave);
+    }
+    else if (Compiler::take(c, "return"))
+    {
+        if (Compiler::is(c, ";")) { _ = Compiler::emit(c, Op::Push, 0); }
+        else { Compiler::expression(c, 1)?; }
+        Compiler::need(c, ";", "`;` is expected")?;
+        _ = Compiler::emit(c, Op::Return, 0);
+    }
+    else if (Compiler::take(c, "print"))
+    {
+        while (true)
+        {
+            Token t = c.toks[c.at];
+            if (t.kind == TEXT)
+            {
+                c.at += 1;
+                Vec::push(&mut c.p.texts, String::copy(&c.src[t.from..t.to]));
+                _ = Compiler::emit(c, Op::PrintText, narrow<i64>(Vec::len(&c.p.texts) - 1));
+            }
+            else
+            {
+                Compiler::expression(c, 1)?;
+                _ = Compiler::emit(c, Op::Print, 0);
+            }
+            if (!Compiler::take(c, ",")) { break; }
+        }
+        Compiler::need(c, ";", "`;` is expected")?;
+        _ = Compiler::emit(c, Op::PrintText, 0);
+    }
+    else
+    {
+        // name = value;   array[index] = value;   or a call for its effect.
+        Token t = c.toks[c.at];
+        Token after = c.toks[min(c.at + 1, Vec::len(&c.toks) - 1)];
+        if (t.kind == NAME && after.kind == SYMBOL && &c.src[after.from..after.to] == "=")
+        {
+            String name = Compiler::name(c, "a name is expected")?;
+            c.at += 1;
+            Compiler::expression(c, 1)?;
+            if (Some(slot) = Compiler::slot(c, &name)) { _ = Compiler::emit(c, Op::Store, narrow<i64>(slot)); }
+            else { return Err(sprintf("line %d: no variable is called `%s`", t.line, &name)); }
+        }
+        else
+        {
+            Compiler::expression(c, 1)?;
+            usize n = Vec::len(&c.p.code);
+            if (Compiler::take(c, "="))
+            {
+                // What was compiled as "fetch an element" becomes "store one".
+                if (c.p.code[n - 1].op != Op::Get) { return Err(sprintf("line %d: only a variable or an element can be assigned", t.line)); }
+                Vec::truncate(&mut c.p.code, n - 1);
+                Vec::truncate(&mut c.p.line, n - 1);
+                Compiler::expression(c, 1)?;
+                _ = Compiler::emit(c, Op::Set, 0);
+            }
+            else { _ = Compiler::emit(c, Op::Pop, 0); }
+        }
+        Compiler::need(c, ";", "`;` is expected")?;
+    }
+    Ok(())
+}
+
+fn Compiler::function(ref<Compiler, exclusive> c) : Result<void, String>
+{
+    u32 line = Compiler::line(c);
+    Compiler::need(c, "fn", "`fn` is expected")?;
+    String name = Compiler::name(c, "a function's name is expected")?;
+    Compiler::need(c, "(", "`(` is expected")?;
+    Vec::clear(&mut c.scope);
+    while (!Compiler::is(c, ")"))
+    {
+        String param = Compiler::name(c, "a parameter's name is expected")?;
+        Vec::push(&mut c.scope, param);
+        if (!Compiler::take(c, ",")) { break; }
+    }
+    Compiler::need(c, ")", "`)` is expected")?;
+    usize arity = Vec::len(&c.scope);
+    usize f = Compiler::func(c, name, arity, line);
+    if (c.p.funcs[f].defined) { return Err(sprintf("line %d: `%s` is defined twice", line, &c.p.funcs[f].name)); }
+    if (c.p.funcs[f].arity != arity)
+    {
+        return Err(sprintf("line %d: `%s` takes %d parameters, but line %d calls it with %d", line, &c.p.funcs[f].name, arity,
+                           c.p.funcs[f].first_use, c.p.funcs[f].arity));
+    }
+    c.most_locals = arity;
+    usize entry = narrow<usize>(Compiler::here(c));
+    c.p.funcs[f].entry = entry;
+    c.p.funcs[f].defined = true;
+    Compiler::block(c)?;
+    // Falling off the end returns 0.
+    _ = Compiler::emit(c, Op::Push, 0);
+    _ = Compiler::emit(c, Op::Return, 0);
+    c.p.funcs[f].locals = c.most_locals;
+    Ok(())
+}
+
+fn compile(StringView source) : Result<Program, String>
+{
+    Vec<Token> tokens = lex(source)?;
+    Compiler c = Compiler {
+        .src = String::copy(source),
+        .toks = tokens,
+        .at = 0,
+        .p = Program { .code = Vec::new(), .line = Vec::new(), .funcs = Vec::new(), .texts = Vec::new(), .folded = 0 },
+        .scope = Vec::new(),
+        .most_locals = 0,
+        .barrier = 0,
+    };
+    Vec::push(&mut c.p.texts, "\n");
+    // The program begins by calling main, then stops.
+    usize start = Compiler::func(&mut c, "main", 0, 1);
+    _ = Compiler::emit(&mut c, Op::Call, narrow<i64>(start));
+    _ = Compiler::emit(&mut c, Op::Halt, 0);
+    while (c.toks[c.at].kind != END)
+    {
+        Compiler::function(&mut c)?;
+    }
+    foreach (f in &c.p.funcs)
+    {
+        if (!f.defined)
+        {
+            if (&f.name == "main") { return Err(sprintf("a program needs `fn main() { ... }`")); }
+            return Err(sprintf("line %d: no function is called `%s`", f.first_use, &f.name));
+        }
+    }
+    Compiler { src, toks, at, p, scope, most_locals, barrier } = c;
+    Ok(p)
+}
+
+fn op_name(Op op) : str
+{
+    match (op)
+    {
+        Op::Push       : "push",
+        Op::Pop        : "pop",
+        Op::Load       : "load",
+        Op::Store      : "store",
+        Op::Add        : "add",
+        Op::Sub        : "sub",
+        Op::Mul        : "mul",
+        Op::Div        : "div",
+        Op::Mod        : "mod",
+        Op::Neg        : "neg",
+        Op::Not        : "not",
+        Op::Lt         : "lt",
+        Op::Le         : "le",
+        Op::Gt         : "gt",
+        Op::Ge         : "ge",
+        Op::Eq         : "eq",
+        Op::Ne         : "ne",
+        Op::Jump       : "jump",
+        Op::JumpIfZero : "jump-if-zero",
+        Op::Call       : "call",
+        Op::Return     : "return",
+        Op::Print      : "print",
+        Op::PrintText  : "print-text",
+        Op::NewArray   : "new-array",
+        Op::Get        : "get",
+        Op::Set        : "set",
+        Op::Len        : "len",
+        Op::Halt       : "halt",
+    }
+}
+
+fn disassemble(ref<Program, shared> p)
+{
+    foreach (i, inst in &p.code)
+    {
+        foreach (f in &p.funcs)
+        {
+            if (f.entry == i && i > 0) { printf("  %s: (%d parameters, %d locals)\n", &f.name, f.arity, f.locals); }
+        }
+        printf("    %4d  %-13s", i, op_name(inst.op));
+        match (inst.op)
+        {
+            Op::Push       : printf(" %d", inst.arg),
+            Op::Load       : printf(" %d", inst.arg),
+            Op::Store      : printf(" %d", inst.arg),
+            Op::Jump       : printf(" -> %d", inst.arg),
+            Op::JumpIfZero : printf(" -> %d", inst.arg),
+            Op::Call       : printf(" %s", &p.funcs[narrow<usize>(inst.arg)].name),
+            Op::PrintText : {
+                if (inst.arg == 0) { printf(" (newline)"); } else { printf(" \"%s\"", &p.texts[narrow<usize>(inst.arg)]); }
+            },
+            _              : {},
+        }
+        printf("\n");
+    }
+}
+
+struct Frame
+{
+    usize back;         // the instruction to return to
+    usize base;         // where this call's locals start on the stack
+}
+
+struct Machine
+{
+    Vec<i64> stack;
+    Vec<Frame> frames;
+    Vec<Vec<i64>> arrays;
+    String out;
+    u64 steps;
+}
+
+fn Machine::new() : Machine
+{
+    Machine { .stack = Vec::new(), .frames = Vec::new(), .arrays = Vec::new(), .out = String::new(), .steps = 0 }
+}
+
+fn Machine::pop(ref<Machine, exclusive> m) : i64
+{
+    Option::unwrap_or(Vec::pop(&mut m.stack), 0)
+}
+
+fn Machine::which_array(ref<Machine, shared> m, i64 number) : Option<usize>
+{
+    if (number >= 0 && narrow<usize>(number) < Vec::len(&m.arrays)) { Some(narrow<usize>(number)) } else { None }
+}
+
+// Runs the program. An error in it comes back as a message with its line.
+fn Machine::run(ref<Machine, exclusive> m, ref<Program, shared> p) : Result<void, String>
+{
+    usize pc = 0;
+    while (true)
+    {
+        Inst inst = p.code[pc];
+        u32 line = p.line[pc];
+        m.steps += 1;
+        pc += 1;
+        match (inst.op)
+        {
+            Op::Push      : Vec::push(&mut m.stack, inst.arg),
+            Op::Pop       : { _ = Machine::pop(m); },
+            Op::Load : {
+                usize base = m.frames[Vec::len(&m.frames) - 1].base;
+                Vec::push(&mut m.stack, m.stack[base + narrow<usize>(inst.arg)]);
+            },
+            Op::Store : {
+                usize base = m.frames[Vec::len(&m.frames) - 1].base;
+                i64 v = Machine::pop(m);
+                m.stack[base + narrow<usize>(inst.arg)] = v;
+            },
+            Op::Neg : {
+                i64 a = Machine::pop(m);
+                if (Some(v) = checked_neg(a)) { Vec::push(&mut m.stack, v); }
+                else { return Err(sprintf("line %d: the result is too large for a number", line)); }
+            },
+            Op::Not : {
+                i64 a = Machine::pop(m);
+                Vec::push(&mut m.stack, if (a == 0) { 1 } else { 0 });
+            },
+            Op::Jump      : { pc = narrow<usize>(inst.arg); },
+            Op::JumpIfZero : {
+                if (Machine::pop(m) == 0) { pc = narrow<usize>(inst.arg); }
+            },
+            Op::Call : {
+                usize f = narrow<usize>(inst.arg);
+                if (Vec::len(&m.frames) >= 200000) { return Err(sprintf("line %d: the calls are nested too deeply (endless recursion?)", line)); }
+                usize base = Vec::len(&m.stack) - p.funcs[f].arity;
+                foreach (k in p.funcs[f].arity..p.funcs[f].locals) { Vec::push(&mut m.stack, 0); }
+                Vec::push(&mut m.frames, Frame { .back = pc, .base = base });
+                pc = p.funcs[f].entry;
+            },
+            Op::Return : {
+                i64 v = Machine::pop(m);
+                Frame f = Option::unwrap(Vec::pop(&mut m.frames));
+                Vec::truncate(&mut m.stack, f.base);
+                Vec::push(&mut m.stack, v);
+                pc = f.back;
+            },
+            Op::Print : {
+                i64 v = Machine::pop(m);
+                String::append(&mut m.out, v);
+            },
+            Op::PrintText : String::append(&mut m.out, &p.texts[narrow<usize>(inst.arg)]),
+            Op::NewArray : {
+                i64 n = Machine::pop(m);
+                if (n < 0 || n > 50000000) { return Err(sprintf("line %d: an array cannot have %d elements", line, n)); }
+                Vec::push(&mut m.arrays, Vec::filled(narrow<usize>(n), 0: i64));
+                Vec::push(&mut m.stack, narrow<i64>(Vec::len(&m.arrays) - 1));
+            },
+            Op::Get : {
+                i64 i = Machine::pop(m);
+                i64 a = Machine::pop(m);
+                if (Some(arr) = Machine::which_array(m, a))
+                {
+                    if (i < 0 || narrow<usize>(i) >= Vec::len(&m.arrays[arr]))
+                    {
+                        return Err(sprintf("line %d: index %d is outside an array of %d", line, i, Vec::len(&m.arrays[arr])));
+                    }
+                    Vec::push(&mut m.stack, m.arrays[arr][narrow<usize>(i)]);
+                }
+                else { return Err(sprintf("line %d: this is not an array", line)); }
+            },
+            Op::Set : {
+                i64 v = Machine::pop(m);
+                i64 i = Machine::pop(m);
+                i64 a = Machine::pop(m);
+                if (Some(arr) = Machine::which_array(m, a))
+                {
+                    if (i < 0 || narrow<usize>(i) >= Vec::len(&m.arrays[arr]))
+                    {
+                        return Err(sprintf("line %d: index %d is outside an array of %d", line, i, Vec::len(&m.arrays[arr])));
+                    }
+                    m.arrays[arr][narrow<usize>(i)] = v;
+                }
+                else { return Err(sprintf("line %d: this is not an array", line)); }
+            },
+            Op::Len : {
+                i64 a = Machine::pop(m);
+                if (Some(arr) = Machine::which_array(m, a)) { Vec::push(&mut m.stack, narrow<i64>(Vec::len(&m.arrays[arr]))); }
+                else { return Err(sprintf("line %d: this is not an array", line)); }
+            },
+            Op::Halt      : { return Ok(()); },
+            _ : {
+                // The two-operand instructions.
+                i64 b = Machine::pop(m);
+                i64 a = Machine::pop(m);
+                if ((inst.op == Op::Div || inst.op == Op::Mod) && b == 0) { return Err(sprintf("line %d: division by zero", line)); }
+                if (Some(v) = fold(inst.op, a, b)) { Vec::push(&mut m.stack, v); }
+                else { return Err(sprintf("line %d: the result is too large for a number", line)); }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn join_lines(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// Compiles and runs `source`; what it printed, or the error.
+fn run_source(StringView source, ref<u64, exclusive> steps) : String
+{
+    Program p = match (compile(source))
+    {
+        Ok(p)  : p,
+        Err(e) : { return sprintf("compile error: %s", &e); },
+    };
+    Machine m = Machine::new();
+    Result<void, String> r = Machine::run(&mut m, &p);
+    *steps = m.steps;
+    match (r)
+    {
+        Ok(v)  : String::clone(&m.out),
+        Err(e) : sprintf("%serror: %s", &m.out, &e),
+    }
+}
+
+fn try(str title, slice<str, shared> lines, str expect, bool listing) : bool
+{
+    String source = join_lines(lines);
+    printf("\n  \u{1b}[1m%s\u{1b}[0m\n", title);
+    foreach (l in lines) { printf("      \u{1b}[38;2;130;140;160m%s\u{1b}[0m\n", *l); }
+    if (listing)
+    {
+        if (Ok(p) = compile(&source))
+        {
+            printf("    compiles to (%d operations worked out by the compiler):\n", p.folded);
+            disassemble(&p);
+        }
+    }
+    u64 steps = 0;
+    u64 t0 = monotonic_ns();
+    String got = run_source(&source, &mut steps);
+    u64 micros = max((monotonic_ns() - t0) / 1000, 1);
+    bool ok = &got == expect;
+    foreach (l in StringView::lines(&got)) { printf("    > %s\n", l); }
+    printf("    %s   %d instructions in %d.%03d ms (%d million a second)\n",
+           if (ok) { "\u{1b}[32mas expected\u{1b}[0m" } else { "\u{1b}[31mNOT WHAT WAS EXPECTED\u{1b}[0m" },
+           steps, micros / 1000, micros % 1000, steps / micros);
+    ok
+}
+
+fn demonstration() : bool
+{
+    bool all = true;
+    all = try("Constants are folded while compiling", &[
+        "fn main() {",
+        "    let seconds = 60 * 60 * 24 * 7;",
+        "    print \"a week is \", seconds, \" seconds; \", 2 + 3 * 4 - (10 / 2) % 3 == 12;",
+        "}",
+    ], "a week is 604800 seconds; 1\n", true) && all;
+
+    all = try("Recursion", &[
+        "fn fib(n) { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }",
+        "fn main() { print \"fib(30) = \", fib(30); }",
+    ], "fib(30) = 832040\n", false) && all;
+
+    all = try("Arrays: the sieve of Eratosthenes", &[
+        "fn main() {",
+        "    let n = 2000000;",
+        "    let composite = array(n);",
+        "    let count = 0;",
+        "    let i = 2;",
+        "    while i < n {",
+        "        if !composite[i] {",
+        "            count = count + 1;",
+        "            let j = i * i;",
+        "            while j < n { composite[j] = 1; j = j + i; }",
+        "        }",
+        "        i = i + 1;",
+        "    }",
+        "    print count, \" primes below \", n;",
+        "}",
+    ], "148933 primes below 2000000\n", false) && all;
+
+    all = try("Backtracking: every way to place eight queens", &[
+        "fn safe(cols, row, col) {",
+        "    let r = 0;",
+        "    while r < row {",
+        "        let c = cols[r];",
+        "        if c == col || c - col == row - r || col - c == row - r { return 0; }",
+        "        r = r + 1;",
+        "    }",
+        "    return 1;",
+        "}",
+        "fn place(cols, row) {",
+        "    if row == len(cols) { return 1; }",
+        "    let ways = 0;",
+        "    let col = 0;",
+        "    while col < len(cols) {",
+        "        if safe(cols, row, col) { cols[row] = col; ways = ways + place(cols, row + 1); }",
+        "        col = col + 1;",
+        "    }",
+        "    return ways;",
+        "}",
+        "fn main() { print place(array(8), 0), \" solutions\"; }",
+    ], "92 solutions\n", false) && all;
+
+    all = try("Mistakes are caught, with their line", &[
+        "fn average(a) {",
+        "    let sum = 0;",
+        "    let i = 0;",
+        "    while i <= len(a) { sum = sum + a[i]; i = i + 1; }",
+        "    return sum / len(a);",
+        "}",
+        "fn main() {",
+        "    print \"starting\";",
+        "    print average(array(4));",
+        "}",
+    ], "starting\nerror: line 4: index 4 is outside an array of 4", false) && all;
+
+    printf("\n  \u{1b}[1mAnd mistakes the compiler finds before anything runs\u{1b}[0m\n");
+    array<str, 5> broken = [
+        "fn main() { let x = ; }",
+        "fn main() { print y; }",
+        "fn main() { print twice(1, 2); }  fn twice(n) { return n * 2; }",
+        "fn main() { print 1 }",
+        "fn f() { return 99999999999999999999; }",
+    ];
+    array<str, 5> messages = [
+        "compile error: line 1: a value is expected, but found `;`",
+        "compile error: line 1: no variable is called `y`",
+        "compile error: line 1: `twice` takes 1 parameters, but line 1 calls it with 2",
+        "compile error: line 1: `;` is expected, but found `}`",
+        "compile error: line 1: this number is too large",
+    ];
+    foreach (i in 0..5: usize)
+    {
+        u64 steps = 0;
+        String got = run_source(broken[i], &mut steps);
+        bool ok = &got == messages[i];
+        all = all && ok;
+        printf("      \u{1b}[38;2;130;140;160m%s\u{1b}[0m\n    > %s  %s\n", broken[i], &got, if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" });
+    }
+    all
+}
+
+fn main() : u8
+{
+    if (arg_count() == 0)
+    {
+        printf("Tiny: a language, its compiler and its virtual machine.\n");
+        if (demonstration())
+        {
+            printf("\n  Every program did exactly what was expected.\n");
+            return 0;
+        }
+        printf("\n  SOMETHING IS WRONG.\n");
+        return 1;
+    }
+    bool listing = false;
+    String path = Result::unwrap_or(arg(arg_count() - 1), String::new());
+    if (arg_count() == 2)
+    {
+        String flag = Result::unwrap_or(arg(0), String::new());
+        listing = &flag == "-d";
+    }
+    if (arg_count() > 2 || (arg_count() == 2 && !listing))
+    {
+        eprintf("usage: tiny [-d] PROGRAM\n");
+        return 2;
+    }
+    String source = match (read_file(&path))
+    {
+        Ok(s) : s,
+        Err(e) : {
+            eprintf("tiny: %s: %s\n", &path, FileError::text(&e));
+            return 2;
+        },
+    };
+    Program p = match (compile(&source))
+    {
+        Ok(p) : p,
+        Err(e) : {
+            eprintf("tiny: %s: %s\n", &path, &e);
+            return 1;
+        },
+    };
+    if (listing)
+    {
+        disassemble(&p);
+        return 0;
+    }
+    Machine m = Machine::new();
+    Result<void, String> r = Machine::run(&mut m, &p);
+    printf("%s", &m.out);
+    if (Err(e) = r)
+    {
+        eprintf("tiny: %s: %s\n", &path, &e);
+        return 1;
+    }
+    0
+}

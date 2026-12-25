@@ -1,0 +1,715 @@
+// perft.cb -- a chess move generator, proved correct by counting.
+//
+// The rules of chess are full of corners: castling through an attacked
+// square, capturing en passant a pawn that then uncovers your own king,
+// a pawn that promotes with check, a pinned piece that may still move
+// along the pin. A move generator that gets one of them wrong plays
+// almost right, which is the worst way to be wrong.
+//
+// The test the chess programmers settled on is "perft": count every
+// sequence of legal moves of a given length from a position, and compare
+// with the count everyone else's generator gets. One missing or extra
+// move in one corner changes the number. This program counts 119,060,324
+// six-move sequences from the starting position, and more from five
+// positions chosen for their awkwardness, and breaks some of the counts
+// down into captures, castlings, promotions, checks and checkmates.
+//
+// The board is twelve 64-bit sets of squares; sliding pieces look along
+// precomputed rays and stop at the first occupied square, found with a
+// count of trailing or leading zeros. The search runs on every core.
+//
+//     cobc -o perft perft.cb
+//     ./perft                       the demonstration
+//     ./perft "FEN" DEPTH           counts under each move of a position
+//     ./perft start 4               ("start" and "kiwipete" are known names)
+
+import std;
+
+const usize PAWN = 0;
+const usize KNIGHT = 1;
+const usize BISHOP = 2;
+const usize ROOK = 3;
+const usize QUEEN = 4;
+const usize KING = 5;
+
+const u32 NORMAL = 0;
+const u32 EN_PASSANT = 1;
+const u32 CASTLE = 2;
+const u32 DOUBLE = 3;
+
+const usize NO_SQUARE = 64;
+
+// Squares are numbered a1 = 0, b1 = 1, ... h8 = 63.
+fn bit(usize square) : u64
+{
+    u64 one = 1;
+    one << narrow<u32>(square)
+}
+
+fn lowest(u64 set) : usize
+{
+    widen<usize>(trailing_zeros(set))
+}
+
+struct Tables
+{
+    Vec<u64> knight;        // the squares a knight on each square attacks
+    Vec<u64> king;
+    Vec<u64> pawn;          // [side * 64 + square]: the squares a pawn attacks
+    Vec<u64> ray;           // [direction * 64 + square]: every square that way, to the edge
+    Vec<u8> keeps;          // the castling rights that survive a move from or to each square
+}
+
+// The square `files` and `ranks` away, as a set; empty if off the board.
+fn offset(usize square, i32 files, i32 ranks) : u64
+{
+    i32 f = narrow<i32>(square % 8) + files;
+    i32 r = narrow<i32>(square / 8) + ranks;
+    if (f < 0 || f > 7 || r < 0 || r > 7) { return 0; }
+    bit(narrow<usize>(r * 8 + f))
+}
+
+fn Tables::new() : Tables
+{
+    Tables t = Tables { .knight = Vec::filled(64, 0: u64), .king = Vec::filled(64, 0: u64), .pawn = Vec::filled(128, 0: u64),
+                        .ray = Vec::filled(512, 0: u64), .keeps = Vec::filled(64, 15: u8) };
+    // Directions 0 to 3 go up the square numbers, 4 to 7 down them.
+    array<i32, 8> files = [0, 1, 1, -1, 0, -1, -1, 1];
+    array<i32, 8> ranks = [1, 0, 1, 1, -1, 0, -1, -1];
+    array<i32, 8> jump_files = [1, 2, 2, 1, -1, -2, -2, -1];
+    array<i32, 8> jump_ranks = [2, 1, -1, -2, -2, -1, 1, 2];
+    foreach (sq in 0..64: usize)
+    {
+        foreach (d in 0..8: usize)
+        {
+            t.knight[sq] |= offset(sq, jump_files[d], jump_ranks[d]);
+            t.king[sq] |= offset(sq, files[d], ranks[d]);
+            foreach (far in 1..8: i32)
+            {
+                u64 there = offset(sq, files[d] * far, ranks[d] * far);
+                if (there == 0) { break; }
+                t.ray[d * 64 + sq] |= there;
+            }
+        }
+        t.pawn[sq] = offset(sq, -1, 1) | offset(sq, 1, 1);
+        t.pawn[64 + sq] = offset(sq, -1, -1) | offset(sq, 1, -1);
+    }
+    // A king or rook that moves, or a rook that is captured, ends a right.
+    t.keeps[4] = 12;
+    t.keeps[0] = 13;
+    t.keeps[7] = 14;
+    t.keeps[60] = 3;
+    t.keeps[56] = 7;
+    t.keeps[63] = 11;
+    t
+}
+
+// What a sliding piece on `square` attacks in one direction: the ray,
+// cut off behind the first occupied square.
+fn slide(ref<Tables, shared> t, usize square, u64 occupied, usize direction) : u64
+{
+    u64 reach = t.ray[direction * 64 + square];
+    u64 blockers = reach & occupied;
+    if (blockers != 0)
+    {
+        usize first = if (direction < 4) { lowest(blockers) } else { 63 - widen<usize>(leading_zeros(blockers)) };
+        reach ^= t.ray[direction * 64 + first];
+    }
+    reach
+}
+
+fn rook_attacks(ref<Tables, shared> t, usize square, u64 occupied) : u64
+{
+    slide(t, square, occupied, 0) | slide(t, square, occupied, 1) | slide(t, square, occupied, 4) | slide(t, square, occupied, 5)
+}
+
+fn bishop_attacks(ref<Tables, shared> t, usize square, u64 occupied) : u64
+{
+    slide(t, square, occupied, 2) | slide(t, square, occupied, 3) | slide(t, square, occupied, 6) | slide(t, square, occupied, 7)
+}
+
+struct Position
+{
+    array<u64, 2> side;         // white's pieces, black's pieces
+    array<u64, 6> kind;         // the pawns of both sides, the knights, ...
+    usize turn;                 // 0 white, 1 black
+    u8 rights;                  // castling: 1 white short, 2 white long, 4 black short, 8 black long
+    usize passant;              // the square a pawn just jumped over, or NO_SQUARE
+}
+
+// Whether `by` attacks `square`: look from the square as each kind of
+// piece, and see whether such a piece is there.
+fn attacked(ref<Tables, shared> t, ref<Position, shared> p, usize square, usize by) : bool
+{
+    u64 them = p.side[by];
+    if ((t.pawn[(1 - by) * 64 + square] & p.kind[PAWN] & them) != 0) { return true; }
+    if ((t.knight[square] & p.kind[KNIGHT] & them) != 0) { return true; }
+    if ((t.king[square] & p.kind[KING] & them) != 0) { return true; }
+    u64 occupied = p.side[0] | p.side[1];
+    if ((rook_attacks(t, square, occupied) & (p.kind[ROOK] | p.kind[QUEEN]) & them) != 0) { return true; }
+    (bishop_attacks(t, square, occupied) & (p.kind[BISHOP] | p.kind[QUEEN]) & them) != 0
+}
+
+fn in_check(ref<Tables, shared> t, ref<Position, shared> p, usize who) : bool
+{
+    attacked(t, p, lowest(p.kind[KING] & p.side[who]), 1 - who)
+}
+
+// A move in 20 bits: from, to, the kind of piece, what it promotes to
+// (0 if it does not), and what is special about it.
+fn pack(usize from, usize to, usize kind, usize promotion, u32 special) : u32
+{
+    narrow<u32>(from | (to << 6) | (kind << 12) | (promotion << 15)) | (special << 18)
+}
+
+fn from_of(u32 m) : usize
+{
+    widen<usize>(m & 63)
+}
+
+fn to_of(u32 m) : usize
+{
+    widen<usize>((m >> 6) & 63)
+}
+
+fn kind_of(u32 m) : usize
+{
+    widen<usize>((m >> 12) & 7)
+}
+
+fn promotion_of(u32 m) : usize
+{
+    widen<usize>((m >> 15) & 7)
+}
+
+fn special_of(u32 m) : u32
+{
+    m >> 18
+}
+
+struct Moves
+{
+    array<u32, 256> list;       // no position has more than 218 moves
+    usize count;
+}
+
+fn add(ref<Moves, exclusive> moves, u32 m)
+{
+    moves.list[moves.count] = m;
+    moves.count += 1;
+}
+
+fn add_all(ref<Moves, exclusive> moves, usize from, u64 targets, usize kind)
+{
+    u64 left = targets;
+    while (left != 0)
+    {
+        add(moves, pack(from, lowest(left), kind, 0, NORMAL));
+        left &= left - 1;
+    }
+}
+
+// Every move that obeys how the pieces move. Some may leave the mover's
+// own king attacked: those are thrown out after they are tried.
+fn generate(ref<Tables, shared> t, ref<Position, shared> p, ref<Moves, exclusive> moves)
+{
+    usize us = p.turn;
+    u64 own = p.side[us];
+    u64 enemy = p.side[1 - us];
+    u64 occupied = own | enemy;
+
+    u64 pawns = p.kind[PAWN] & own;
+    while (pawns != 0)
+    {
+        usize from = lowest(pawns);
+        pawns &= pawns - 1;
+        usize rank = from / 8;
+        usize ahead = if (us == 0) { from + 8 } else { from - 8 };
+        bool promotes = rank == (if (us == 0) { 6 } else { 1 });
+        if ((occupied & bit(ahead)) == 0)
+        {
+            if (promotes)
+            {
+                foreach (k in KNIGHT..=QUEEN) { add(moves, pack(from, ahead, PAWN, k, NORMAL)); }
+            }
+            else
+            {
+                add(moves, pack(from, ahead, PAWN, 0, NORMAL));
+                if (rank == (if (us == 0) { 1 } else { 6 }))
+                {
+                    usize two = if (us == 0) { from + 16 } else { from - 16 };
+                    if ((occupied & bit(two)) == 0) { add(moves, pack(from, two, PAWN, 0, DOUBLE)); }
+                }
+            }
+        }
+        u64 hits = t.pawn[us * 64 + from] & enemy;
+        while (hits != 0)
+        {
+            usize to = lowest(hits);
+            hits &= hits - 1;
+            if (promotes)
+            {
+                foreach (k in KNIGHT..=QUEEN) { add(moves, pack(from, to, PAWN, k, NORMAL)); }
+            }
+            else { add(moves, pack(from, to, PAWN, 0, NORMAL)); }
+        }
+        if (p.passant != NO_SQUARE && (t.pawn[us * 64 + from] & bit(p.passant)) != 0)
+        {
+            add(moves, pack(from, p.passant, PAWN, 0, EN_PASSANT));
+        }
+    }
+
+    u64 knights = p.kind[KNIGHT] & own;
+    while (knights != 0)
+    {
+        usize from = lowest(knights);
+        knights &= knights - 1;
+        add_all(moves, from, t.knight[from] & ~own, KNIGHT);
+    }
+    u64 bishops = p.kind[BISHOP] & own;
+    while (bishops != 0)
+    {
+        usize from = lowest(bishops);
+        bishops &= bishops - 1;
+        add_all(moves, from, bishop_attacks(t, from, occupied) & ~own, BISHOP);
+    }
+    u64 rooks = p.kind[ROOK] & own;
+    while (rooks != 0)
+    {
+        usize from = lowest(rooks);
+        rooks &= rooks - 1;
+        add_all(moves, from, rook_attacks(t, from, occupied) & ~own, ROOK);
+    }
+    u64 queens = p.kind[QUEEN] & own;
+    while (queens != 0)
+    {
+        usize from = lowest(queens);
+        queens &= queens - 1;
+        add_all(moves, from, (rook_attacks(t, from, occupied) | bishop_attacks(t, from, occupied)) & ~own, QUEEN);
+    }
+
+    usize king = lowest(p.kind[KING] & own);
+    add_all(moves, king, t.king[king] & ~own, KING);
+
+    // Castling: the right still held, the squares between empty, the king
+    // not in check and not passing over an attacked square. (Where it
+    // lands is checked with every other move, after it is made.)
+    usize home = if (us == 0) { 4 } else { 60 };
+    u8 short = if (us == 0) { 1 } else { 4 };
+    u8 long = if (us == 0) { 2 } else { 8 };
+    if ((p.rights & short) != 0 && (occupied & (bit(home + 1) | bit(home + 2))) == 0)
+    {
+        if (!attacked(t, p, home, 1 - us) && !attacked(t, p, home + 1, 1 - us)) { add(moves, pack(home, home + 2, KING, 0, CASTLE)); }
+    }
+    if ((p.rights & long) != 0 && (occupied & (bit(home - 1) | bit(home - 2) | bit(home - 3))) == 0)
+    {
+        if (!attacked(t, p, home, 1 - us) && !attacked(t, p, home - 1, 1 - us)) { add(moves, pack(home, home - 2, KING, 0, CASTLE)); }
+    }
+}
+
+// The position after the move. The old one is left alone: taking a move
+// back is just forgetting the new position.
+fn make(ref<Tables, shared> t, ref<Position, shared> p, u32 m) : Position
+{
+    Position n = *p;
+    usize us = p.turn;
+    usize them = 1 - us;
+    usize from = from_of(m);
+    usize to = to_of(m);
+    usize kind = kind_of(m);
+    u32 special = special_of(m);
+    u64 landing = bit(to);
+
+    if ((n.side[them] & landing) != 0)
+    {
+        foreach (k in PAWN..=QUEEN) { n.kind[k] &= ~landing; }
+        n.side[them] ^= landing;
+    }
+    n.kind[kind] ^= bit(from);
+    n.side[us] ^= bit(from) | landing;
+    usize becomes = if (promotion_of(m) != 0) { promotion_of(m) } else { kind };
+    n.kind[becomes] |= landing;
+
+    n.passant = NO_SQUARE;
+    if (special == EN_PASSANT)
+    {
+        // The pawn taken is beside the capturing pawn, not where it lands.
+        u64 taken = bit(if (us == 0) { to - 8 } else { to + 8 });
+        n.kind[PAWN] ^= taken;
+        n.side[them] ^= taken;
+    }
+    else if (special == DOUBLE) { n.passant = (from + to) / 2; }
+    else if (special == CASTLE)
+    {
+        // The rook jumps over the king.
+        u64 rook = if (to > from) { bit(to + 1) | bit(to - 1) } else { bit(to - 2) | bit(to + 1) };
+        n.kind[ROOK] ^= rook;
+        n.side[us] ^= rook;
+    }
+    n.rights &= t.keeps[from] & t.keeps[to];
+    n.turn = them;
+    n
+}
+
+// The number of ways to play `depth` legal moves from here.
+fn perft(ref<Tables, shared> t, ref<Position, shared> p, u32 depth) : u64
+{
+    Moves moves = Moves { .list = [0; 256], .count = 0 };
+    generate(t, p, &mut moves);
+    u64 total = 0;
+    foreach (i in 0..moves.count)
+    {
+        Position next = make(t, p, moves.list[i]);
+        if (in_check(t, &next, p.turn)) { continue; }
+        total += if (depth <= 1) { 1 } else { perft(t, &next, depth - 1) };
+    }
+    total
+}
+
+// The positions two moves in: enough of them to share out evenly.
+fn frontier(ref<Tables, shared> t, ref<Position, shared> p, u32 plies, ref<Vec<Position>, exclusive> out)
+{
+    if (plies == 0)
+    {
+        Vec::push(out, *p);
+        return;
+    }
+    Moves moves = Moves { .list = [0; 256], .count = 0 };
+    generate(t, p, &mut moves);
+    foreach (i in 0..moves.count)
+    {
+        Position next = make(t, p, moves.list[i]);
+        if (!in_check(t, &next, p.turn)) { frontier(t, &next, plies - 1, out); }
+    }
+}
+
+fn worker(ref<Tables, shared> t, ref<Vec<Position>, shared> jobs, u32 depth, usize mine, usize workers) : u64
+{
+    u64 total = 0;
+    usize i = mine;
+    while (i < Vec::len(jobs))
+    {
+        total += perft(t, &jobs[i], depth);
+        i += workers;
+    }
+    total
+}
+
+fn perft_threaded(ref<Tables, shared> t, ref<Position, shared> p, u32 depth, usize workers) : u64
+{
+    if (depth < 4 || workers == 1) { return if (depth == 0) { 1 } else { perft(t, p, depth) }; }
+    Vec<Position> jobs = Vec::new();
+    frontier(t, p, 2, &mut jobs);
+    Vec<handle<u64>> threads = Vec::new();
+    foreach (w in 0..workers) { Vec::push(&mut threads, spawn(worker, t, &jobs, depth - 2, w, workers)); }
+    u64 total = 0;
+    foreach (h in threads) { total += join(h); }
+    total
+}
+
+struct Tally
+{
+    u64 nodes;
+    u64 captures;
+    u64 passants;
+    u64 castles;
+    u64 promotions;
+    u64 checks;
+    u64 mates;
+}
+
+fn has_a_move(ref<Tables, shared> t, ref<Position, shared> p) : bool
+{
+    Moves moves = Moves { .list = [0; 256], .count = 0 };
+    generate(t, p, &mut moves);
+    foreach (i in 0..moves.count)
+    {
+        Position next = make(t, p, moves.list[i]);
+        if (!in_check(t, &next, p.turn)) { return true; }
+    }
+    false
+}
+
+// As perft, but saying what kind of move each last move was.
+fn describe(ref<Tables, shared> t, ref<Position, shared> p, u32 depth, ref<Tally, exclusive> y)
+{
+    Moves moves = Moves { .list = [0; 256], .count = 0 };
+    generate(t, p, &mut moves);
+    foreach (i in 0..moves.count)
+    {
+        u32 m = moves.list[i];
+        Position next = make(t, p, m);
+        if (in_check(t, &next, p.turn)) { continue; }
+        if (depth > 1)
+        {
+            describe(t, &next, depth - 1, y);
+            continue;
+        }
+        y.nodes += 1;
+        if ((p.side[1 - p.turn] & bit(to_of(m))) != 0 || special_of(m) == EN_PASSANT) { y.captures += 1; }
+        if (special_of(m) == EN_PASSANT) { y.passants += 1; }
+        if (special_of(m) == CASTLE) { y.castles += 1; }
+        if (promotion_of(m) != 0) { y.promotions += 1; }
+        if (in_check(t, &next, next.turn))
+        {
+            y.checks += 1;
+            if (!has_a_move(t, &next)) { y.mates += 1; }
+        }
+    }
+}
+
+// A position from Forsyth-Edwards notation: the board from the eighth
+// rank down, who is to move, the castling rights, the en passant square.
+fn parse(StringView fen) : Result<Position, String>
+{
+    Position p = Position { .side = [0; 2], .kind = [0; 6], .turn = 0, .rights = 0, .passant = NO_SQUARE };
+    usize field = 0;
+    foreach (part in StringView::split_whitespace(fen))
+    {
+        slice<u8, shared> b = StringView::as_bytes(part);
+        if (field == 0)
+        {
+            usize rank = 7;
+            usize file = 0;
+            foreach (c in b)
+            {
+                if (*c == b'/')
+                {
+                    if (rank == 0 || file != 8) { return Err(sprintf("a rank of the board does not have eight squares")); }
+                    rank -= 1;
+                    file = 0;
+                }
+                else if (*c >= b'1' && *c <= b'8') { file += widen<usize>(*c - b'0'); }
+                else
+                {
+                    usize kind = 6;
+                    foreach (k in 0..6: usize)
+                    {
+                        if (str_byte("pnbrqk", k) == ascii_to_lower(*c)) { kind = k; }
+                    }
+                    if (kind == 6 || file > 7) { return Err(sprintf("the board is not written as FEN writes it")); }
+                    p.kind[kind] |= bit(rank * 8 + file);
+                    p.side[if (ascii_is_upper(*c)) { 0 } else { 1 }] |= bit(rank * 8 + file);
+                    file += 1;
+                }
+            }
+            if (rank != 0 || file != 8) { return Err(sprintf("the board does not have eight ranks of eight squares")); }
+        }
+        else if (field == 1) { p.turn = if (part == "b") { 1 } else { 0 }; }
+        else if (field == 2)
+        {
+            foreach (c in b)
+            {
+                if (*c == b'K') { p.rights |= 1; }
+                if (*c == b'Q') { p.rights |= 2; }
+                if (*c == b'k') { p.rights |= 4; }
+                if (*c == b'q') { p.rights |= 8; }
+            }
+        }
+        else if (field == 3 && slice_len(b) == 2 && b[0] >= b'a' && b[0] <= b'h' && b[1] >= b'1' && b[1] <= b'8')
+        {
+            p.passant = widen<usize>(b[1] - b'1') * 8 + widen<usize>(b[0] - b'a');
+        }
+        field += 1;
+    }
+    if (field < 2) { return Err(sprintf("a position needs a board and a side to move")); }
+    if (count_ones(p.kind[KING] & p.side[0]) != 1 || count_ones(p.kind[KING] & p.side[1]) != 1)
+    {
+        return Err(sprintf("each side needs exactly one king"));
+    }
+    Ok(p)
+}
+
+fn move_text(u32 m) : String
+{
+    String s = String::new();
+    foreach (square in [from_of(m), to_of(m)])
+    {
+        String::push_ascii(&mut s, b'a' + narrow<u8>(square % 8));
+        String::push_ascii(&mut s, b'1' + narrow<u8>(square / 8));
+    }
+    if (promotion_of(m) != 0) { String::push_ascii(&mut s, str_byte("pnbrqk", promotion_of(m))); }
+    s
+}
+
+fn show(ref<Position, shared> p)
+{
+    array<str, 6> glyph = ["♟", "♞", "♝", "♜", "♛", "♚"];
+    foreach (down in 0..8: usize)
+    {
+        usize rank = 7 - down;
+        printf("    %d ", rank + 1);
+        foreach (file in 0..8: usize)
+        {
+            u64 here = bit(rank * 8 + file);
+            printf("%s", if ((rank + file) % 2 == 1) { "\u{1b}[48;2;222;196;160m" } else { "\u{1b}[48;2;150;108;74m" });
+            str piece = " ";
+            foreach (k in 0..6: usize)
+            {
+                if ((p.kind[k] & here) != 0) { piece = glyph[k]; }
+            }
+            printf("%s %s ", if ((p.side[0] & here) != 0) { "\u{1b}[38;2;255;255;255m" } else { "\u{1b}[38;2;0;0;0m" }, piece);
+        }
+        printf("\u{1b}[0m\n");
+    }
+    printf("       a  b  c  d  e  f  g  h\n");
+}
+
+struct Case
+{
+    str name;
+    str fen;
+    u32 depth;
+    u64 expected;
+}
+
+fn cases() : Vec<Case>
+{
+    Vec<Case> c = Vec::new();
+    str start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    str kiwipete = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+    Vec::push(&mut c, Case { .name = "the starting position", .fen = start, .depth = 5, .expected = 4865609 });
+    Vec::push(&mut c, Case { .name = "the starting position", .fen = start, .depth = 6, .expected = 119060324 });
+    Vec::push(&mut c, Case { .name = "\"Kiwipete\": everything at once", .fen = kiwipete, .depth = 4, .expected = 4085603 });
+    Vec::push(&mut c, Case { .name = "\"Kiwipete\": everything at once", .fen = kiwipete, .depth = 5, .expected = 193690690 });
+    Vec::push(&mut c, Case { .name = "an endgame of pins and en passant", .fen = "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", .depth = 6,
+                             .expected = 11030083 });
+    Vec::push(&mut c, Case { .name = "promotions and a king in check",
+                             .fen = "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", .depth = 5, .expected = 15833292 });
+    Vec::push(&mut c, Case { .name = "a position that caught many engines",
+                             .fen = "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", .depth = 4, .expected = 2103487 });
+    Vec::push(&mut c, Case { .name = "a quiet middlegame",
+                             .fen = "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", .depth = 4,
+                             .expected = 3894594 });
+    c
+}
+
+fn mark(bool ok) : str
+{
+    if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" }
+}
+
+fn tally_line(ref<Tables, shared> t, str name, str fen, u32 depth, Tally want) : bool
+{
+    Position p = Result::unwrap(parse(fen));
+    Tally y = Tally { .nodes = 0, .captures = 0, .passants = 0, .castles = 0, .promotions = 0, .checks = 0, .mates = 0 };
+    describe(t, &p, depth, &mut y);
+    bool ok = y.nodes == want.nodes && y.captures == want.captures && y.passants == want.passants && y.castles == want.castles
+              && y.promotions == want.promotions && y.checks == want.checks && y.mates == want.mates;
+    printf("    %s %-12s %d  %10d %9d %7d %8d %8d %8d %6d\n", mark(ok), name, depth, y.nodes, y.captures, y.passants, y.castles, y.promotions,
+           y.checks, y.mates);
+    ok
+}
+
+unittest "the small counts everyone knows"
+{
+    Tables t = Tables::new();
+    Position start = Result::unwrap(parse("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+    assert(perft(&t, &start, 1) == 20 && perft(&t, &start, 2) == 400 && perft(&t, &start, 3) == 8902 && perft(&t, &start, 4) == 197281);
+    Position kiwipete = Result::unwrap(parse("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+    assert(perft(&t, &kiwipete, 1) == 48 && perft(&t, &kiwipete, 2) == 2039 && perft(&t, &kiwipete, 3) == 97862);
+}
+
+unittest "threads count the same as one"
+{
+    Tables t = Tables::new();
+    Position p = Result::unwrap(parse("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"));
+    assert(perft_threaded(&t, &p, 4, 4) == 422333 && perft(&t, &p, 4) == 422333);
+}
+
+fn main() : u8
+{
+    Tables t = Tables::new();
+    usize cores = cpu_count();
+    if (arg_count() > 0)
+    {
+        String which = Result::unwrap_or(arg(0), String::new());
+        String fen = if (which == "start") { "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" }
+                     else if (which == "kiwipete") { "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1" }
+                     else { which };
+        String depth_text = Result::unwrap_or(arg(1), "1");
+        u32 depth = match (StringView::parse<u32>(&depth_text))
+        {
+            Ok(d) : clamp(d, 1, 9),
+            Err(e) : {
+                eprintf("usage: perft \"FEN\" DEPTH\n");
+                return 2;
+            },
+        };
+        Position p = match (parse(&fen))
+        {
+            Ok(p) : p,
+            Err(e) : {
+                eprintf("perft: %s\n", &e);
+                return 2;
+            },
+        };
+        show(&p);
+        // The count under each first move: with two generators that
+        // disagree, this is how the wrong move is tracked down.
+        Moves moves = Moves { .list = [0; 256], .count = 0 };
+        generate(&t, &p, &mut moves);
+        u64 total = 0;
+        foreach (i in 0..moves.count)
+        {
+            Position next = make(&t, &p, moves.list[i]);
+            if (in_check(&t, &next, p.turn)) { continue; }
+            u64 under = perft_threaded(&t, &next, depth - 1, cores);
+            printf("  %s  %d\n", &move_text(moves.list[i]), under);
+            total += under;
+        }
+        printf("\n  %d in all, %d moves deep\n", total, depth);
+        return 0;
+    }
+
+    printf("Counting chess: every legal line of play to a fixed depth, on %d cores.\n\n", cores);
+    Position kiwipete = Result::unwrap(parse("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"));
+    printf("  \"Kiwipete\", the classic test: both sides can castle either way, there are pins,\n");
+    printf("  a pawn about to promote, and an en passant capture a move away.\n\n");
+    show(&kiwipete);
+
+    printf("\n  \u{1b}[1m  position                             depth        expected           found      time    million/s\u{1b}[0m\n");
+    bool ok = true;
+    u64 all_nodes = 0;
+    u64 all_ns = 0;
+    foreach (c in cases())
+    {
+        Position p = Result::unwrap(parse(c.fen));
+        u64 t0 = monotonic_ns();
+        u64 found = perft_threaded(&t, &p, c.depth, cores);
+        u64 ns = max(1, monotonic_ns() - t0);
+        all_nodes += found;
+        all_ns += ns;
+        ok = ok && found == c.expected;
+        printf("    %s %-36s %d  %14d  %14d  %6d ms  %7.1f\n", mark(found == c.expected), c.name, c.depth, c.expected, found, ns / 1000000,
+               to_float<f64>(found) * 1000.0 / to_float<f64>(ns));
+    }
+    printf("    %d positions counted in %.1f s\n", all_nodes, to_float<f64>(all_ns) / 1.0e9);
+
+    printf("\n  The last moves sorted by kind, against the published figures:\n");
+    printf("  \u{1b}[1m    position   depth      moves  captures  e.p.  castles  promote   checks  mates\u{1b}[0m\n");
+    str start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    str kiwi = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+    ok = tally_line(&t, "the start", start, 4,
+                    Tally { .nodes = 197281, .captures = 1576, .passants = 0, .castles = 0, .promotions = 0, .checks = 469, .mates = 8 }) && ok;
+    ok = tally_line(&t, "the start", start, 5,
+                    Tally { .nodes = 4865609, .captures = 82719, .passants = 258, .castles = 0, .promotions = 0, .checks = 27351, .mates = 347 })
+         && ok;
+    ok = tally_line(&t, "Kiwipete", kiwi, 3,
+                    Tally { .nodes = 97862, .captures = 17102, .passants = 45, .castles = 3162, .promotions = 0, .checks = 993, .mates = 1 }) && ok;
+    ok = tally_line(&t, "Kiwipete", kiwi, 4,
+                    Tally { .nodes = 4085603, .captures = 757163, .passants = 1929, .castles = 128013, .promotions = 15172, .checks = 25523,
+                            .mates = 43 })
+         && ok;
+
+    if (ok)
+    {
+        printf("\n  Every count is the known one.\n");
+        0
+    }
+    else
+    {
+        printf("\n  A COUNT IS WRONG.\n");
+        1
+    }
+}

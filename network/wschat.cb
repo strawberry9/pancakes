@@ -1,0 +1,890 @@
+// wschat.cb -- a WebSocket chat server, and a terminal client for it.
+//
+// The WebSocket protocol (RFC 6455) is implemented here from the
+// handshake up: the upgrade from HTTP with its SHA-1 accept key, frames
+// with their three length encodings and masking, messages split over
+// several frames, ping and pong, the closing handshake, and the checks
+// the RFC asks for (a client must mask, a server must not; control
+// frames are short and whole; text is UTF-8).
+//
+// Open the server's address in a browser for a small chat page, or use
+// this same program as the client. Every connection has a thread that
+// reads; anything sent to the room is written to each member under one
+// lock, so frames never cut into each other.
+//
+//     cobc -o wschat wschat.cb
+//     ./wschat                           serve at http://127.0.0.1:9001/
+//     ./wschat -p 9100 -b 0.0.0.0        another port; reachable from other machines
+//     ./wschat -c 127.0.0.1:9001 -n ada  join from a terminal: lines typed are sent
+//     cobc --unittest --run wschat.cb
+//
+// In the chat: /nick NAME changes your name, /who lists who is here.
+
+import std;
+
+const u8 OP_CONTINUE = 0;
+const u8 OP_TEXT = 1;
+const u8 OP_BINARY = 2;
+const u8 OP_CLOSE = 8;
+const u8 OP_PING = 9;
+const u8 OP_PONG = 10;
+
+const usize MAX_MESSAGE = 1048576;
+const usize HISTORY = 50;
+const u64 IDLE_MS = 30000;
+
+// ----------------------------------------------------------------- frames
+
+// The key a server proves it understood the handshake with: the client's
+// key and a fixed GUID, hashed with SHA-1, in base64 (RFC 6455 §4.2.2).
+fn accept_key(StringView key) : String
+{
+    String joined = sprintf("%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+    array<u8, 20> digest = sha1(StringView::as_bytes(&joined));
+    base64_encode(&digest)
+}
+
+// One frame: FIN and the opcode, the length in 7 bits, or 16 after a
+// 126, or 64 after a 127; then, from a client, a 4-byte mask and the
+// payload XORed with it.
+fn encode_frame(u8 opcode, slice<u8, shared> payload, bool masked) : Vec<u8>
+{
+    Vec<u8> f = Vec::new();
+    usize n = slice_len(payload);
+    Vec::reserve(&mut f, n + 14);
+    Vec::push(&mut f, 0x80 | opcode);
+    u8 mask_bit = if (masked) { 0x80 } else { 0 };
+    if (n < 126) { Vec::push(&mut f, mask_bit | narrow<u8>(n)); }
+    else if (n < 65536)
+    {
+        Vec::push(&mut f, mask_bit | 126);
+        Vec::push_be(&mut f, narrow<u16>(n));
+    }
+    else
+    {
+        Vec::push(&mut f, mask_bit | 127);
+        Vec::push_be(&mut f, widen<u64>(n));
+    }
+    if (masked)
+    {
+        array<u8, 4> mask = [0; 4];
+        os_random_bytes(&mut mask);
+        Vec::extend_from(&mut f, &mask);
+        foreach (i, b in payload) { Vec::push(&mut f, *b ^ mask[i % 4]); }
+    }
+    else
+    {
+        Vec::extend_from(&mut f, payload);
+    }
+    f
+}
+
+fn close_frame(u16 code, bool masked) : Vec<u8>
+{
+    Vec<u8> payload = Vec::new();
+    Vec::push_be(&mut payload, code);
+    encode_frame(OP_CLOSE, &payload, masked)
+}
+
+struct Frame
+{
+    bool fin;
+    u8 opcode;
+    Vec<u8> payload;
+}
+
+enum FrameError
+{
+    Gone,               // the connection ended or failed
+    Idle,               // nothing arrived within the read timeout
+    Violation(u16),     // the peer broke the protocol: the close code to answer with
+}
+
+// Reads exactly `n` bytes. A timeout before the first byte is `Idle`
+// when the caller allows it; a peer that stalls inside a frame is gone.
+fn read_full(ref<TcpStream, exclusive> s, usize n, bool idle_ok) : Result<Vec<u8>, FrameError>
+{
+    Vec<u8> buf = Vec::new();
+    while (Vec::len(&buf) < n)
+    {
+        match (TcpStream::read(s, &mut buf, n - Vec::len(&buf)))
+        {
+            Ok(got)       : if (got == 0) { return Err(Gone); },
+            Err(TimedOut) : { return Err(if (idle_ok && Vec::len(&buf) == 0) { Idle } else { Gone }); },
+            Err(_)        : { return Err(Gone); },
+        }
+    }
+    Ok(buf)
+}
+
+fn read_frame(ref<TcpStream, exclusive> s, bool from_client) : Result<Frame, FrameError>
+{
+    Vec<u8> head = read_full(s, 2, true)?;
+    if ((head[0] & 0x70) != 0) { return Err(Violation(1002)); }         // reserved bits: no extension was agreed
+    bool fin = (head[0] & 0x80) != 0;
+    u8 opcode = head[0] & 0x0f;
+    bool masked = (head[1] & 0x80) != 0;
+    if (masked != from_client) { return Err(Violation(1002)); }
+    u64 len = widen<u64>(head[1] & 0x7f);
+    if (opcode >= 8 && (len > 125 || !fin)) { return Err(Violation(1002)); }
+    if (len == 126) { len = widen<u64>(read_be<u16>(&read_full(s, 2, false)?, 0)); }
+    else if (len == 127) { len = read_be<u64>(&read_full(s, 8, false)?, 0); }
+    if (len > widen<u64>(MAX_MESSAGE)) { return Err(Violation(1009)); }
+    Vec<u8> mask = if (masked) { read_full(s, 4, false)? } else { Vec::new() };
+    Vec<u8> payload = read_full(s, narrow<usize>(len), false)?;
+    if (masked)
+    {
+        foreach (i in 0..Vec::len(&payload)) { payload[i] ^= mask[i % 4]; }
+    }
+    Ok(Frame { .fin = fin, .opcode = opcode, .payload = payload })
+}
+
+enum Incoming
+{
+    Text(String),
+    Binary(Vec<u8>),
+    Quiet,              // nothing for IDLE_MS
+    Closed(u16),        // the peer closed, with this code (1005: none given)
+    Lost,               // the connection ended without a closing handshake
+}
+
+fn send(ref<mutex<TcpStream>, shared> writer, slice<u8, shared> frame) : bool
+{
+    guard<TcpStream> w = lock(writer);
+    Result::is_ok(&TcpStream::write(&mut *w, frame))
+}
+
+// Reads frames until a whole message has arrived, answering pings and
+// the peer's close on the way. `writer` is the one place this
+// connection is written to, shared with whoever else sends on it.
+fn read_message(ref<TcpStream, exclusive> s, bool from_client, ref<mutex<TcpStream>, shared> writer) : Incoming
+{
+    Vec<u8> message = Vec::new();
+    u8 kind = 0;                // the opcode of the message being put together; 0: none
+    while (true)
+    {
+        Frame f = match (read_frame(s, from_client))
+        {
+            Ok(f)                : f,
+            Err(Gone)            : { return Lost; },
+            Err(Idle)            : { if (kind == 0) { return Quiet; } else { return Lost; } },
+            Err(Violation(code)) :
+            {
+                _ = send(writer, &close_frame(code, !from_client));
+                return Closed(code);
+            },
+        };
+        if (f.opcode == OP_PING)
+        {
+            _ = send(writer, &encode_frame(OP_PONG, &f.payload, !from_client));
+            continue;
+        }
+        if (f.opcode == OP_PONG) { continue; }
+        if (f.opcode == OP_CLOSE)
+        {
+            u16 code = if (Vec::len(&f.payload) >= 2) { read_be<u16>(&f.payload, 0) } else { 1005 };
+            _ = send(writer, &close_frame(if (code == 1005) { 1000 } else { code }, !from_client));
+            return Closed(code);
+        }
+        // A data frame: the first of a message names its kind, the rest continue it.
+        bool starts = f.opcode == OP_TEXT || f.opcode == OP_BINARY;
+        if ((!starts && f.opcode != OP_CONTINUE) || (starts && kind != 0) || (!starts && kind == 0))
+        {
+            _ = send(writer, &close_frame(1002, !from_client));
+            return Closed(1002);
+        }
+        if (starts) { kind = f.opcode; }
+        if (Vec::len(&message) + Vec::len(&f.payload) > MAX_MESSAGE)
+        {
+            _ = send(writer, &close_frame(1009, !from_client));
+            return Closed(1009);
+        }
+        Vec::extend_from(&mut message, &f.payload);
+        if (!f.fin) { continue; }
+        if (kind == OP_BINARY) { return Binary(message); }
+        match (String::from_utf8(message))
+        {
+            Ok(text) : { return Text(text); },
+            Err(_)   :
+            {
+                _ = send(writer, &close_frame(1007, !from_client));
+                return Closed(1007);
+            },
+        }
+    }
+    Lost
+}
+
+// ------------------------------------------------------------------- room
+
+struct Member
+{
+    u64 id;
+    String name;
+    Arc<mutex<TcpStream>> out;
+}
+
+struct Room
+{
+    Vec<Member> members;
+    Queue<String> history;
+}
+
+struct Hub
+{
+    mutex<Room> room;
+    Atomic<u64> next_id;
+    AtomicBool stop;
+    bool quiet;
+}
+
+fn Hub::new(bool quiet) : Arc<Hub>
+{
+    Arc::new(Hub {
+        .room = Mutex::new(Room { .members = Vec::new(), .history = Queue::new() }),
+        .next_id = Atomic::new(1),
+        .stop = AtomicBool::new(false),
+        .quiet = quiet,
+    })
+}
+
+// Sends `line` to everyone in the room and remembers it for those who
+// come later. A member that cannot be written to is taken out.
+fn Hub::broadcast(ref<Hub, shared> hub, StringView line)
+{
+    Vec<u8> frame = encode_frame(OP_TEXT, StringView::as_bytes(line), false);
+    guard<Room> room = lock(&hub.room);
+    Queue::push_back(&mut room.history, String::copy(line));
+    if (Queue::len(&room.history) > HISTORY) { _ = Queue::pop_front(&mut room.history); }
+    usize i = 0;
+    while (i < Vec::len(&room.members))
+    {
+        if (send(Arc::get(&room.members[i].out), &frame)) { i += 1; }
+        else { _ = Vec::swap_remove(&mut room.members, i); }
+    }
+    if (!hub.quiet)
+    {
+        printf("%s\n", line);
+        flush_stdout();
+    }
+}
+
+// Letters, digits and a few marks; at most 24 bytes; never empty.
+fn clean_name(StringView wanted, u64 id) : String
+{
+    String name = String::new();
+    foreach (b in StringView::as_bytes(wanted))
+    {
+        if ((ascii_is_alnum(*b) || *b == b'-' || *b == b'_' || *b == b'.') && StringView::len(&name) < 24)
+        {
+            String::push_ascii(&mut name, *b);
+        }
+    }
+    if (StringView::len(&name) == 0) { sprintf("guest-%d", id) } else { name }
+}
+
+// A message as it will be shown: control characters out, length capped
+// at a character boundary.
+fn clean_text(StringView text) : String
+{
+    String out = String::new();
+    foreach (ch in StringView::chars(text))
+    {
+        if (Some(cp) = StringView::code_point(ch))
+        {
+            if (cp < 0x20 || cp == 0x7f) { continue; }
+        }
+        if (StringView::len(&out) + StringView::len(ch) > 2000) { break; }
+        String::append(&mut out, ch);
+    }
+    out
+}
+
+fn Hub::names(ref<Hub, shared> hub) : String
+{
+    guard<Room> room = lock(&hub.room);
+    String out = String::new();
+    foreach (i, m in &room.members)
+    {
+        if (i > 0) { String::append(&mut out, ", "); }
+        String::append(&mut out, &m.name);
+    }
+    out
+}
+
+fn Hub::rename(ref<Hub, shared> hub, u64 id, StringView name)
+{
+    guard<Room> room = lock(&hub.room);
+    foreach (m in &mut room.members)
+    {
+        if (m.id == id) { m.name = String::copy(name); }
+    }
+}
+
+// One member's time in the room, from the handshake's end to its leaving.
+fn chat(TcpStream s, ref<Hub, shared> hub, StringView wanted_name)
+{
+    TcpStream::set_read_timeout_ms(&mut s, IDLE_MS);
+    TcpStream out_stream = match (TcpStream::try_clone(&s))
+    {
+        Ok(c)  : c,
+        Err(_) : { return; },
+    };
+    TcpStream::set_write_timeout_ms(&mut out_stream, 2000);
+    Arc<mutex<TcpStream>> out = Arc::new(Mutex::new(out_stream));
+    u64 id = Atomic::fetch_add(&hub.next_id, 1);
+    String name = clean_name(wanted_name, id);
+    {
+        // What was said lately, then a place in the room.
+        guard<Room> room = lock(&hub.room);
+        foreach (i in 0..Queue::len(&room.history))
+        {
+            if (Some(line) = Queue::pop_front(&mut room.history))
+            {
+                _ = send(Arc::get(&out), &encode_frame(OP_TEXT, StringView::as_bytes(&line), false));
+                Queue::push_back(&mut room.history, line);
+            }
+        }
+        Vec::push(&mut room.members, Member { .id = id, .name = String::clone(&name), .out = Arc::clone(&out) });
+    }
+    Hub::broadcast(hub, &sprintf("* %s joined", &name));
+    bool pinged = false;
+    while (!AtomicBool::load(&hub.stop))
+    {
+        match (read_message(&mut s, true, Arc::get(&out)))
+        {
+            Text(text) :
+            {
+                pinged = false;
+                String said = clean_text(&text);
+                if (Some(rest) = StringView::strip_prefix(&said, "/nick "))
+                {
+                    String fresh = clean_name(rest, id);
+                    Hub::rename(hub, id, &fresh);
+                    Hub::broadcast(hub, &sprintf("* %s is now %s", &name, &fresh));
+                    name = fresh;
+                }
+                else if (said == "/who")
+                {
+                    String who = sprintf("* here: %s", &Hub::names(hub));
+                    _ = send(Arc::get(&out), &encode_frame(OP_TEXT, StringView::as_bytes(&who), false));
+                }
+                else if (StringView::len(&said) > 0)
+                {
+                    Hub::broadcast(hub, &sprintf("%s: %s", &name, &said));
+                }
+            },
+            Binary(_)  :
+            {
+                _ = send(Arc::get(&out), &close_frame(1003, false));       // this room takes text only
+                break;
+            },
+            Quiet      :
+            {
+                // Silence: ask whether the peer is still there; a second silence says no.
+                if (pinged) { break; }
+                pinged = send(Arc::get(&out), &encode_frame(OP_PING, &Vec::new<u8>(), false));
+                if (!pinged) { break; }
+            },
+            Closed(_)  : { break; },
+            Lost       : { break; },
+        }
+    }
+    {
+        guard<Room> room = lock(&hub.room);
+        usize i = 0;
+        while (i < Vec::len(&room.members))
+        {
+            if (room.members[i].id == id) { _ = Vec::swap_remove(&mut room.members, i); } else { i += 1; }
+        }
+    }
+    Hub::broadcast(hub, &sprintf("* %s left", &name));
+}
+
+// ------------------------------------------------------------ HTTP side
+
+fn page() : String
+{
+    String p = String::new();
+    String::append(&mut p, "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\n");
+    String::append(&mut p, "<title>wschat</title>\n<style>\n");
+    String::append(&mut p, "html,body{height:100%;margin:0}body{display:flex;flex-direction:column;font:15px/1.45 system-ui,sans-serif;");
+    String::append(&mut p, "max-width:46em;margin:0 auto;padding:0 1em;box-sizing:border-box;color-scheme:light dark}\n");
+    String::append(&mut p, "h1{font-size:1.1em;margin:.8em 0 .4em}#log{flex:1;overflow-y:auto;border:1px solid #8886;border-radius:6px;padding:.5em .8em}\n");
+    String::append(&mut p, "#log div{overflow-wrap:anywhere}.sys{opacity:.6;font-style:italic}form{display:flex;gap:.5em;margin:.7em 0 1em}\n");
+    String::append(&mut p, "input{flex:1;font:inherit;padding:.45em .6em;border:1px solid #8889;border-radius:6px}button{font:inherit;padding:.45em 1.1em}\n");
+    String::append(&mut p, "</style>\n<h1>wschat <small id=state class=sys></small></h1>\n<div id=log></div>\n");
+    String::append(&mut p, "<form id=form><input id=text autocomplete=off autofocus placeholder='a message, /nick NAME or /who'><button>Send</button></form>\n");
+    String::append(&mut p, "<script>\nconst log = document.getElementById('log'), state = document.getElementById('state');\n");
+    String::append(&mut p, "function show(line) {\n  const row = document.createElement('div');\n  row.textContent = line;\n");
+    String::append(&mut p, "  if (line.startsWith('*')) row.className = 'sys';\n  log.append(row);\n  log.scrollTop = log.scrollHeight;\n}\n");
+    String::append(&mut p, "let socket;\nfunction join() {\n");
+    String::append(&mut p, "  socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');\n");
+    String::append(&mut p, "  socket.onopen = () => { state.textContent = 'connected'; };\n");
+    String::append(&mut p, "  socket.onmessage = event => show(event.data);\n");
+    String::append(&mut p, "  socket.onclose = () => { state.textContent = 'disconnected, trying again'; setTimeout(join, 2000); };\n}\njoin();\n");
+    String::append(&mut p, "document.getElementById('form').onsubmit = event => {\n  event.preventDefault();\n");
+    String::append(&mut p, "  const box = document.getElementById('text');\n");
+    String::append(&mut p, "  if (box.value && socket.readyState === WebSocket.OPEN) { socket.send(box.value); box.value = ''; }\n};\n</script>\n");
+    p
+}
+
+fn plain(ref<TcpStream, exclusive> s, u16 status, StringView more, StringView content_type, StringView body)
+{
+    _ = TcpStream::printf(s, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n%s\r\n%s", status,
+        reason_phrase(status), content_type, StringView::len(body), more, body);
+}
+
+fn has_token(Option<StringView> value, StringView token) : bool
+{
+    match (value)
+    {
+        Some(v) : StringView::contains(&StringView::to_ascii_lower(v), token),
+        None    : false,
+    }
+}
+
+// A new connection: an HTTP request for the page, or for the upgrade.
+fn connection(TcpStream s, Arc<Hub> shared)
+{
+    ref<Hub, shared> hub = Arc::get(&shared);
+    TcpStream::set_read_timeout_ms(&mut s, 10000);
+    String line = match (TcpStream::read_line(&mut s))
+    {
+        Ok(Some(l)) : l,
+        _           : { return; },
+    };
+    Vec<Header> headers = Vec::new();
+    while (Ok(Some(h)) = TcpStream::read_line(&mut s))
+    {
+        if (StringView::len(&h) == 0) { break; }
+        if (Vec::len(&headers) >= 100) { return; }
+        if (Some(colon) = StringView::find(&h, ":"))
+        {
+            Vec::push(&mut headers, Header::new(&h[0..colon], StringView::trim(&h[colon + 1..$])));
+        }
+    }
+    Vec<StringView> parts = StringView::split(&line, " ");
+    if (Vec::len(&parts) != 3 || parts[0] != "GET")
+    {
+        plain(&mut s, 405, "Allow: GET\r\n", "text/plain", "only GET is served here\n");
+        return;
+    }
+    StringView path = parts[1];
+    StringView query = "";
+    if (Some(q) = StringView::find(path, "?"))
+    {
+        query = &path[q + 1..$];
+        path = &path[0..q];
+    }
+    if (path == "/")
+    {
+        plain(&mut s, 200, "", "text/html; charset=utf-8", &page());
+        return;
+    }
+    if (path != "/ws")
+    {
+        plain(&mut s, 404, "", "text/plain", "the chat is at / and its socket at /ws\n");
+        return;
+    }
+    if (!has_token(find_header(&headers, "Upgrade"), "websocket") || !has_token(find_header(&headers, "Connection"), "upgrade"))
+    {
+        plain(&mut s, 426, "Upgrade: websocket\r\n", "text/plain", "this address speaks WebSocket\n");
+        return;
+    }
+    if (Option::unwrap_or(find_header(&headers, "Sec-WebSocket-Version"), "") != "13")
+    {
+        plain(&mut s, 426, "Sec-WebSocket-Version: 13\r\n", "text/plain", "WebSocket version 13 is the one spoken here\n");
+        return;
+    }
+    StringView key = match (find_header(&headers, "Sec-WebSocket-Key"))
+    {
+        Some(k) : k,
+        None    :
+        {
+            plain(&mut s, 400, "", "text/plain", "the handshake has no Sec-WebSocket-Key\n");
+            return;
+        },
+    };
+    if (Err(_) = TcpStream::printf(&mut s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+        &accept_key(key)))
+    {
+        return;
+    }
+    Vec<Param> params = form_decode(query);
+    String name = String::copy(Option::unwrap_or(find_param(&params, "name"), ""));
+    chat(s, hub, &name);
+}
+
+fn accept_loop(TcpListener l, Arc<Hub> shared)
+{
+    TcpListener::set_accept_timeout_ms(&mut l, 200);
+    Vec<handle<void>> threads = Vec::new();
+    while (!AtomicBool::load(&Arc::get(&shared).stop))
+    {
+        if (interrupt_requested()) { AtomicBool::store(&Arc::get(&shared).stop, true); }
+        usize i = Vec::len(&threads);
+        while (i > 0)
+        {
+            i -= 1;
+            if (is_finished(&threads[i])) { join(Vec::swap_remove(&mut threads, i)); }
+        }
+        if (Ok(s) = TcpListener::accept(&mut l))
+        {
+            if (Vec::len(&threads) >= 512) { continue; }        // full: the connection is dropped
+            Vec::push(&mut threads, spawn(connection, s, Arc::clone(&shared)));
+        }
+    }
+    // Stopping: tell everyone, close each socket's sending side so its
+    // reader sees the end, and wait for the threads.
+    {
+        ref<Hub, shared> hub = Arc::get(&shared);
+        Hub::broadcast(hub, "* the server is stopping");
+        Vec<u8> bye = close_frame(1001, false);
+        guard<Room> room = lock(&hub.room);
+        foreach (m in &room.members)
+        {
+            guard<TcpStream> w = lock(Arc::get(&m.out));
+            _ = TcpStream::write(&mut *w, &bye);
+            _ = TcpStream::shutdown_write(&mut *w);
+        }
+    }
+    while (Some(h) = Vec::pop(&mut threads)) { join(h); }
+}
+
+// ----------------------------------------------------------------- client
+
+// Connects and performs the client's side of the handshake.
+fn ws_connect(SocketAddr at, StringView host, StringView target) : Result<TcpStream, String>
+{
+    TcpStream s = match (TcpStream::connect_timeout(at, 5000))
+    {
+        Ok(s)  : s,
+        Err(e) : { return Err(sprintf("%s: %s", &SocketAddr::text(&at), NetError::text(&e))); },
+    };
+    array<u8, 16> nonce = [0; 16];
+    os_random_bytes(&mut nonce);
+    String key = base64_encode(&nonce);
+    if (Err(e) = TcpStream::printf(&mut s, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        target, host, &key))
+    {
+        return Err(String::copy(NetError::text(&e)));
+    }
+    TcpStream::set_read_timeout_ms(&mut s, 5000);
+    String status = match (TcpStream::read_line(&mut s))
+    {
+        Ok(Some(l)) : l,
+        _           : { return Err("the server did not answer the handshake"); },
+    };
+    if (!StringView::starts_with(&status, "HTTP/1.1 101")) { return Err(sprintf("the server refused the upgrade: %s", &status)); }
+    bool proven = false;
+    while (Ok(Some(h)) = TcpStream::read_line(&mut s))
+    {
+        if (StringView::len(&h) == 0) { break; }
+        if (StringView::starts_with(&StringView::to_ascii_lower(&h), "sec-websocket-accept:"))
+        {
+            proven = StringView::trim(&h[21..$]) == accept_key(&key);
+        }
+    }
+    if (!proven) { return Err("the server's Sec-WebSocket-Accept does not match the key sent"); }
+    TcpStream::set_read_timeout_ms(&mut s, 0);
+    Ok(s)
+}
+
+// Prints what the room says until the connection closes.
+fn client_reader(TcpStream s, Arc<mutex<TcpStream>> writer) : u16
+{
+    while (true)
+    {
+        match (read_message(&mut s, false, Arc::get(&writer)))
+        {
+            Text(line)   :
+            {
+                printf("%s\n", &line);
+                flush_stdout();
+            },
+            Binary(_)    : {},
+            Quiet        : {},
+            Closed(code) : { return code; },
+            Lost         : { return 1006; },
+        }
+    }
+    1006
+}
+
+fn run_client(StringView where, StringView name) : Result<u8, String>
+{
+    StringView rest = Option::unwrap_or(StringView::strip_prefix(where, "ws://"), where);
+    StringView host = rest;
+    if (Some(slash) = StringView::find(rest, "/")) { host = &rest[0..slash]; }
+    usize colon = match (StringView::rfind(host, ":"))
+    {
+        Some(c) : c,
+        None    : { return Err(sprintf("`%s` is not HOST:PORT", host)); },
+    };
+    u16 port = match (StringView::parse<u16>(&host[colon + 1..$]))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &host[colon + 1..$])); },
+    };
+    Vec<SocketAddr> addrs = match (resolve(&host[0..colon], port))
+    {
+        Ok(v)  : v,
+        Err(e) : { return Err(sprintf("%s: %s", &host[0..colon], NetError::text(&e))); },
+    };
+    if (Vec::len(&addrs) == 0) { return Err(sprintf("%s has no address", &host[0..colon])); }
+    TcpStream s = ws_connect(addrs[0], host, &sprintf("/ws?name=%s", &percent_encode(StringView::as_bytes(name))))?;
+    TcpStream out = match (TcpStream::try_clone(&s))
+    {
+        Ok(c)  : c,
+        Err(e) : { return Err(String::copy(NetError::text(&e))); },
+    };
+    Arc<mutex<TcpStream>> writer = Arc::new(Mutex::new(out));
+    handle<u16> reader = spawn(client_reader, s, Arc::clone(&writer));
+    while (Ok(Some(line)) = read_line())
+    {
+        if (is_finished(&reader)) { break; }
+        if (!send(Arc::get(&writer), &encode_frame(OP_TEXT, StringView::as_bytes(&line), true))) { break; }
+    }
+    // The closing handshake: say goodbye, and the server's answer ends the reader.
+    _ = send(Arc::get(&writer), &close_frame(1000, true));
+    u16 code = join(reader);
+    Ok(if (code == 1000 || code == 1001) { 0 } else { 1 })
+}
+
+fn run() : Result<u8, String>
+{
+    Args a = match (Args::new("wschat [-p PORT] [-b ADDR]   |   wschat -c HOST:PORT [-n NAME]"))
+    {
+        Ok(a)  : a,
+        Err(_) : { return Err("the arguments are not UTF-8"); },
+    };
+    String port_text = Option::unwrap_or(Args::option(&mut a, "port", "p", "PORT", "the port to serve at (default 9001)"), "9001");
+    String bind = Option::unwrap_or(Args::option(&mut a, "bind", "b", "ADDR", "the address to serve at (default 127.0.0.1)"), "127.0.0.1");
+    Option<String> connect = Args::option(&mut a, "connect", "c", "HOST:PORT", "join the chat served there, from this terminal");
+    String name = Option::unwrap_or(Args::option(&mut a, "name", "n", "NAME", "the name to join with"), "");
+    bool quiet = Args::flag(&mut a, "quiet", "q", "the server does not print what is said");
+    bool help = Args::flag(&mut a, "help", "h", "show this help");
+    Vec<String> rest = Args::finish(&mut a)?;
+    if (help || Vec::len(&rest) > 0)
+    {
+        printf("%s", &Args::help(&a));
+        return Ok(if (help) { 0 } else { 2 });
+    }
+    if (Some(where) = &connect) { return run_client(where, &name); }
+    u16 port = match (StringView::parse<u16>(&port_text))
+    {
+        Ok(p)  : p,
+        Err(_) : { return Err(sprintf("`%s` is not a port", &port_text)); },
+    };
+    IpAddr ip = match (IpAddr::parse(&bind))
+    {
+        Ok(ip) : ip,
+        Err(_) : { return Err(sprintf("`%s` is not an IP address", &bind)); },
+    };
+    TcpListener l = match (TcpListener::bind(SocketAddr::new(ip, port)))
+    {
+        Ok(l)  : l,
+        Err(e) : { return Err(sprintf("cannot listen at %s:%d: %s", &bind, port, NetError::text(&e))); },
+    };
+    printf("chat at http://%s/  (Ctrl-C stops)\n", &SocketAddr::text(&TcpListener::local_addr(&l)));
+    flush_stdout();
+    watch_interrupts();
+    accept_loop(l, Hub::new(quiet));
+    Ok(0)
+}
+
+fn main() : u8
+{
+    match (run())
+    {
+        Ok(status) : status,
+        Err(e)     :
+        {
+            eprintf("wschat: %s\n", &e);
+            1
+        },
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+unittest "the accept key of RFC 6455's own example"
+{
+    assert(accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+}
+
+unittest "frames are laid out as the RFC's examples are"
+{
+    // §5.7: an unmasked "Hello", and the three length encodings.
+    assert(to_hex(&encode_frame(OP_TEXT, b"Hello", false)) == "810548656c6c6f");
+    Vec<u8> medium = encode_frame(OP_BINARY, &Vec::filled(256, 7: u8), false);
+    assert(to_hex(&medium[0..4]) == "827e0100" && Vec::len(&medium) == 260);
+    Vec<u8> large = encode_frame(OP_BINARY, &Vec::filled(65536, 7: u8), false);
+    assert(to_hex(&large[0..10]) == "827f0000000000010000" && Vec::len(&large) == 65546);
+    // A masked frame decodes to what went in.
+    Vec<u8> masked = encode_frame(OP_TEXT, b"Hello", true);
+    assert(masked[1] == 0x85 && Vec::len(&masked) == 11);
+    foreach (i in 0..5) { assert((masked[6 + i] ^ masked[2 + i % 4]) == b"Hello"[i]); }
+    assert(to_hex(&close_frame(1000, false)) == "880203e8");
+}
+
+// A raw client for the tests: it can send any bytes, well-formed or not.
+struct Raw
+{
+    TcpStream s;
+    Arc<mutex<TcpStream>> writer;
+}
+
+fn raw_join(SocketAddr at, StringView name) : Raw
+{
+    TcpStream s = Result::unwrap(ws_connect(at, "test", &sprintf("/ws?name=%s", name)));
+    TcpStream::set_read_timeout_ms(&mut s, 3000);
+    Arc<mutex<TcpStream>> writer = Arc::new(Mutex::new(Result::unwrap(TcpStream::try_clone(&s))));
+    Raw { .s = s, .writer = writer }
+}
+
+fn expect(ref<Raw, exclusive> r, StringView want)
+{
+    match (read_message(&mut r.s, false, Arc::get(&r.writer)))
+    {
+        Text(got) : assert(got == want, "wanted `%s`, got `%s`", want, &got),
+        _         : assert(false, "wanted `%s`, got no text", want),
+    }
+}
+
+fn expect_close(ref<Raw, exclusive> r, u16 want)
+{
+    match (read_message(&mut r.s, false, Arc::get(&r.writer)))
+    {
+        Closed(code) : assert(code == want, "wanted close %d, got %d", want, code),
+        _            : assert(false, "wanted close %d", want),
+    }
+}
+
+unittest "a room, end to end: joining, talking, fragments, pings, and rule-breakers"
+{
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr at = TcpListener::local_addr(&l);
+    Arc<Hub> hub = Hub::new(true);
+    handle<void> server = spawn(accept_loop, l, Arc::clone(&hub));
+
+    Raw ada = raw_join(at, "ada");
+    expect(&mut ada, "* ada joined");
+    assert(send(Arc::get(&ada.writer), &encode_frame(OP_TEXT, StringView::as_bytes("hello, room"), true)));
+    expect(&mut ada, "ada: hello, room");
+
+    // A latecomer is first told what was said, then announced to all.
+    Raw bob = raw_join(at, "b<o>b!");
+    expect(&mut bob, "* ada joined");
+    expect(&mut bob, "ada: hello, room");
+    expect(&mut bob, "* bob joined");
+    expect(&mut ada, "* bob joined");
+
+    // One message in three frames, with a ping in the middle of it.
+    {
+        guard<TcpStream> w = lock(Arc::get(&bob.writer));
+        Vec<u8> first = encode_frame(OP_TEXT, b"split ", true);
+        first[0] = OP_TEXT;                                     // FIN off
+        Vec<u8> middle = encode_frame(OP_CONTINUE, StringView::as_bytes("across "), true);
+        middle[0] = OP_CONTINUE;
+        Result::unwrap(TcpStream::write(&mut *w, &first));
+        Result::unwrap(TcpStream::write(&mut *w, &encode_frame(OP_PING, b"are you there", true)));
+        Result::unwrap(TcpStream::write(&mut *w, &middle));
+        Result::unwrap(TcpStream::write(&mut *w, &encode_frame(OP_CONTINUE, StringView::as_bytes("frames ✓"), true)));
+    }
+    expect(&mut ada, "bob: split across frames ✓");
+    expect(&mut bob, "bob: split across frames ✓");     // the pong before it was read and skipped on the way
+
+    assert(send(Arc::get(&ada.writer), &encode_frame(OP_TEXT, b"/nick grace", true)));
+    expect(&mut ada, "* ada is now grace");
+    expect(&mut bob, "* ada is now grace");
+    assert(send(Arc::get(&bob.writer), &encode_frame(OP_TEXT, b"/who", true)));
+    expect(&mut bob, "* here: grace, bob");
+
+    // A long message uses the 16-bit length both ways.
+    String long = String::new();
+    foreach (i in 0..3000) { String::push_ascii(&mut long, b'a' + narrow<u8>(i % 26)); }
+    assert(send(Arc::get(&ada.writer), &encode_frame(OP_TEXT, StringView::as_bytes(&long), true)));
+    expect(&mut bob, &sprintf("grace: %s", &long[0..2000]));
+    expect(&mut ada, &sprintf("grace: %s", &long[0..2000]));
+
+    // Rule-breakers are shown the door with the right code.
+    Raw unmasked = raw_join(at, "u");
+    expect(&mut unmasked, "* ada joined");
+    while (true)
+    {
+        match (read_message(&mut unmasked.s, false, Arc::get(&unmasked.writer)))
+        {
+            Text(t) : if (t == "* u joined") { break; },
+            _       : assert(false, "history ended early"),
+        }
+    }
+    assert(send(Arc::get(&unmasked.writer), &encode_frame(OP_TEXT, b"no mask", false)));
+    expect_close(&mut unmasked, 1002);
+    expect(&mut ada, "* u joined");
+    expect(&mut ada, "* u left");
+
+    Raw bad_text = raw_join(at, "x");
+    assert(send(Arc::get(&bad_text.writer), &encode_frame(OP_TEXT, &[0xff: u8, 0xfe], true)));
+    while (true)
+    {
+        match (read_message(&mut bad_text.s, false, Arc::get(&bad_text.writer)))
+        {
+            Text(_)      : {},
+            Closed(code) :
+            {
+                assert(code == 1007);
+                break;
+            },
+            _            : assert(false, "wanted a close"),
+        }
+    }
+
+    // A polite goodbye is echoed, and the others are told.
+    assert(send(Arc::get(&bob.writer), &close_frame(1000, true)));
+    while (true)
+    {
+        match (read_message(&mut bob.s, false, Arc::get(&bob.writer)))
+        {
+            Text(_)      : {},
+            Closed(code) :
+            {
+                assert(code == 1000);
+                break;
+            },
+            _            : assert(false, "wanted the close echoed"),
+        }
+    }
+    while (true)
+    {
+        match (read_message(&mut ada.s, false, Arc::get(&ada.writer)))
+        {
+            Text(t) : if (t == "* bob left") { break; },
+            _       : assert(false, "wanted to hear that bob left"),
+        }
+    }
+
+    // The page and the refusals over plain HTTP.
+    Response r = Result::unwrap(http_get(&sprintf("http://%s/", &SocketAddr::text(&at))));
+    assert(r.status == 200 && StringView::contains(&Result::unwrap(Response::text(&r)), "new WebSocket("));
+    r = Result::unwrap(http_get(&sprintf("http://%s/ws", &SocketAddr::text(&at))));
+    assert(r.status == 426);
+
+    // Stopping the server closes the room with 1001, "going away".
+    AtomicBool::store(&Arc::get(&hub).stop, true);
+    while (true)
+    {
+        match (read_message(&mut ada.s, false, Arc::get(&ada.writer)))
+        {
+            Text(_)      : {},
+            Closed(code) :
+            {
+                assert(code == 1001);
+                break;
+            },
+            _            : assert(false, "wanted the room closed"),
+        }
+    }
+    join(server);
+}
